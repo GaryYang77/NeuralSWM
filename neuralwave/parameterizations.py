@@ -1,0 +1,506 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Wed Jun 25 20:35:26 2025
+
+@author: Yang
+"""
+import torch
+from typing import Dict, Optional, Union
+from torch import nn
+import gin
+
+from waden_hpc import wavetypings
+from waden_hpc import flux_calculation
+from neuralwave import mappers
+from neuralwave import transforms
+from neuralwave import embeddings
+from networks import UNet
+
+@gin.register
+class BaseParameterization(nn.Module):
+    """
+    Base class for wave parameterizations.
+    This class serves as a no-op parameterization, passing the input spectra through unchanged.
+    """
+    
+    def __init__(self):
+        super().__init__()
+
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None
+    ) -> wavetypings.StotSpectra:
+        """
+        Apply the parameterization to the input wave spectra.
+
+        Args:
+            spectra: Input wave spectra [B, H, W, D, F]
+            environdata: Optional environdata (e.g., wind, bathymetry)
+            mask: Optional mask to apply to the spectra
+
+        Returns:
+            spectra: Pa1rameterized wave spectra [B, H, W, D, F]
+        """
+        return torch.zeros_like(spectra)  # No-op by default
+
+@gin.register
+class MLPParameterization(nn.Module):
+    """
+    Use a simple MLP to learn source/sink terms from environmental data.
+    """
+    
+    def __init__(
+        self, 
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        feature_generators: Optional[Dict[str, embeddings.BaseFeatureGenerator]] = gin.REQUIRED,
+        mlp_input_dim: int = gin.REQUIRED,
+        **kwargs
+    ):
+        super().__init__()
+        self.spectra_entransform = spectra_entransform
+        self.spectra_detransform = spectra_detransform
+        self.spectra_mapper = spectra_mapper
+        self.spatial_mapper = spatial_mapper
+        self.feature_generators = nn.ModuleDict(feature_generators) if feature_generators is not None else nn.ModuleDict()
+        self.mlp = nn.Sequential(
+            nn.Linear(mlp_input_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 256),
+            nn.LayerNorm(256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.LayerNorm(256),
+            nn.ReLU(),
+            nn.Linear(256, 720)
+        )
+
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None
+    ) -> wavetypings.StotSpectra:
+        
+        # Step 1 & 2: Transform and map (现在只是应用掩码)
+        spectra_masked = self.spectra_entransform(spectra, mask=mask)
+        spectra_mapped = self.spectra_mapper(spectra_masked, environdata)
+        # --- 关键改动: Reshape for MLP ---
+        b, h, w, d, f = spectra_mapped.shape
+        
+        if len(self.feature_generators) > 0:
+            num_spatial_points = b * h * w
+            # [B, H, W, D, F] -> [B*H*W, 1, D, F]
+            spectra_points = spectra_mapped.reshape(num_spatial_points, 1, d, f)
+            input_channels = [spectra_points]
+            
+            for key, generator in self.feature_generators.items():
+                feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+                input_channels.append(feature_map)
+            
+            # 在通道维度(dim=1)上拼接所有特征
+            # 形状变为 [B*H*W, 1 + N_features*D*F] -> [B*H*W, Features]
+            combined_features = torch.cat(input_channels, dim=1).reshape(num_spatial_points, -1)
+        else:
+            wind_u = environdata.get('wind_u')
+            wind_v = environdata.get('wind_v')
+            bathy = environdata.get('bathymetry')
+
+            # 1. 将谱和环境场都展平为 [B*H*W, Features] 的形式
+            spectra_flat = spectra_mapped.view(b * h * w, d * f)
+            
+            # 后续可以优化，一定要把reshape改为view
+            env_features_flat = torch.stack([
+                wind_u.reshape(b * h * w), 
+                wind_v.reshape(b * h * w), 
+                bathy.reshape(b * h * w)
+            ], dim=-1)
+
+            combined_features = torch.cat([env_features_flat, spectra_flat * 0.01], dim=-1)
+        
+        # 5. 应用 MLP
+        # MLP 将对所有点进行计算，包括陆地点（输入为0）
+        stot_flat = self.mlp(combined_features)  # [B*H*W, Features]
+        
+        # 6. Reshape 回原始谱形状
+        stot = stot_flat.view(b, h, w, d, f)
+        
+        # 7. 使用 DeTransform 再次应用掩码，确保陆地点的输出为0
+        # 这一步至关重要，可以清除 MLP 在陆地点上可能产生的非零输出
+        stot_final = self.spectra_detransform(stot, mask=mask)
+        
+        return stot_final
+
+
+@gin.register
+class CNNFusionParameterization(nn.Module):
+    def __init__(
+        self, 
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        feature_generators: Optional[Dict[str, embeddings.BaseFeatureGenerator]] = gin.REQUIRED,
+        env_feature_dim: int = gin.REQUIRED,
+        embedding_dim: int = gin.REQUIRED,
+        spec_shape: tuple = (24, 30),  # (D, F)
+        **kwargs
+    ):
+        super().__init__()
+        self.spectra_entransform = spectra_entransform
+        self.spectra_detransform = spectra_detransform
+        self.spectra_mapper = spectra_mapper
+        self.spatial_mapper = spatial_mapper
+        self.feature_generators = nn.ModuleDict(feature_generators) if feature_generators is not None else nn.ModuleDict()
+
+        self.spec_D, self.spec_F = spec_shape
+        self.n_spec_features = self.spec_D * self.spec_F
+
+        self.env_encoder = nn.Sequential(
+            nn.Linear(env_feature_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 256),
+            nn.LayerNorm(256),
+            nn.ReLU(),
+            nn.Linear(256, embedding_dim)
+        )
+
+        self.spectra_encoder = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=3, padding=1),
+            nn.LayerNorm([16, self.spec_D, self.spec_F]),
+            nn.ReLU(),
+            nn.Conv2d(16, 32, kernel_size=3, padding=1),
+            nn.LayerNorm([32, self.spec_D, self.spec_F]),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten(),
+            nn.Linear(32, embedding_dim)
+        )
+        
+        self.decoder = nn.Sequential(
+            nn.Linear(embedding_dim * 2, 512),
+            nn.LayerNorm(512),
+            nn.ReLU(),
+            nn.Linear(512, 1024),
+            nn.LayerNorm(1024),
+            nn.ReLU(),
+            nn.Linear(1024, self.n_spec_features)
+        )
+
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None
+    ) -> wavetypings.StotSpectra:
+        """
+        Apply CNN-based parameterization using a compiler-friendly, full-tensor workflow.
+        """
+        spectra_masked = self.spectra_entransform(spectra, mask=mask)
+        wind_u = environdata.get('wind_u')
+        wind_v = environdata.get('wind_v')
+        bathy = environdata.get('bathymetry')
+        
+        b, h, w, d, f = spectra_masked.shape
+        num_spatial_points = b * h * w
+        
+        # [B, H, W, D, F] -> [B*H*W, 1, D, F]
+        spectra_image = spectra_masked.reshape(num_spatial_points, 1, d, f)
+        spectra_mapped = self.spectra_mapper(spectra_masked, environdata)
+        # Shape: [B*H*W, 1, D, F] -> [B*H*W, embedding_dim]
+        spectra_embedding = self.spectra_encoder(spectra_image)
+        
+        if len(self.feature_generators) > 0:
+            num_spatial_points = b * h * w
+            # [B, H, W, D, F] -> [B*H*W, 1, D, F]
+            spectra_points = spectra_mapped.reshape(num_spatial_points, 1, d, f)
+            input_channels = []
+            
+            for key, generator in self.feature_generators.items():
+                feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+                input_channels.append(feature_map)
+            
+            # 在通道维度(dim=1)上拼接所有特征
+            # 形状变为 [B*H*W, 1 + N_features*D*F] -> [B*H*W, Features]
+            env_features_flat = torch.cat(input_channels, dim=1).reshape(num_spatial_points, -1)
+        else:
+            # [B, H, W] -> [B*H*W, 3]
+            env_features_flat = torch.stack([
+                wind_u.reshape(num_spatial_points),
+                wind_v.reshape(num_spatial_points),
+                bathy.reshape(num_spatial_points)
+            ], dim=-1)
+        
+        # Shape: [B*H*W, 3] -> [B*H*W, embedding_dim]
+        env_embedding = self.env_encoder(env_features_flat)
+
+        # Shape: [B*H*W, embedding_dim * 2]
+        combined_embedding = torch.cat([spectra_embedding, env_embedding], dim=-1)
+        
+        # Shape: [B*H*W, embedding_dim * 2] -> [B*H*W, D*F]
+        stot_flat = self.decoder(combined_embedding)
+        
+        # Shape: [B*H*W, D*F] -> [B, H, W, D, F]
+        stot = stot_flat.reshape(b, h, w, d, f)
+        
+        stot_final = self.spectra_detransform(stot, mask=mask)
+        
+        return stot_final
+
+# TODO: 这里可以做很多超参实验，比如UNet的深度或者宽度，或者不同的特征组合
+@gin.register
+class UNetParameterization(nn.Module):
+    def __init__(
+        self, 
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        feature_generators: Dict[str, embeddings.BaseFeatureGenerator] = gin.REQUIRED,
+        unet: UNet = gin.REQUIRED,
+        spec_shape: tuple = (24, 30)  # (D, F)
+    ):
+        super().__init__()
+        self.spectra_entransform = spectra_entransform
+        self.spectra_detransform = spectra_detransform
+        self.spectra_mapper = spectra_mapper
+        self.spatial_mapper = spatial_mapper
+        self.spec_D, self.spec_F = spec_shape
+        
+        # 使用 nn.ModuleDict 来确保PyTorch能正确追踪这些模块
+        self.feature_generators = nn.ModuleDict(feature_generators)
+        
+        # 使用gin配置的UNet而不是自己创建
+        self.unet = unet
+
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None
+    ) -> wavetypings.StotSpectra:
+        """
+        使用U-Net和动态特征工程进行参数化。
+        """
+        spectra_masked = self.spectra_entransform(spectra, mask=mask)
+        
+        b, h, w, d, f = spectra_masked.shape
+        num_spatial_points = b * h * w
+        
+        # [B, H, W, D, F] -> [B*H*W, 1, D, F]
+        spectra_points = spectra_masked.reshape(num_spatial_points, 1, d, f)
+        
+        # 准备一个列表来收集所有的输入通道
+        input_channels = [spectra_points]  # 首先是频谱通道
+        
+        # 遍历字典中的每个特征生成器
+        for key, generator in self.feature_generators.items():
+            # 调用生成器，传入所需的环境数据
+            feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+            input_channels.append(feature_map)
+        
+        # 在通道维度(dim=1)上拼接所有特征
+        # 形状变为 [B*H*W, 1 + N_features, D, F]
+        unet_input = torch.cat(input_channels, dim=1)
+        
+        # 将拼接后的张量送入U-Net
+        # U-Net输出形状为 [B*H*W, 1, D, F]
+        stot_image = self.unet(unet_input)
+        
+        # [B*H*W, 1, D, F] -> [B, H, W, D, F]
+        stot = stot_image.reshape(b, h, w, d, f)
+        
+        stot_final = self.spectra_detransform(stot, mask=mask)
+        
+        return stot_final
+
+# TODO：0930争取实现这部分内容！
+@gin.register
+class WaveWaveInteractionParameterization(nn.Module):
+    def __init__(
+        self, 
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        feature_generators: Dict[str, embeddings.BaseFeatureGenerator] = gin.REQUIRED,
+        base_channels: int = 32,
+        spec_shape: tuple = (24, 30)  # (D, F)
+    ):
+        super().__init__()
+        self.spectra_entransform = spectra_entransform
+        self.spectra_detransform = spectra_detransform
+        self.spectra_mapper = spectra_mapper
+        self.spatial_mapper = spatial_mapper
+        self.spec_D, self.spec_F = spec_shape
+        
+        # 使用 nn.ModuleDict 来确保PyTorch能正确追踪这些模块
+        self.feature_generators = nn.ModuleDict(feature_generators)
+        
+        # 计算U-Net的输入通道数：1（原始频谱）+ N（特征数量）
+        num_feature_channels = len(self.feature_generators)
+        in_channels = 1 + num_feature_channels
+        
+        # U-Net的输出是单通道的频谱图
+        out_channels = 1
+        
+        # 实例化U-Net
+        self.unet = UNet(
+            in_channels=in_channels, 
+            out_channels=out_channels, 
+            base_channels=base_channels
+        )
+    
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None
+    ) -> wavetypings.StotSpectra:
+        """
+        使用U-Net和动态特征工程进行参数化。
+        """
+        spectra_masked = self.spectra_entransform(spectra, mask=mask)
+        
+        b, h, w, d, f = spectra_masked.shape
+        num_spatial_points = b * h * w
+        
+        # [B, H, W, D, F] -> [B*H*W, 1, D, F]
+        spectra_points = spectra_masked.reshape(num_spatial_points, 1, d, f)
+        
+        # 准备一个列表来收集所有的输入通道
+        input_channels = [spectra_points]  # 首先是频谱通道
+        
+        # 遍历字典中的每个特征生成器
+        for key, generator in self.feature_generators.items():
+            # 调用生成器，传入所需的环境数据
+            feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+            input_channels.append(feature_map)
+        
+        # 在通道维度(dim=1)上拼接所有特征
+        # 形状变为 [B*H*W, 1 + N_features, D, F]
+        unet_input = torch.cat(input_channels, dim=1)
+        
+        # 将拼接后的张量送入U-Net
+        # U-Net输出形状为 [B*H*W, 1, D, F]
+        stot_image = self.unet(unet_input)
+        
+        # [B*H*W, 1, D, F] -> [B, H, W, D, F]
+        stot = stot_image.reshape(b, h, w, d, f)
+        
+        stot_final = self.spectra_detransform(stot, mask=mask)
+        
+        return stot_final
+
+@gin.register
+class SplitParameterization(nn.Module):
+    def __init__(
+        self, 
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        stot_generators: Dict[str, Dict[str, nn.Module]] = gin.REQUIRED,
+        spec_shape: tuple = (24, 30),  # (D, F)
+    ):
+        super().__init__()
+        self.spectra_entransform = spectra_entransform
+        self.spectra_detransform = spectra_detransform
+        self.spectra_mapper = spectra_mapper
+        self.spatial_mapper = spatial_mapper
+        self.spec_D, self.spec_F = spec_shape
+        
+        # 使用 nn.ModuleDict 来确保PyTorch能正确追踪这些模块
+        self.feature_generators = nn.ModuleDict()
+        self.networks = nn.ModuleDict()
+        
+        # 从配置中直接获取embedding和对应的网络
+        for stot_name, components in stot_generators.items():
+            self.feature_generators[stot_name] = components['embedding']
+            self.networks[stot_name] = components['network']
+
+        self.thflux_calculator = flux_calculation.QuickestFlux()
+        self.kflux_calculator = flux_calculation.WavenumberFlux()
+    
+    def apply_kflux_prog(
+        self,
+        spectra: wavetypings.FieldSpectra,
+        stot_wwi: torch.Tensor,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+    ) -> torch.Tensor:
+        """
+        需要再做一点改进，这里没有考虑波数边界。
+        """
+        # kflx_minus, kflx_plus = self.kflux_calculator.calculate_flux(
+        #     spectra, stot_wwi, Dgrid=metadata.get('DFreq'), target_dim=4, dt=metadata.get('dt_stot')
+        # )
+        kflx_minus, kflx_plus = self.kflux_calculator.calculate_flux(
+            spectra, stot_wwi, wavenum=metadata.get('wavenum'), target_dim=4, dt=metadata.get('dt_stot'), khf=7.0
+        )
+        kstot_pro = kflx_minus - kflx_plus
+        return kstot_pro
+
+    def apply_thflux_prog(
+        self,
+        spectra: wavetypings.FieldSpectra,
+        stot_wwi: torch.Tensor,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+    ) -> torch.Tensor:
+        """
+        需要再做一点改进，这里没有考虑角度周期性。
+        """
+        thflx_minus, thflx_plus = self.thflux_calculator.calculate_flux(
+            spectra, stot_wwi, Dgrid=metadata.get('DTH'), target_dim=3, dt=metadata.get('dt_stot')
+        )
+        thstot_pro = (thflx_minus - thflx_plus) / metadata.get('DTH')
+        return thstot_pro
+
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None
+    ) -> wavetypings.StotSpectra:
+        """
+        使用多个U-Net和动态特征工程进行参数化。
+        """
+        spectra = self.spectra_entransform(spectra, mask=mask)
+        
+        b, h, w, d, f = spectra.shape
+        num_spatial_points = b * h * w
+        
+        # [B, H, W, D, F] -> [B*H*W, 1, D, F]
+        spectra_points = spectra.reshape(num_spatial_points, 1, d, f)
+        
+        stot_list = []
+        for feature_name, stot_net in self.networks.items():
+            feature_map = self.feature_generators[feature_name](spectra_points, environdata, metadata, num_spatial_points)
+            feature_input = torch.cat([spectra_points, feature_map], dim=1)
+            stot_image = stot_net(feature_input)
+            if feature_name == 'wwinter':
+                kstot_image = self.apply_kflux_prog(spectra, stot_image[:, 0:1].reshape(b, h, w, d, f), metadata)
+                stot_list.append(kstot_image)   # [1, B, H, W, D, F]
+                thstot_image = self.apply_thflux_prog(spectra, stot_image[:, 1:2].reshape(b, h, w, d, f), metadata)
+                stot_list.append(thstot_image)   # [1, B, H, W, D, F]
+            else:
+                stot_image = stot_image.reshape(b, h, w, d, f)
+                stot_list.append(stot_image)   # [B, H, W, D, F]
+
+        # 将所有U-Net的输出相加(这个策略也可以调整)
+        stot_image_sum = torch.stack(stot_list, dim=0).sum(dim=0)   # TODO：20251013--目前发现直接相加会导致输出爆炸
+
+        stot_final = self.spectra_detransform(stot_image_sum, mask=mask)
+
+        return stot_final

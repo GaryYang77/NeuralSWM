@@ -1,0 +1,170 @@
+#!/bin/bash
+
+# Neural Wave Model Training Script
+# Usage: bash scripts/run_train.sh [options]
+
+# Default configuration
+DATA_PATH="./data/E2EWaveDataset_train.nc"
+CONFIG_FILE="./model_configs/model_cnnfusion.gin"
+SAVE_DIR="./saved_models/model_cnnfusion"  # Auto-generated if empty
+
+DEVICE="cuda:1"
+USE_NPY=false
+NPY_DATA_DIR="./data/E2EWaveDataset_train_npy/"
+
+LEAD_TIME=3
+BATCH_SIZE=8
+EPOCHS=50
+LEARNING_RATE=5e-4
+PATIENCE=10
+TRAIN_SPLIT_RATIO=0.9
+NUM_WORKERS=8
+RESCALE_FORCINGS=false
+NORM_STATS_PATH="./data/data_train_norm_stats.json"
+
+# Parse command line arguments
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --data-path)
+            DATA_PATH="$2"
+            shift 2
+            ;;
+        --npy-data-dir)
+            NPY_DATA_DIR="$2"
+            shift 2
+            ;;
+        --config-file)
+            CONFIG_FILE="$2"
+            shift 2
+            ;;
+        --save-dir)
+            SAVE_DIR="$2"
+            shift 2
+            ;;
+        --lead-time)
+            LEAD_TIME="$2"
+            shift 2
+            ;;
+        --batch-size)
+            BATCH_SIZE="$2"
+            shift 2
+            ;;
+        --epochs)
+            EPOCHS="$2"
+            shift 2
+            ;;
+        --learning-rate)
+            LEARNING_RATE="$2"
+            shift 2
+            ;;
+        --patience)
+            PATIENCE="$2"
+            shift 2
+            ;;
+        --train-split-ratio)
+            TRAIN_SPLIT_RATIO="$2"
+            shift 2
+            ;;
+        --num-workers)
+            NUM_WORKERS="$2"
+            shift 2
+            ;;
+        --device)
+            DEVICE="$2"
+            shift 2
+            ;;
+        --use-npy)
+            USE_NPY=true
+            shift
+            ;;
+        --rescale-forcings)
+            RESCALE_FORCINGS=true
+            shift
+            ;;
+        --norm-stats-path)
+            NORM_STATS_PATH="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Neural Wave Model Training Script"
+            echo "Usage: $0 [options]"
+            echo ""
+            echo "Options:"
+            echo "  --data-path PATH           Path to training data (.nc file)"
+            echo "  --npy-data-dir PATH        Path to memory-mapped data directory"
+            echo "  --config-file PATH         Path to gin configuration file"
+            echo "  --save-dir PATH            Directory to save model"
+            echo "  --lead-time N              Lead time for prediction (default: 3)"
+            echo "  --batch-size N             Batch size (default: 8)"
+            echo "  --epochs N                 Number of epochs (default: 50)"
+            echo "  --learning-rate FLOAT      Learning rate (default: 5e-4)"
+            echo "  --patience N               Early stopping patience (default: 10)"
+            echo "  --train-split-ratio FLOAT  Train/val split ratio (default: 0.9)"
+            echo "  --num-workers N            Number of data loading workers (default: 8)"
+            echo "  --device DEVICE            Device (cuda:0, cuda:1, cpu, default: cuda:1)"
+            echo "  --use-npy                  Use memory-mapped .npy dataset"
+            echo "  --rescale-forcings         Use raw normalized forcing values"
+            echo "  --norm-stats-path PATH     Path to normalization statistics JSON file"
+            echo "  -h, --help                 Show this help message"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1"
+            echo "Use --help for usage information"
+            exit 1
+            ;;
+    esac
+done
+
+# Build command
+CMD="python train.py"
+CMD="$CMD --data-path \"$DATA_PATH\""
+CMD="$CMD --npy-data-dir \"$NPY_DATA_DIR\""
+CMD="$CMD --config-file \"$CONFIG_FILE\""
+CMD="$CMD --lead-time $LEAD_TIME"
+CMD="$CMD --batch-size $BATCH_SIZE"
+CMD="$CMD --epochs $EPOCHS"
+CMD="$CMD --learning-rate $LEARNING_RATE"
+CMD="$CMD --patience $PATIENCE"
+CMD="$CMD --train-split-ratio $TRAIN_SPLIT_RATIO"
+CMD="$CMD --num-workers $NUM_WORKERS"
+CMD="$CMD --device $DEVICE"
+CMD="$CMD --norm-stats-path \"$NORM_STATS_PATH\""
+
+if [[ ! -z "$SAVE_DIR" ]]; then
+    CMD="$CMD --save-dir \"$SAVE_DIR\""
+fi
+
+if [[ "$USE_NPY" == true ]]; then
+    CMD="$CMD --use-npy"
+fi
+
+if [[ "$RESCALE_FORCINGS" == true ]]; then
+    CMD="$CMD --rescale-forcings"
+fi
+
+# Print configuration
+echo "=========================================="
+echo "Neural Wave Model Training Configuration"
+echo "=========================================="
+echo "Data Path: $DATA_PATH"
+echo "NPY Data Dir: $NPY_DATA_DIR"
+echo "Config File: $CONFIG_FILE"
+echo "Save Dir: $SAVE_DIR"
+echo "Lead Time: $LEAD_TIME"
+echo "Batch Size: $BATCH_SIZE"
+echo "Epochs: $EPOCHS"
+echo "Learning Rate: $LEARNING_RATE"
+echo "Patience: $PATIENCE"
+echo "Train Split: $TRAIN_SPLIT_RATIO"
+echo "Workers: $NUM_WORKERS"
+echo "Device: $DEVICE"
+echo "Use NPY: $USE_NPY"
+echo "Rescale Forcings: $RESCALE_FORCINGS"
+echo "Norm Stats Path: $NORM_STATS_PATH"
+echo "=========================================="
+echo "Command: $CMD"
+echo "=========================================="
+
+# Execute training
+eval $CMD
