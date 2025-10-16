@@ -61,7 +61,7 @@ class XTendency(BaseTendency):
     def __init__(
             self,
             flux_calculator: flux_calculation.QuickestFlux,
-            eps: float = 1e-9 # 引入一个小的 epsilon
+            eps: float = 1e-9
     ):
         super().__init__()
         self.flux_calculator = flux_calculator
@@ -88,7 +88,6 @@ class XTendency(BaseTendency):
         else:
             raise ValueError('coordinate_type should be Spherical or Cartesian.')
         
-        # --- 关键改动: 替换原地赋值 ---
         # 使用 torch.nan_to_num 来替换所有 in-place 的 NaN/inf 处理
         spec = torch.nan_to_num(spec, nan=0.0, posinf=0.0, neginf=0.0)
         
@@ -116,7 +115,7 @@ class YTendency(BaseTendency):
     def __init__(
         self,
         flux_calculator: flux_calculation.QuickestFlux,
-        eps: float = 1e-9 # 引入一个小的 epsilon
+        eps: float = 1e-9
     ):
         super().__init__()
         self.flux_calculator = flux_calculator
@@ -142,7 +141,6 @@ class YTendency(BaseTendency):
         else:
             raise ValueError('coordinate_type should be Spherical or Cartesian.')
         
-        # --- 关键改动: 替换原地赋值 ---
         spec = torch.nan_to_num(spec, nan=0.0, posinf=0.0, neginf=0.0)
         
         # Handle current effects if needed
@@ -171,7 +169,7 @@ class ThetaTendency(BaseTendency):
         self,
         flux_calculator: flux_calculation.QuickestFlux,
         dsdd_calculator: physics_calculation.calculate_depth_dispersion_derivative,
-        eps: float = 1e-9 # 引入一个小的 epsilon
+        eps: float = 1e-9
     ):
         super().__init__()
         self.flux_calculator = flux_calculator
@@ -222,7 +220,6 @@ class ThetaTendency(BaseTendency):
         if metadata.get('FULCR', False):
             pass  # Current handling implementation can be added here
         
-        # --- 关键改动: 替换原地赋值 ---
         safe_wavenum = torch.clamp(metadata['wavenum'], min=self.eps)
         VCTH = metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
         VCTH = torch.nan_to_num(VCTH, nan=0.0, posinf=0.0, neginf=0.0)
@@ -238,7 +235,6 @@ class ThetaTendency(BaseTendency):
             N=spectra, Cg=VCTH, Dgrid=metadata['DTH'], target_dim=3, dt=dt
         )
         
-        # --- 关键改动: 安全除法 ---
         safe_DTH = torch.clamp(metadata['DTH'], min=self.eps)
         thetaPro = (FLN_negth - FLN_posth) / safe_DTH
         
@@ -258,16 +254,15 @@ class KTendency(BaseTendency):
     
     def __init__(
         self,
-        flux_calculator: flux_calculation.QuickestFlux, # 应该改为 WavenumberFlux
+        flux_calculator: flux_calculation.QuickestFlux,
         dsdd_calculator: physics_calculation.calculate_depth_dispersion_derivative,
-        eps: float = 1e-9 # 引入一个小的 epsilon
+        eps: float = 1e-9
     ):
         super().__init__()
         self.flux_calculator = flux_calculator
         self.dsdd_calculator = dsdd_calculator
         self.eps = eps
 
-    # --- 关键改动: 从 ThetaTendency 继承或复制 _calculate_depth_dispersion_derivative ---
     def _calculate_depth_dispersion_derivative(
         self, 
         Cg: torch.Tensor, 
@@ -277,7 +272,6 @@ class KTendency(BaseTendency):
     ) -> torch.Tensor:
         """
         Refactored to be compiler-friendly (out-of-place).
-        (Copied from ThetaTendency for modularity)
         """
         mk_dsdd = depth * wavenum >= 5
         safe_depth = torch.clamp(depth, min=self.eps)
@@ -307,7 +301,6 @@ class KTendency(BaseTendency):
         if metadata.get('FULCR', False):
             pass  # Current handling implementation can be added here
         
-        # --- 关键改动: 替换原地赋值和安全除法 ---
         safe_Cg = torch.clamp(metadata['Cg'], min=self.eps)
         VCWN = -1.0 * metadata['FACK'] * (1.0 / safe_Cg) * DsDd * (metadata['sinTheta'] * DdDx + metadata['cosTheta'] * DdDy)
         VAA = spectra

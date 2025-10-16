@@ -75,7 +75,7 @@ def update_close_boundary(
 def update_absorb_boundary(
     vars: Union[wavetypings.FieldSpectra, wavetypings.Depth]
 ) -> Union[wavetypings.FieldSpectra, wavetypings.Depth]:
-    """保留内部区域，将边界设置为零。这个实现是正确的，无需修改。"""
+    """保留内部区域，将边界设置为零"""
     mask_interior = torch.zeros_like(vars, dtype=torch.bool)
     mask_interior[:, 1:-1, 1:-1, :, :] = True
     return torch.where(mask_interior, vars, torch.tensor(0.0, device=vars.device, dtype=vars.dtype))

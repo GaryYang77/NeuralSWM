@@ -123,8 +123,6 @@ class GroupVelocityCalculator(nn.Module):
         n = 0.5 + (wavenum * depth) / safe_sinh_term
         Cg = n * (sigma / safe_wavenum)
         
-        # 在wavenum接近0的地方，Cg应该有一个物理上的极限值，或者直接设为0
-        # 我们可以用 where 再次确保
         Cg = torch.where(wavenum > 1e-7, Cg, 0.0)
         
         return Cg

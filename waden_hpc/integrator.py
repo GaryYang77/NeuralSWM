@@ -105,7 +105,6 @@ class ModelAdvance(nn.Module):
             Updated state after integration
         """
         
-        # --- 步骤 1, 2, 3, 4 保持不变 ---
         # 1. 获取时间步参数
         yfirst_initial = metadata.get('yfirst', True)
         dt_global = metadata.get('dt_global', 3600)

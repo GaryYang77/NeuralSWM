@@ -25,8 +25,6 @@ from utils.utils import calculate_wave_parameters
 from visualization import (create_comprehensive_visualization_from_params, 
                            create_overall_visualizations)
 
-# --- 1. 设置 & 初始化 ---
-
 # 配置日志记录器
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -34,7 +32,6 @@ logger = logging.getLogger(__name__)
 # 为配备 Tensor Cores 的 GPU 开启 TF32 加速，以获得更好的性能
 torch.set_float32_matmul_precision('high')
 torch.compiler.cudagraph_mark_step_begin()
-# --- 2. 辅助函数 (从类中提取的核心逻辑) ---
 
 def setup_directories(results_dir: str):
     """创建所有必要的输出目录"""
@@ -144,7 +141,7 @@ def save_results_and_visualize(
     """保存积分参数、聚合指标并触发所有可视化"""
     logger.info("Saving integral parameters and calculating metrics...")
     
-    # 1. 合并所有批次的数据
+    # 合并所有批次的数据
     all_indices = []
     all_pred_params = {'swh': [], 'mwd': [], 'mwp': []}
     all_label_params = {'swh': [], 'mwd': [], 'mwp': []}
@@ -168,7 +165,7 @@ def save_results_and_visualize(
     all_actual_times = np.concatenate(all_actual_times, axis=0)
     all_forcings = np.concatenate(all_forcings, axis=0)  # 合并强迫场数据
 
-    # 2. 创建 xarray Dataset
+    # 创建 xarray Dataset
     coords = {'sample': all_indices, 'time_step': range(lead_time), 'lon': ds_info['lon'], 'lat': ds_info['lat']}
     data_vars = {}
     for param in ['swh', 'mwd', 'mwp']:
@@ -177,7 +174,7 @@ def save_results_and_visualize(
     data_vars['mask'] = (('sample', 'lon', 'lat'), all_masks.squeeze(-1))
     data_vars['actual_time'] = (('sample', 'time_step'), all_actual_times)
 
-    # 3. 保存 NetCDF 文件
+    # 保存 NetCDF 文件
     if save_sample_results:
         ds = xr.Dataset(data_vars, coords=coords)
         ds.attrs['description'] = 'Wave integral parameters from neural wave model inference'
@@ -187,10 +184,10 @@ def save_results_and_visualize(
         ds.to_netcdf(output_path)
         logger.info(f"Integral parameters saved to {output_path}")
 
-    # 4. 触发整体性能图表的可视化
+    # 整体性能图表的可视化
     create_overall_visualizations(all_pred_params, all_label_params, all_masks, results_dir, lead_time, logger)
 
-    # 5. 为指定的 interesting_samples 创建详细的逐帧对比图
+    # 为指定的 interesting_samples 创建详细的逐帧对比图
     if create_viz_for_samples:
         logger.info(f"Creating detailed visualizations for specific samples: {create_viz_for_samples}")
         viz_dir = os.path.join(results_dir, "visualizations")
@@ -228,9 +225,6 @@ def save_results_and_visualize(
                     forcings=all_forcings
                 )
                 logger.info(f"Created visualization for {var} sample {original_sample_idx}")
-
-
-# --- 3. 主执行函数 ---
 
 def _denormalize_forcings(forcings, norm_factors):
     """反归一化强迫场数据"""
@@ -304,8 +298,6 @@ def run_inference(
         sample_indices = list(range(num_sequences))
     
     logger.info(f"Starting batch inference for {len(sample_indices)} samples")
-    
-    # 使用 xarray 直接进行数据加载
     ds = xr.open_dataset(data_path)
 
     batch_times = ds['batch'].values
@@ -359,7 +351,7 @@ def run_inference(
             'forcings': batch_data['forcings'].cpu().numpy()  # 添加强迫场数据
         })
     
-    ds.close() # 关闭 xarray 数据集
+    ds.close()
     
     # 保存所有结果并生成可视化
     save_results_and_visualize(
@@ -433,8 +425,6 @@ def parse_sample_indices(indices_str: str, max_samples: int) -> List[int]:
         # Format: comma-separated list
         return [int(x.strip()) for x in indices_str.split(',')]
 
-# --- 4. __main__ 启动器 ---
-
 if __name__ == '__main__':
     args = parse_args()
     
@@ -460,7 +450,6 @@ if __name__ == '__main__':
     if viz_samples:
         logger.info(f"Creating detailed visualizations for {len(viz_samples)} samples")
     
-    # --- 执行推理 ---
     run_inference(
         data_path=args.data_path,
         model_path=args.model_path,

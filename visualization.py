@@ -1329,14 +1329,14 @@ def create_training_summary_report(train_losses: List[float], val_losses: List[f
     
     os.makedirs(save_dir, exist_ok=True)
     
-    # 1. 绘制损失曲线
+    # 绘制损失曲线
     plot_training_curves(
         train_losses, val_losses,
         save_path=os.path.join(save_dir, 'training_curves.png'),
         logger=logger
     )
     
-    # 2. 绘制学习率曲线
+    # 绘制学习率曲线
     if learning_rates:
         plot_learning_rate_schedule(
             learning_rates,
@@ -1344,7 +1344,7 @@ def create_training_summary_report(train_losses: List[float], val_losses: List[f
             logger=logger
         )
     
-    # 3. 创建文本总结
+    # 创建文本总结
     summary_path = os.path.join(save_dir, 'training_summary.txt')
     with open(summary_path, 'w') as f:
         f.write("Training Summary Report\n")
