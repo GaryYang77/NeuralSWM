@@ -324,7 +324,6 @@ class UNetParameterization(nn.Module):
         
         return stot_final
 
-# TODO：0930争取实现这部分内容！
 @gin.register
 class WaveWaveInteractionParameterization(nn.Module):
     def __init__(
