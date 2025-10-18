@@ -40,7 +40,7 @@ integrator.ModelAdvance.apply_boundary_func = @boundary_process.apply_boundary_c
 # Tendency components
 tendencies.XTendency.flux_calculator = @flux_calculation.QuickestFlux()
 tendencies.YTendency.flux_calculator = @flux_calculation.QuickestFlux()
-tendencies.ThetaTendency.flux_calculator = @flux_calculation.QuickestFlux()
+tendencies.ThetaTendency.flux_calculator = @flux_calculation.ThetaFlux()
 tendencies.ThetaTendency.dsdd_calculator = @physics_calculation.calculate_depth_dispersion_derivative
 tendencies.KTendency.flux_calculator = @flux_calculation.WavenumberFlux()
 tendencies.KTendency.dsdd_calculator = @physics_calculation.calculate_depth_dispersion_derivative
@@ -90,8 +90,8 @@ CONFIG = {
         
         # Time stepping parameters
         'dt_global': 3600,  # Global time step (seconds)
-        'dt_x': 0,       # X-direction time step
-        'dt_y': 0,       # Y-direction time step
+        'dt_x': 3600,       # X-direction time step
+        'dt_y': 3600,       # Y-direction time step
         'dt_th': 1800,       # Theta direction time step
         'dt_k': 0,        # Wavenumber time step
         'dt_stot': 0,     # Source term time step

@@ -242,7 +242,105 @@ class QuickestFlux(FirstOrderFlux):
             FLN_plus = get_stencils(FLN_minus, target_dim, pad_left=0, pad_right=1, mode=mode)[1]
             return FLN_minus, FLN_plus
 
-@gin.configurable
+
+@gin.register
+class ThetaFlux(FirstOrderFlux):
+    """
+    Theta flux calculator. Third-Order scheme with tailor-made TVD limiter.
+    """
+    def __init__(self, eps: float = 1e-9):
+        super().__init__()
+        self.eps = eps
+
+    def _apply_tvd_limiter(
+        self, 
+        N: torch.Tensor, # Note: Pass original N for stencil creation inside
+        Cg_b: torch.Tensor, 
+        Nb: torch.Tensor, 
+        CFL: torch.Tensor, 
+        target_dim: int,
+        mode: str
+    ) -> torch.Tensor:
+        """TVD limiter tailored for theta dimension."""
+        # Create stencils once, here. pad_left=2, pad_right=1 for i-2, i-1, i, i+1
+        N_im2, N_im1, N_i, N_ip1 = get_stencils(N, target_dim, pad_left=2, pad_right=1, mode=mode)
+
+        is_positive = Cg_b >= 0
+        N_c = torch.where(is_positive, N_im1, N_i)
+        N_u = torch.where(is_positive, N_im2, N_ip1)
+        N_d = torch.where(is_positive, N_i, N_im1)
+        
+        DQ = N_d - N_u
+        DQNZ = torch.sign(DQ) * torch.clamp(torch.abs(DQ), min=self.eps)
+        DQNZ = torch.where(DQ == 0, -self.eps, DQNZ)
+
+        Nc_tilde = (N_c - N_u) / DQNZ
+        Nb_tilde = torch.maximum((Nb - N_u) / DQNZ, torch.clamp(Nc_tilde, min=-0.1, max=1.1))
+        CFL = torch.clamp(torch.abs(CFL), min=self.eps)
+
+        Nclimit = ((N_c / CFL) - N_u) / DQNZ
+        # Nclimit = Nc_tilde / CFL
+        # Nclimit = torch.clamp(Nclimit, max=1.0)
+        Nb_tilde = torch.minimum(Nb_tilde, torch.clamp(Nclimit, max=1.0))
+        Nb_tilde = torch.where(DQ < 0,
+                            torch.maximum(Nb_tilde, Nclimit),
+                            torch.minimum(Nb_tilde, Nclimit))
+
+        Nc_tilde = torch.where(DQ < 0,
+                    torch.maximum(Nc_tilde, Nclimit),
+                    torch.minimum(Nc_tilde, Nclimit))
+
+        Nc_rev = N_u + Nc_tilde * DQ
+        Nb_rev = N_u + Nb_tilde * DQ
+        # Definition of CFAC see Page 129 of WW3 Manual v6.07, it helps to judge the monotonicity.
+        # If |Nc_tilde - 0.5| < 0.5 means 0 < Nc_tilde <= 1, then use Nb_rev; else use Nc_rev.
+        CFAC = torch.clamp(torch.floor(2.0 * torch.abs(Nc_tilde - 0.5)), 0.0, 1.0)
+
+        return (1.0 - CFAC) * Nb_rev  + CFAC * Nc_rev
+        # return Nc_rev
+
+    def calculate_flux(
+        self,
+        N: wavetypings.FieldSpectra,
+        Cg: wavetypings.GroupVelocity,
+        Dgrid: torch.Tensor,
+        target_dim: int = 1,
+        land_mask: Optional[wavetypings.SeaMask] = None,
+        dt: float = 1.0
+    ) -> Tuple[wavetypings.FieldSpectra, wavetypings.FieldSpectra]:
+        # Determine padding mode based on dimension
+        mode = 'circular' if target_dim in [1, 3] else 'replicate' # lon/theta are periodic
+
+        # Get stencils for N and Cg
+        N_im2, N_im1, N_i, N_ip1 = get_stencils(N, target_dim, pad_left=2, pad_right=1, mode=mode)
+        Cg_im1, Cg_i = get_stencils(Cg, target_dim, pad_left=1, pad_right=0, mode=mode)
+
+        Dgrid_expanded = Dgrid.expand_as(N_i)
+        safe_Dgrid = torch.clamp(Dgrid_expanded, min=self.eps)
+        
+        Cg_b = 0.5 * (Cg_im1 + Cg_i)
+        CFL = (Cg_b * dt) / safe_Dgrid
+
+        is_positive = Cg_b >= 0
+        
+        # Calculate CU using stencils and out-of-place torch.where
+        CU_positive = (N_im2 - 2.0 * N_im1 + N_i) / (safe_Dgrid**2)
+        CU_negative = (N_im1 - 2.0 * N_i + N_ip1) / (safe_Dgrid**2)
+        CU = torch.where(is_positive, CU_positive, CU_negative)
+        
+        Nb = 0.5 * ((1 + CFL) * N_im1 + (1 - CFL) * N_i) - (1 - CFL**2) / 6.0 * CU * Dgrid_expanded**2
+        
+        # Pass original N to the limiter for it to create its own stencils
+        Nb = self._apply_tvd_limiter(N, Cg_b, Nb, CFL, target_dim, mode)
+        
+        if land_mask is not None:
+            return self._handle_land_boundaries(N, Cg, Cg_b, Nb, land_mask, target_dim, mode)
+        else:
+            FLN_minus = Cg_b * Nb
+            FLN_plus = get_stencils(FLN_minus, target_dim, pad_left=0, pad_right=1, mode=mode)[1]
+            return FLN_minus, FLN_plus
+
+@gin.register
 class WavenumberFlux(QuickestFlux):
     """
     Wavenumber flux calculator, refactored for compiler-friendliness.
