@@ -12,11 +12,13 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.font_manager import FontProperties
 import seaborn as sns
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 import pandas as pd
 from typing import Optional, List, Tuple, Union, Dict
 from scipy.interpolate import griddata
+from scipy import ndimage
 import logging
 import json
 
@@ -604,83 +606,133 @@ def create_overall_visualizations(
     logger.info(f"Overall visualizations saved to {viz_dir}")
 
 def plot_combined_scatter_comparison(pred_params: Dict, label_params: Dict, 
-                    masks: np.ndarray, save_path: str, logger: logging.Logger):
+                                           masks: np.ndarray, save_path: str, logger: logging.Logger):
     """
-    创建组合散点图比较
-    
-    Args:
-    pred_params: 预测积分参数字典
-    label_params: 真实积分参数字典
-    masks: 掩码数组
-    save_path: 保存路径
-    logger: 日志记录器
+    改进版散点图：整合高斯平滑密度 + 向量化角度评估 + 美观绘图风格
     """
-    # 创建图形 - 一行三列
+
     fig, axes = plt.subplots(1, 3, figsize=(18, 6))
-    
+
     param_configs = {
-        'swh': {'name': 'SWH (m)', 'color': 'blue'},
-        'mwd': {'name': 'MWD (°)', 'color': 'green'}, 
-        'mwp': {'name': 'MWP (s)', 'color': 'red'}
+        'swh': {'name': 'SWH (m)', 'color': 'blue', 'unit': 'm'},
+        'mwd': {'name': 'MWD (°)', 'color': 'green', 'unit': '°'},
+        'mwp': {'name': 'MWP (s)', 'color': 'red', 'unit': 's'}
     }
-    
+
     for i, param in enumerate(['swh', 'mwd', 'mwp']):
         ax = axes[i]
         pred_data = pred_params[param]
         label_data = label_params[param]
-        
-        # 应用掩码并展平
-        mask_flat = np.tile(masks.squeeze(-1)[:,None,...], (1,pred_data.shape[1],1,1)).flatten()
+
+        # 掩码展开
+        mask_flat = np.tile(masks.squeeze(-1)[:, None, ...],
+                            (1, pred_data.shape[1], 1, 1)).flatten()
         pred_flat = pred_data.flatten()[mask_flat]
         label_flat = label_data.flatten()[mask_flat]
-        
-        # 移除 NaN 值
+
         valid_mask = ~(np.isnan(pred_flat) | np.isnan(label_flat))
         pred_valid = pred_flat[valid_mask]
         label_valid = label_flat[valid_mask]
-        
+
         if len(pred_valid) == 0:
-            logger.warning(f"No valid data for {param} scatter plot")
-            ax.text(0.5, 0.5, f'No valid data for {param.upper()}', 
-                transform=ax.transAxes, ha='center', va='center')
+            ax.text(0.5, 0.5, f'No valid data for {param.upper()}',
+                    transform=ax.transAxes, ha='center', va='center')
             continue
-        
-        # 计算指标
-        mse = mean_squared_error(label_valid, pred_valid)
-        rmse = np.sqrt(mse)
-        mae = mean_absolute_error(label_valid, pred_valid)
-        r2 = r2_score(label_valid, pred_valid)
-        
-        # 创建散点图
-        ax.scatter(label_valid, pred_valid, alpha=0.6, s=2, 
-                color=param_configs[param]['color'])
-        
-        # 1:1 线
-        min_val = min(np.min(label_valid), np.min(pred_valid))
-        max_val = max(np.max(label_valid), np.max(pred_valid))
-        ax.plot([min_val, max_val], [min_val, max_val], 'r--', 
-            linewidth=2, label='1:1 Line')
-        
-        # 设置标签和标题
-        param_name = param_configs[param]['name']
-        ax.set_xlabel(f'True {param_name}')
-        ax.set_ylabel(f'Predicted {param_name}')
-        ax.set_title(f'{param.upper()} Comparison\n'
-                f'RMSE: {rmse:.3f}, MAE: {mae:.3f}\nR²: {r2:.3f}')
-        
-        ax.legend()
-        ax.grid(True, alpha=0.3)
-        
-        # 设置相等的坐标轴比例
-        ax.set_aspect('equal', adjustable='box')
-        
-        logger.info(f"{param.upper()} scatter metrics: RMSE={rmse:.3f}, R²={r2:.3f}")
-        
+
+        if param == 'mwd':
+            # --- 向量化角度差法 ---
+            pred_rad = np.deg2rad(pred_valid)
+            label_rad = np.deg2rad(label_valid)
+            pred_x, pred_y = np.cos(pred_rad), np.sin(pred_rad)
+            label_x, label_y = np.cos(label_rad), np.sin(label_rad)
+            cos_d = np.clip(pred_x * label_x + pred_y * label_y, -1.0, 1.0)
+            delta_deg = np.rad2deg(np.arccos(cos_d))
+
+            mae = np.mean(delta_deg)
+            rmse = np.sqrt(np.mean(delta_deg**2))
+            ss_res = np.sum((1 - cos_d)**2)
+            ss_tot = np.sum((1 - np.mean(cos_d))**2)
+            # r2 = 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
+            r2 = r2_score(label_valid, pred_valid)
+
+        else:
+            mse = mean_squared_error(label_valid, pred_valid)
+            rmse = np.sqrt(mse)
+            mae = mean_absolute_error(label_valid, pred_valid)
+            r2 = r2_score(label_valid, pred_valid)
+
+        bins = 120
+        sigma = 10.0
+        cmap = 'magma_r'
+        s = 10
+        alpha = 1.0
+
+        min_val = np.nanmin([pred_valid.min(), label_valid.min()])
+        max_val = np.nanmax([pred_valid.max(), label_valid.max()])
+        axis_min = min_val
+        axis_max = max_val
+
+        H, xe, ye = np.histogram2d(label_valid, pred_valid,
+                                   bins=bins,
+                                   range=[[axis_min, axis_max], [axis_min, axis_max]])
+        sH = ndimage.gaussian_filter(H, sigma=sigma, order=0, mode='constant', cval=0.0)
+        H, sH = H.T, sH.T
+        Hind = np.ravel(H)
+
+        xc = (xe[:-1] + xe[1:]) / 2.0
+        yc = (ye[:-1] + ye[1:]) / 2.0
+        xv, yv = np.meshgrid(xc, yc)
+
+        x_scatter = np.ravel(xv)[Hind != 0]
+        y_scatter = np.ravel(yv)[Hind != 0]
+        z_density = np.ravel(sH)[Hind != 0]
+
+        non_zero_mask = z_density != 0
+        x_scatter_nz = x_scatter[non_zero_mask]
+        y_scatter_nz = y_scatter[non_zero_mask]
+        z_density_nz = z_density[non_zero_mask]
+        z_norm = ((z_density_nz - z_density_nz.min()) /
+                  (z_density_nz.ptp() + 1e-8)) if len(z_density_nz) > 0 else np.array([])
+
+        if len(z_density_nz) > 0:
+            scatter_plot = ax.scatter(x_scatter_nz, y_scatter_nz, edgecolor='none',
+                                      c=z_norm, cmap=cmap, alpha=alpha, s=s)
+            cbar = fig.colorbar(scatter_plot, ax=ax)
+            cbar.set_label('Density', fontproperties=FontProperties(family='Times New Roman', size=14))
+            cbar.ax.tick_params(labelsize=14)
+            
+            cbar.set_ticks([0, 0.2, 0.4, 0.6, 0.8, 1])
+            cbar.set_ticklabels(['0', '0.2', '0.4', '0.6', '0.8', '1'])
+
+            for label in cbar.ax.get_yticklabels():
+                label.set_fontproperties(FontProperties(family='Times New Roman', size=10))
+
+        ax.plot([axis_min, axis_max], [axis_min, axis_max], 'b--', lw=1.5)
+        ax.set_xlim(axis_min, axis_max)
+        ax.set_ylim(axis_min, axis_max)
+        ax.grid(True, linestyle='--', alpha=0.7)
+
+        font_axes = FontProperties(family='Times New Roman', size=14)
+        ax.set_xlabel(f'True {param_configs[param]["name"]}', fontproperties=font_axes)
+        ax.set_ylabel(f'Predicted {param_configs[param]["name"]}', fontproperties=font_axes)
+
+        textstr = (f"RMSE = {rmse:.3f} {param_configs[param]['unit']}\n"
+                   f"MAE  = {mae:.3f} {param_configs[param]['unit']}\n"
+                   f"R²   = {r2:.3f}")
+        font_stats = FontProperties(family='Times New Roman', size=15, weight='bold')
+        ax.text(0.03, 0.97, textstr, transform=ax.transAxes,
+                fontproperties=font_stats, color='red',
+                verticalalignment='top', horizontalalignment='left')
+
+        ax.set_title(f"{param.upper()} Comparison", fontproperties=FontProperties(family='Times New Roman', size=16))
+
+        logger.info(f"{param.upper()} → RMSE={rmse:.3f}, MAE={mae:.3f}, R²={r2:.3f}")
+
     plt.tight_layout()
     plt.savefig(save_path, dpi=300, bbox_inches='tight')
     plt.close()
-    
-    logger.info(f"Combined scatter comparison saved to {save_path}")
+    logger.info(f"Fancy scatter comparison saved to {save_path}")
+
 
 def plot_overall_scatter_comparison(pred_data: np.ndarray, label_data: np.ndarray, 
                     masks: np.ndarray, param: str, save_path: str, 
