@@ -162,7 +162,7 @@ class QuickestFlux(FirstOrderFlux):
         Nb_tilde = torch.minimum(Nb_tilde, torch.minimum(torch.tensor(1.0), Nclimit))
         
         Nb_rev = N_u + Nb_tilde * DQ  # reverse calculation
-        CFAC = (2 * torch.abs(Nc_tilde - 0.5)).to(torch.int32)  # mixing coefficient
+        CFAC = torch.clamp(torch.floor(2.0 * torch.abs(Nc_tilde - 0.5)), 0.0, 1.0)
         Nb = (1-CFAC) * Nb_rev + CFAC * N_c
         
         return Nb
