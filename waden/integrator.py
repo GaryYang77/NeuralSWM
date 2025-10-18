@@ -107,7 +107,9 @@ class ModelAdvance(nn.Module):
         depthy = torch.cat((depth[:,:,-2:-1,:,:], depth[:,:,:,:,:], depth[:,:,0:1,:,:]), dim=2)
         DdDx = 0.5 * (torch.diff(depthx[:,:-1,:,:,:], dim=1) + torch.diff(depthx[:,1:,:,:,:], dim=1)) / metadata['Dlon']
         DdDy = 0.5 * (torch.diff(depthy[:,:,:-1,:,:], dim=2) + torch.diff(depthy[:,:,1:,:,:], dim=2)) / metadata['Dlat']
-
+        if metadata['coordinate_type'] == 'Spherical':
+            DdDx = DdDx / (metadata['r_earth'] * metadata['cosLAT'])
+            DdDy = DdDy / metadata['r_earth']
         DdDx[~land_mask] = 0; DdDy[~land_mask] = 0
 
         metadata['wavenum'][~land_mask.expand_as(metadata['wavenum'])] = 0

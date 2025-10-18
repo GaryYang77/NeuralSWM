@@ -164,11 +164,12 @@ class QuickestFlux(FirstOrderFlux):
         
         CFL = torch.clamp(torch.abs(CFL), min=self.eps)
         Nclimit = Nc_tilde / CFL
-        Nb_tilde = torch.minimum(Nb_tilde, torch.minimum(torch.tensor(1.0, device=N.device), Nclimit))
+        Nb_tilde = torch.minimum(Nb_tilde, torch.clamp(Nclimit, max=1.0))
         
         Nb_rev = N_u + Nb_tilde * DQ
-        # CFAC = torch.clamp(torch.floor(2.0 * torch.abs(Nc_tilde - 0.5)), 0.0, 1.0)
-        CFAC = torch.round(2.0 * torch.abs(Nc_tilde - 0.5))
+        # Definition of CFAC see Page 129 of WW3 Manual v6.07, it helps to judge the monotonicity.
+        # If |Nc_tilde - 0.5| < 0.5 means 0 < Nc_tilde <= 1, then use Nb_rev; else use Nc_rev.
+        CFAC = torch.clamp(torch.floor(2.0 * torch.abs(Nc_tilde - 0.5)), 0.0, 1.0)
 
         return (1.0 - CFAC) * Nb_rev + CFAC * N_c
 
