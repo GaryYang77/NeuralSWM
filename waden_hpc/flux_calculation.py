@@ -279,8 +279,6 @@ class ThetaFlux(FirstOrderFlux):
         CFL = torch.clamp(torch.abs(CFL), min=self.eps)
 
         Nclimit = ((N_c / CFL) - N_u) / DQNZ
-        # Nclimit = Nc_tilde / CFL
-        # Nclimit = torch.clamp(Nclimit, max=1.0)
         Nb_tilde = torch.minimum(Nb_tilde, torch.clamp(Nclimit, max=1.0))
         Nb_tilde = torch.where(DQ < 0,
                             torch.maximum(Nb_tilde, Nclimit),
@@ -297,7 +295,6 @@ class ThetaFlux(FirstOrderFlux):
         CFAC = torch.clamp(torch.floor(2.0 * torch.abs(Nc_tilde - 0.5)), 0.0, 1.0)
 
         return (1.0 - CFAC) * Nb_rev  + CFAC * Nc_rev
-        # return Nc_rev
 
     def calculate_flux(
         self,
