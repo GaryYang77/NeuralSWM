@@ -90,8 +90,49 @@ def get_directional_colormap():
     cmap = LinearSegmentedColormap.from_list('directional', colors, N=n_bins)
     return cmap
 
+def calculate_circular_metrics(pred_valid: np.ndarray, label_valid: np.ndarray, 
+                               metric_type: str = 'RMSE'):
+    """
+    计算环状变量（如MWD）的误差指标，使用向量化角度差法
+    
+    Args:
+        pred_valid: 预测值（度）
+        label_valid: 真实值（度）
+        metric_type: 指标类型 ['RMSE', 'MAE', 'Bias']
+        
+    Returns:
+        metric_value: 计算的指标值
+    """
+    # 转换为弧度
+    pred_rad = np.deg2rad(pred_valid)
+    label_rad = np.deg2rad(label_valid)
+    
+    # 将角度转换为单位向量
+    pred_x, pred_y = np.cos(pred_rad), np.sin(pred_rad)
+    label_x, label_y = np.cos(label_rad), np.sin(label_rad)
+    
+    # 计算向量点积（余弦值）
+    cos_d = np.clip(pred_x * label_x + pred_y * label_y, -1.0, 1.0)
+    
+    # 通过反余弦得到角度差（度）
+    delta_deg = np.rad2deg(np.arccos(cos_d))
+    
+    if metric_type == 'RMSE':
+        return np.sqrt(np.mean(delta_deg**2))
+    elif metric_type == 'MAE':
+        return np.mean(delta_deg)
+    elif metric_type == 'Bias':
+        # 对于环状变量，bias需要特殊处理
+        # 计算向量平均方向的偏差
+        mean_pred_x, mean_pred_y = np.mean(pred_x), np.mean(pred_y)
+        mean_label_x, mean_label_y = np.mean(label_x), np.mean(label_y)
+        mean_cos_d = np.clip(mean_pred_x * mean_label_x + mean_pred_y * mean_label_y, -1.0, 1.0)
+        return np.rad2deg(np.arccos(mean_cos_d))
+    else:
+        raise ValueError(f"Unknown metric_type: {metric_type}")
+
 def calculate_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.ndarray, 
-                                        masks: np.ndarray, metric_type='RMSE'):
+                                        masks: np.ndarray, metric_type='RMSE', target_var='swh'):
     """
     基于积分参数计算空间分布的评估指标
     
@@ -100,12 +141,16 @@ def calculate_spatial_metrics_from_params(pred_params: np.ndarray, label_params:
         label_params: [B, L, W, H] 真实积分参数
         masks: [B, L, W, H] 掩码
         metric_type: 指标类型
+        target_var: 目标变量 ['swh', 'mwd', 'mwp']
         
     Returns:
         spatial_metrics: [W, H] 空间指标分布
     """
     B, L, W, H = pred_params.shape
     spatial_metrics = np.full((W, H), np.nan)
+    
+    # 判断是否为环状变量
+    is_circular = (target_var == 'mwd')
     
     for i in range(W):
         for j in range(H):
@@ -124,17 +169,24 @@ def calculate_spatial_metrics_from_params(pred_params: np.ndarray, label_params:
                 pred_clean = pred_valid[valid_idx]
                 label_clean = label_valid[valid_idx]
                 
-                if metric_type == 'RMSE':
-                    spatial_metrics[i, j] = np.sqrt(mean_squared_error(label_clean, pred_clean))
-                elif metric_type == 'MAE':
-                    spatial_metrics[i, j] = mean_absolute_error(label_clean, pred_clean)
-                elif metric_type == 'R2':
-                    try:
-                        spatial_metrics[i, j] = r2_score(label_clean, pred_clean)
-                    except:
-                        spatial_metrics[i, j] = np.nan
-                elif metric_type == 'Relative_Error':
-                    spatial_metrics[i, j] = np.mean(np.abs((pred_clean - label_clean) / (label_clean + 1e-8)))
+                if is_circular and metric_type in ['RMSE', 'MAE']:
+                    # 使用向量化角度差法计算环状变量的误差
+                    spatial_metrics[i, j] = calculate_circular_metrics(
+                        pred_clean, label_clean, metric_type
+                    )
+                else:
+                    # 非环状变量使用标准方法
+                    if metric_type == 'RMSE':
+                        spatial_metrics[i, j] = np.sqrt(mean_squared_error(label_clean, pred_clean))
+                    elif metric_type == 'MAE':
+                        spatial_metrics[i, j] = mean_absolute_error(label_clean, pred_clean)
+                    elif metric_type == 'R2':
+                        try:
+                            spatial_metrics[i, j] = r2_score(label_clean, pred_clean)
+                        except:
+                            spatial_metrics[i, j] = np.nan
+                    elif metric_type == 'Relative_Error':
+                        spatial_metrics[i, j] = np.mean(np.abs((pred_clean - label_clean) / (label_clean + 1e-8)))
     
     return spatial_metrics
 
@@ -319,7 +371,7 @@ def plot_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.n
     
     for metric in metrics_to_plot:
         spatial_metrics[metric] = calculate_spatial_metrics_from_params(
-            pred_params, label_params, masks, metric
+            pred_params, label_params, masks, metric, target_var
         )
     
     # 创建图形
@@ -762,11 +814,18 @@ def plot_overall_scatter_comparison(pred_data: np.ndarray, label_data: np.ndarra
         logger.warning(f"No valid data for {param} scatter plot")
         return
     
-    # 计算指标
-    mse = mean_squared_error(label_valid, pred_valid)
-    rmse = np.sqrt(mse)
-    mae = mean_absolute_error(label_valid, pred_valid)
-    r2 = r2_score(label_valid, pred_valid)
+    # 计算指标 - 对MWD使用向量化角度差法
+    if param == 'mwd':
+        # 使用向量化角度差法
+        rmse = calculate_circular_metrics(pred_valid, label_valid, 'RMSE')
+        mae = calculate_circular_metrics(pred_valid, label_valid, 'MAE')
+        r2 = r2_score(label_valid, pred_valid)
+    else:
+        # 非环状变量使用标准方法
+        mse = mean_squared_error(label_valid, pred_valid)
+        rmse = np.sqrt(mse)
+        mae = mean_absolute_error(label_valid, pred_valid)
+        r2 = r2_score(label_valid, pred_valid)
     
     # 创建图形
     fig, ax = plt.subplots(1, 1, figsize=(8, 8))
@@ -837,15 +896,27 @@ def plot_metrics_vs_timestep(pred_data: np.ndarray, label_data: np.ndarray,
         label_valid = label_flat[valid_mask]
         
         if len(pred_valid) > 0:
-            # 计算指标
-            mse = mean_squared_error(label_valid, pred_valid)
-            rmse = np.sqrt(mse)
-            mae = mean_absolute_error(label_valid, pred_valid)
-            try:
-                r2 = r2_score(label_valid, pred_valid)
-            except:
-                r2 = np.nan
-            bias = np.mean(pred_valid - label_valid)
+            # 计算指标 - 对MWD使用向量化角度差法
+            if param == 'mwd':
+                # 使用向量化角度差法
+                rmse = calculate_circular_metrics(pred_valid, label_valid, 'RMSE')
+                mae = calculate_circular_metrics(pred_valid, label_valid, 'MAE')
+                try:
+                    r2 = r2_score(label_valid, pred_valid)
+                except:
+                    r2 = np.nan
+                # 对于环状变量的bias也使用特殊计算
+                bias = calculate_circular_metrics(pred_valid, label_valid, 'Bias')
+            else:
+                # 非环状变量使用标准方法
+                mse = mean_squared_error(label_valid, pred_valid)
+                rmse = np.sqrt(mse)
+                mae = mean_absolute_error(label_valid, pred_valid)
+                try:
+                    r2 = r2_score(label_valid, pred_valid)
+                except:
+                    r2 = np.nan
+                bias = np.mean(pred_valid - label_valid)
             
             metrics_by_timestep['rmse'].append(rmse)
             metrics_by_timestep['mae'].append(mae)
@@ -1006,7 +1077,24 @@ def plot_overall_statistics(pred_data: np.ndarray, label_data: np.ndarray,
     axes[0, 0].grid(True, alpha=0.3)
     
     # 2. 误差直方图
-    error = pred_valid - label_valid
+    # 对MWD使用向量化角度差法计算误差
+    if param == 'mwd':
+        # 转换为弧度
+        pred_rad = np.deg2rad(pred_valid)
+        label_rad = np.deg2rad(label_valid)
+        
+        # 将角度转换为单位向量
+        pred_x, pred_y = np.cos(pred_rad), np.sin(pred_rad)
+        label_x, label_y = np.cos(label_rad), np.sin(label_rad)
+        
+        # 计算向量点积（余弦值）
+        cos_d = np.clip(pred_x * label_x + pred_y * label_y, -1.0, 1.0)
+        
+        # 通过反余弦得到角度差（度）
+        error = np.rad2deg(np.arccos(cos_d))
+    else:
+        error = pred_valid - label_valid
+        
     axes[0, 1].hist(error, bins=50, alpha=0.7, edgecolor='black')
     axes[0, 1].set_xlabel(f'Error ({param_name})')
     axes[0, 1].set_ylabel('Count')
@@ -1031,8 +1119,13 @@ def plot_overall_statistics(pred_data: np.ndarray, label_data: np.ndarray,
     for i in range(n_bins):
         mask_bin = (label_valid >= bin_edges[i]) & (label_valid < bin_edges[i + 1])
         if np.sum(mask_bin) > 0:
-            rmse_bin = np.sqrt(np.mean((pred_valid[mask_bin] - label_valid[mask_bin]) ** 2))
-            bias_bin = np.mean(pred_valid[mask_bin] - label_valid[mask_bin])
+            # 对MWD使用向量化角度差法
+            if param == 'mwd':
+                rmse_bin = calculate_circular_metrics(pred_valid[mask_bin], label_valid[mask_bin], 'RMSE')
+                bias_bin = calculate_circular_metrics(pred_valid[mask_bin], label_valid[mask_bin], 'Bias')
+            else:
+                rmse_bin = np.sqrt(np.mean((pred_valid[mask_bin] - label_valid[mask_bin]) ** 2))
+                bias_bin = np.mean(pred_valid[mask_bin] - label_valid[mask_bin])
             bin_rmse.append(rmse_bin)
             bin_bias.append(bias_bin)
         else:
