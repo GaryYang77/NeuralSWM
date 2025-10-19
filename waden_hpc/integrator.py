@@ -138,6 +138,9 @@ class ModelAdvance(nn.Module):
         # depthy = nn.functional.pad(depth, (0,0,0,0,0,0,1,1), mode='replicate')
         DdDx = 0.5 * ((depthx[:, 2:, ...] - depthx[:, 1:-1, ...]) + (depthx[:, 1:-1, ...] - depthx[:, :-2, ...])) / metadata['Dlon']
         DdDy = 0.5 * ((depthy[:, :, 2:, ...] - depthy[:, :, 1:-1, ...]) + (depthy[:, :, 1:-1, ...] - depthy[:, :, :-2, ...])) / metadata['Dlat']
+        if metadata['coordinate_type'] == 'Spherical':
+            DdDx = DdDx / (metadata['r_earth'] * metadata['cosLAT'])
+            DdDy = DdDy / metadata['r_earth']
         DdDx = DdDx * land_mask
         DdDy = DdDy * land_mask
         

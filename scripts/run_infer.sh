@@ -16,6 +16,7 @@ COMPILE=True
 
 SAMPLE_INDICES=""
 VIZ_SAMPLES=""
+SAVE_SPECTRA_SAMPLES="0,40"
 SAVE_SAMPLE_NC=false
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_validate_norm_stats.json"
@@ -59,6 +60,10 @@ while [[ $# -gt 0 ]]; do
             VIZ_SAMPLES="$2"
             shift 2
             ;;
+        --save-spectra-samples)
+            SAVE_SPECTRA_SAMPLES="$2"
+            shift 2
+            ;;
         --save-sample-nc)
             SAVE_SAMPLE_NC=false
             shift
@@ -91,6 +96,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --device DEVICE            Device (cuda:0, cuda:1, cpu, default: cuda:0)"
             echo "  --sample-indices INDICES   Sample indices (e.g., '0:4200:6' or '0,100,200')"
             echo "  --viz-samples INDICES      Samples for detailed viz (e.g., '0,500,1000')"
+            echo "  --save-spectra-samples INDICES  Samples to save complete spectra (e.g., '0,100,200')"
             echo "  --compile                  Enable model compilation"
             echo "  --rescale-forcings         Use raw normalized forcing values"
             echo "  --norm-stats-path PATH     Path to normalization statistics JSON file"
@@ -169,6 +175,10 @@ if [[ ! -z "$VIZ_SAMPLES" ]]; then
     CMD="$CMD --viz-samples \"$VIZ_SAMPLES\""
 fi
 
+if [[ ! -z "$SAVE_SPECTRA_SAMPLES" ]]; then
+    CMD="$CMD --save-spectra-samples \"$SAVE_SPECTRA_SAMPLES\""
+fi
+
 if [[ "$NO_COMPILE" == true ]]; then
     CMD="$CMD --no-compile"
 fi
@@ -192,6 +202,7 @@ echo "Lead Time: $LEAD_TIME"
 echo "Device: $DEVICE"
 echo "Sample Indices: $SAMPLE_INDICES"
 echo "Viz Samples: $VIZ_SAMPLES"
+echo "Spectra Samples: $SAVE_SPECTRA_SAMPLES"
 echo "Compile: $COMPILE"
 echo "Save Sample NC: $SAVE_SAMPLE_NC"
 echo "Rescale Forcings: $RESCALE_FORCINGS"

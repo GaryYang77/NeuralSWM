@@ -429,7 +429,7 @@ class SplitParameterization(nn.Module):
             self.feature_generators[stot_name] = components['embedding']
             self.networks[stot_name] = components['network']
 
-        self.thflux_calculator = flux_calculation.QuickestFlux()
+        self.thflux_calculator = flux_calculation.ThetaFlux()
         self.kflux_calculator = flux_calculation.WavenumberFlux()
     
     def apply_kflux_prog(

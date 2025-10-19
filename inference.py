@@ -226,6 +226,60 @@ def save_results_and_visualize(
                 )
                 logger.info(f"Created visualization for {var} sample {original_sample_idx}")
 
+def save_sample_spectra(
+    sample_idx: int,
+    predictions: np.ndarray,
+    spec_label: np.ndarray,
+    forcings: np.ndarray,
+    bathy: np.ndarray,
+    mask: np.ndarray,
+    actual_times: np.ndarray,
+    ds_info: Dict,
+    results_dir: str
+):
+    """
+    保存单个样本的完整谱数据到NetCDF文件
+    
+    Args:
+        sample_idx: 样本索引
+        predictions: 预测的波浪谱 [lead_time, lon, lat, direction, frequency]
+        spec_label: 真实的波浪谱 [lead_time, lon, lat, direction, frequency]
+        forcings: 强迫场数据 [lead_time, lon, lat, forcing_type]
+        bathy: 水深数据 [lead_time, lon, lat]
+        mask: 掩码数据 [lon, lat]
+        actual_times: 实际时间序列 [lead_time]
+        ds_info: 数据集信息字典
+        results_dir: 结果保存目录
+    """
+    # 创建样本数据集
+    coords = {
+        'time_step': range(len(actual_times)),
+        'lon': ds_info['lon'],
+        'lat': ds_info['lat'],
+        'direction': ds_info['theta'],
+        'frequency': ds_info['freq']
+    }
+    
+    data_vars = {
+        'spectrum_pred': (('time_step', 'lon', 'lat', 'direction', 'frequency'), predictions),
+        'spectrum_true': (('time_step', 'lon', 'lat', 'direction', 'frequency'), spec_label),
+        'forcings': (('time_step', 'lon', 'lat', 'forcing_type'), forcings),
+        'bathymetry': (('time_step', 'lon', 'lat'), bathy),
+        'mask': (('lon', 'lat'), mask),
+        'actual_time': (('time_step',), actual_times)
+    }
+    
+    sample_ds = xr.Dataset(data_vars, coords=coords)
+    sample_ds.attrs['sample_index'] = sample_idx
+    sample_ds.attrs['description'] = f'Detailed wave spectra for sample {sample_idx}'
+    sample_ds.attrs['created'] = datetime.now().isoformat()
+    
+    # 保存
+    output_path = os.path.join(results_dir, "sample_spectra", f"sample_{sample_idx:06d}.nc")
+    sample_ds.to_netcdf(output_path)
+    
+    logger.info(f"Sample {sample_idx} spectra saved to {output_path}")
+
 def _denormalize_forcings(forcings, norm_factors):
     """反归一化强迫场数据"""
     if norm_factors is None:
@@ -248,6 +302,7 @@ def run_inference(
     lead_time: int,
     sample_indices: Optional[List[int]] = None,
     create_viz_for_samples: Optional[List[int]] = None,
+    save_spectra_samples: Optional[List[int]] = None,
     device_str: str = "cuda:0",
     compile_model: bool = True,
     save_sample_results: bool = False,
@@ -266,6 +321,7 @@ def run_inference(
         lead_time: 预测时长
         sample_indices: 要处理的样本索引列表
         create_viz_for_samples: 需要创建详细可视化的样本索引列表
+        save_spectra_samples: 需要保存完整谱数据的样本索引列表
         device_str: 设备字符串
         compile_model: 是否编译模型以优化推理性能
         save_sample_results: 是否保存样本结果
@@ -342,6 +398,28 @@ def run_inference(
         pred_params = calculate_wave_parameters(predictions.cpu().numpy(), freq=ds_info['freq'], theta=ds_info['theta'])
         label_params = calculate_wave_parameters(batch_data['spec_label'].cpu().numpy(), freq=ds_info['freq'], theta=ds_info['theta'])
 
+        # 保存感兴趣样本的完整谱数据
+        if save_spectra_samples:
+            predictions_np = predictions.cpu().numpy()
+            spec_label_np = batch_data['spec_label'].cpu().numpy()
+            forcings_np = batch_data['forcings'].cpu().numpy()
+            bathy_np = batch_data['bathy'].cpu().numpy()
+            mask_np = batch_data['mask'].cpu().numpy()
+            
+            for j, sample_idx in enumerate(batch_indices):
+                if sample_idx in save_spectra_samples:
+                    save_sample_spectra(
+                        sample_idx=sample_idx,
+                        predictions=predictions_np[j],
+                        spec_label=spec_label_np[j],
+                        forcings=forcings_np[j],
+                        bathy=bathy_np[j].squeeze(-1),
+                        mask=mask_np[j].squeeze(-1),
+                        actual_times=actual_times_batch[j],
+                        ds_info=ds_info,
+                        results_dir=results_dir
+                    )
+
         integral_params_list.append({
             'indices': batch_indices,
             'predictions': pred_params,
@@ -394,6 +472,8 @@ def parse_args():
                        help='Sample indices to process. Format: "start:end:step" or comma-separated list')
     parser.add_argument('--viz-samples', type=str, default=None,
                        help='Sample indices for detailed visualization. Format: comma-separated list')
+    parser.add_argument('--save-spectra-samples', type=str, default=None,
+                       help='Sample indices to save complete spectra data. Format: comma-separated list')
     parser.add_argument('--save-sample-nc', type=bool, default=False,
                        help='Path to save sample results as .nc file')
 
@@ -444,11 +524,17 @@ if __name__ == '__main__':
         viz_samples = parse_sample_indices(args.viz_samples, max_samples)
     else:
         viz_samples = list(range(0, 700, 60))
+    if args.save_spectra_samples:
+        spectra_samples = parse_sample_indices(args.save_spectra_samples, max_samples)
+    else:
+        spectra_samples = None
     
     logger.info(f"Inference configuration: {vars(args)}")
     logger.info(f"Processing {len(sample_indices)} samples")
     if viz_samples:
         logger.info(f"Creating detailed visualizations for {len(viz_samples)} samples")
+    if spectra_samples:
+        logger.info(f"Saving complete spectra data for {len(spectra_samples)} samples")
     
     run_inference(
         data_path=args.data_path,
@@ -459,6 +545,7 @@ if __name__ == '__main__':
         lead_time=args.lead_time,
         sample_indices=sample_indices,
         create_viz_for_samples=viz_samples,
+        save_spectra_samples=spectra_samples,
         device_str=args.device,
         compile_model=args.compile,
         save_sample_results=args.save_sample_nc,

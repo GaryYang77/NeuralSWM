@@ -221,7 +221,8 @@ class ThetaTendency(BaseTendency):
             pass  # Current handling implementation can be added here
         
         safe_wavenum = torch.clamp(metadata['wavenum'], min=self.eps)
-        VCTH = metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
+        # VCTH = metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
+        VCTH = -metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
         VCTH = torch.nan_to_num(VCTH, nan=0.0, posinf=0.0, neginf=0.0)
         
         # Calculate spherical coordinate correction term
