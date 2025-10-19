@@ -692,7 +692,7 @@ def plot_combined_scatter_comparison(pred_params: Dict, label_params: Dict,
         y_scatter_nz = y_scatter[non_zero_mask]
         z_density_nz = z_density[non_zero_mask]
         z_norm = ((z_density_nz - z_density_nz.min()) /
-                  (z_density_nz.ptp() + 1e-8)) if len(z_density_nz) > 0 else np.array([])
+                  (np.ptp(z_density_nz) + 1e-8)) if len(z_density_nz) > 0 else np.array([])
 
         if len(z_density_nz) > 0:
             scatter_plot = ax.scatter(x_scatter_nz, y_scatter_nz, edgecolor='none',
