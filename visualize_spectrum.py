@@ -172,6 +172,9 @@ def plot_spectrum_comparison(
     if vmax_global == 0:
         vmax_global = 1  # 避免除以0
     
+    # 用于存储第一个contour对象，用于创建共享colorbar
+    contour_for_cbar = None
+    
     # 绘制每个时间步
     for i, t_idx in enumerate(selected_indices):
         # 提取当前时间步的数据
@@ -196,18 +199,14 @@ def plot_spectrum_comparison(
         contour_pred = ax_pred.contourf(Theta, R, pred_plot, levels=50, 
                                        cmap='hot_r', vmin=vmin_global, vmax=vmax_global)
         
-        # 添加colorbar - 使用统一的vmin和vmax
-        cbar_pred = plt.colorbar(contour_pred, ax=ax_pred, pad=0.1, shrink=0.8)
-        cbar_pred.set_label('Energy Density (m²/Hz/°)', fontsize=10)
+        # 保存第一个contour对象用于创建colorbar
+        if contour_for_cbar is None:
+            contour_for_cbar = contour_pred
         
         # 绘制真实谱（第二行） - 使用全局统一的颜色范围
         ax_true = axes[1, i]
         contour_true = ax_true.contourf(Theta, R, true_plot, levels=50, 
                                        cmap='hot_r', vmin=vmin_global, vmax=vmax_global)
-        
-        # 添加colorbar - 使用统一的vmin和vmax
-        cbar_true = plt.colorbar(contour_true, ax=ax_true, pad=0.1, shrink=0.8)
-        cbar_true.set_label('Energy Density (m²/Hz/°)', fontsize=10)
         
         # 添加统计信息
         pred_max = np.max(pred_plot)
@@ -239,9 +238,18 @@ def plot_spectrum_comparison(
         title_text = f'Wave Spectrum Comparison at Point (lon_idx={lon_idx}, lat_idx={lat_idx})'
     
     # 设置总标题
-    fig.suptitle(title_text, fontsize=16, y=0.99)
+    fig.suptitle(title_text, fontsize=16, y=0.98)
     
-    plt.tight_layout(rect=[0, 0, 1, 0.97], h_pad=3.0)
+    # 先调整布局，为colorbar留出空间
+    plt.tight_layout(rect=[0, 0.08, 1, 0.96], h_pad=3.0, w_pad=2.0)
+    
+    # 创建横向的共享 colorbar，放在图像底部
+    # 使用所有子图作为参考
+    cbar_ax = fig.add_axes([0.15, 0.02, 0.7, 0.02])  # [left, bottom, width, height]
+    cbar = fig.colorbar(contour_for_cbar, cax=cbar_ax, orientation='horizontal')
+    cbar.set_label('Energy Density (m²/Hz/°)', 
+                   fontsize=12, fontweight='normal', family='Times New Roman')
+    cbar.ax.tick_params(labelsize=10)
     
     # 保存或显示
     if save_path:
