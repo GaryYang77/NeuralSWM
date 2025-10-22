@@ -284,3 +284,4 @@ train_mac.py
 train_wandb.py
 inference_compile.py
 read_nc_files.py
+metric_compare*
