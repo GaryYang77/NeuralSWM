@@ -26,7 +26,7 @@ from visualization import create_training_summary_report
 
 logger = create_logger()
 def create_dataloaders(processed_data_path, lead_time, batch_size, train_split_ratio, num_workers, 
-                       rescale_forcings=True, norm_stats_path="./data/data_validate_norm_stats.json"):
+                       rescale_forcings=True, norm_stats_path="./data/data_validate_norm_stats.json", sparse_mask_path=None):
     logger.info("Creating DataLoaders with Lazy Loading")
     with xr.open_dataset(processed_data_path) as ds:
         total_samples = ds.dims['batch']
@@ -40,9 +40,9 @@ def create_dataloaders(processed_data_path, lead_time, batch_size, train_split_r
     logger.info(f"Train set size: {len(train_indices)}, Validation set size: {len(val_indices)}")
     
     train_dataset = WaveSequenceDataset(processed_data_path, train_indices, lead_time,
-                                        rescale_forcings=rescale_forcings, norm_stats_path=norm_stats_path)
+                                        rescale_forcings=rescale_forcings, norm_stats_path=norm_stats_path, sparse_mask_path=sparse_mask_path)
     val_dataset = WaveSequenceDataset(processed_data_path, val_indices, lead_time,
-                                       rescale_forcings=rescale_forcings, norm_stats_path=norm_stats_path)
+                                       rescale_forcings=rescale_forcings, norm_stats_path=norm_stats_path, sparse_mask_path=sparse_mask_path)
 
     train_loader = DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True, 
@@ -103,7 +103,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         prefetcher = Prefetcher(train_loader, device)
         pbar = tqdm(prefetcher, desc=f"Epoch {epoch+1}/{epochs} [Train]", total=len(train_loader))
         
-        for i, (spec_ini, forcings, bathy, spec_label, mask) in enumerate(pbar):
+        for i, (spec_ini, forcings, bathy, spec_label, mask, sparse_mask) in enumerate(pbar):
             with profiler.profile("1. Data Loading"):
                 spec_ini[torch.isnan(spec_ini)] = 0.0
                 spec_label[torch.isnan(spec_label)] = 0.0
@@ -135,7 +135,9 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     spec_output_rollout[:, step] = spec_next
 
             with profiler.profile("3. Loss Calculation"):
-                loss_mask = mask.unsqueeze(-1).expand_as(spec_label)
+                # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
+                # 他们的true都是海洋点，false都是陆地点。
+                loss_mask = sparse_mask.unsqueeze(-1).expand_as(spec_label)
                 loss = loss_func(torch.masked_select(spec_output_rollout, loss_mask), torch.masked_select(spec_label, loss_mask))
                 loss = loss.mean()
             
@@ -160,7 +162,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         with torch.no_grad():
             # 为了性能，验证集也可以用 Prefetcher
             val_prefetcher = Prefetcher(val_loader, device)
-            for spec_ini_v, forcings_v, bathy_v, spec_label_v, mask_v in val_prefetcher:
+            for spec_ini_v, forcings_v, bathy_v, spec_label_v, mask_v, sparse_mask_v in val_prefetcher:
                 spec_ini_v[torch.isnan(spec_ini_v)] = 0.0
                 spec_label_v[torch.isnan(spec_label_v)] = 0.0
                 spec_ini_v = spec_ini_v.squeeze(1)
@@ -185,7 +187,9 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         boundary_condition=boundary_condition_v
                     )
                     spec_output_rollout_v[:, step] = spec_next_v
-                loss_mask_v = mask_v.unsqueeze(-1).expand_as(spec_label_v)
+                # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
+                # 他们的true都是海洋点，false都是陆地点。
+                loss_mask_v = sparse_mask_v.unsqueeze(-1).expand_as(spec_label_v)
                 loss_v = loss_func(torch.masked_select(spec_output_rollout_v, loss_mask_v), torch.masked_select(spec_label_v, loss_mask_v))
                 loss_v = loss_v.mean()
                 val_loss_sum += loss_v.item()
@@ -264,6 +268,8 @@ def parse_args():
                        help='Use raw normalized forcing values')
     parser.add_argument('--norm-stats-path', type=str, default="./data/data_train_norm_stats.json",
                        help='Path to normalization statistics JSON file')
+    parser.add_argument('--sparse-mask-path', type=str, default=None,
+                       help='Path to sparse mask file (.nc) for training')
     
     return parser.parse_args()
 
@@ -307,7 +313,9 @@ if __name__ == '__main__':
         train_loader, val_loader = create_dataloaders(
             processed_data_path=args.data_path, lead_time=args.lead_time,
             batch_size=args.batch_size, train_split_ratio=args.train_split_ratio,
-            num_workers=args.num_workers, rescale_forcings=args.rescale_forcings, norm_stats_path=args.norm_stats_path
+            num_workers=args.num_workers, rescale_forcings=args.rescale_forcings,
+            norm_stats_path=args.norm_stats_path,
+            sparse_mask_path=args.sparse_mask_path
         )
         logger.info("Loading dataset dimensions...")
         with xr.open_dataset(args.data_path) as ds:

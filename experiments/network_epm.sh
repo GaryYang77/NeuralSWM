@@ -27,6 +27,7 @@ NETWORK_CONFIGS=(
     "model_cnnfusionParam.gin"
     "model_unetParam.gin"
     "model_mlpParam.gin"
+    "model_splitParam.gin"
 )
 
 # === FIXED PARAMETERS (Usually don't need to change) ===
@@ -43,7 +44,7 @@ LEARNING_RATE=5e-4
 PATIENCE=10
 TRAIN_SPLIT_RATIO=0.9
 NUM_WORKERS=8
-DEVICE="cuda:5"
+DEVICE="cuda:1"
 USE_NPY=false
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="$WORK_DIR/data/data_train_norm_stats.json"
