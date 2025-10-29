@@ -42,7 +42,7 @@ integrator.ModelAdvance.apply_boundary_func = @boundary_process.apply_boundary_c
 # Tendency components
 tendencies.XTendency.flux_calculator = @flux_calculation.QuickestFlux()
 tendencies.YTendency.flux_calculator = @flux_calculation.QuickestFlux()
-tendencies.ThetaTendency.flux_calculator = @flux_calculation.QuickestFlux()
+tendencies.ThetaTendency.flux_calculator = @flux_calculation.ThetaFlux()
 tendencies.ThetaTendency.dsdd_calculator = @physics_calculation.calculate_depth_dispersion_derivative
 tendencies.KTendency.flux_calculator = @flux_calculation.WavenumberFlux()
 tendencies.KTendency.dsdd_calculator = @physics_calculation.calculate_depth_dispersion_derivative
@@ -65,18 +65,18 @@ integrator.StotIntegrator.alpha = 0.62e-4
 # Configure individual UNet networks
 wind_unet/UNet.in_channels = 2
 wind_unet/UNet.out_channels = 1
-wind_unet/UNet.base_channels = 32
-wind_unet/UNet.depth = 4
+wind_unet/UNet.base_channels = 16
+wind_unet/UNet.depth = 2
 
 sdn_unet/UNet.in_channels = 2
 sdn_unet/UNet.out_channels = 1
-sdn_unet/UNet.base_channels = 32
-sdn_unet/UNet.depth = 4
+sdn_unet/UNet.base_channels = 16
+sdn_unet/UNet.depth = 2
 
 wwinter_unet/UNet.in_channels = 2
 wwinter_unet/UNet.out_channels = 2
 wwinter_unet/UNet.base_channels = 32
-wwinter_unet/UNet.depth = 4
+wwinter_unet/UNet.depth = 2
 
 # Configure stot_generators with both embeddings and networks
 stot_generators = {
