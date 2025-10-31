@@ -21,6 +21,7 @@ TRAIN_SPLIT_RATIO=0.9
 NUM_WORKERS=8
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_train_norm_stats.json"
+SPARSE_MASK_PATH=""
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
@@ -85,6 +86,10 @@ while [[ $# -gt 0 ]]; do
             NORM_STATS_PATH="$2"
             shift 2
             ;;
+        --sparse-mask-path)
+            SPARSE_MASK_PATH="$2"
+            shift 2
+            ;;
         -h|--help)
             echo "Neural Wave Model Training Script"
             echo "Usage: $0 [options]"
@@ -105,6 +110,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --use-npy                  Use memory-mapped .npy dataset"
             echo "  --rescale-forcings         Use raw normalized forcing values"
             echo "  --norm-stats-path PATH     Path to normalization statistics JSON file"
+            echo "  --sparse-mask-path PATH    Path to sparse mask .nc file (optional)"
             echo "  -h, --help                 Show this help message"
             exit 0
             ;;
@@ -130,6 +136,10 @@ CMD="$CMD --train-split-ratio $TRAIN_SPLIT_RATIO"
 CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --device $DEVICE"
 CMD="$CMD --norm-stats-path \"$NORM_STATS_PATH\""
+
+if [[ -n "$SPARSE_MASK_PATH" ]]; then
+    CMD="$CMD --sparse-mask-path \"$SPARSE_MASK_PATH\""
+fi
 
 if [[ ! -z "$SAVE_DIR" ]]; then
     CMD="$CMD --save-dir \"$SAVE_DIR\""
@@ -162,6 +172,7 @@ echo "Device: $DEVICE"
 echo "Use NPY: $USE_NPY"
 echo "Rescale Forcings: $RESCALE_FORCINGS"
 echo "Norm Stats Path: $NORM_STATS_PATH"
+echo "Sparse Mask Path: ${SPARSE_MASK_PATH:-<none>}"
 echo "=========================================="
 echo "Command: $CMD"
 echo "=========================================="
