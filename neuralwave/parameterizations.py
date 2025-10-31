@@ -14,7 +14,7 @@ from waden_hpc import flux_calculation
 from neuralwave import mappers
 from neuralwave import transforms
 from neuralwave import embeddings
-from networks import UNet
+from networks import UNet, MLP
 
 @gin.register
 class BaseParameterization(nn.Module):
@@ -438,9 +438,6 @@ class SplitParameterization(nn.Module):
         stot_wwi: torch.Tensor,
         metadata: Optional[wavetypings.MetadataDict] = None,
     ) -> torch.Tensor:
-        """
-        需要再做一点改进，这里没有考虑波数边界。
-        """
         # kflx_minus, kflx_plus = self.kflux_calculator.calculate_flux(
         #     spectra, stot_wwi, Dgrid=metadata.get('DFreq'), target_dim=4, dt=metadata.get('dt_stot')
         # )
@@ -456,9 +453,6 @@ class SplitParameterization(nn.Module):
         stot_wwi: torch.Tensor,
         metadata: Optional[wavetypings.MetadataDict] = None,
     ) -> torch.Tensor:
-        """
-        需要再做一点改进，这里没有考虑角度周期性。
-        """
         thflx_minus, thflx_plus = self.thflux_calculator.calculate_flux(
             spectra, stot_wwi, Dgrid=metadata.get('DTH'), target_dim=3, dt=metadata.get('dt_stot')
         )
@@ -500,6 +494,73 @@ class SplitParameterization(nn.Module):
         # 将所有U-Net的输出相加(这个策略也可以调整)
         stot_image_sum = torch.stack(stot_list, dim=0).sum(dim=0)   # TODO：20251013--目前发现直接相加会导致输出爆炸
 
+        stot_final = self.spectra_detransform(stot_image_sum, mask=mask)
+
+        return stot_final
+
+@gin.register
+class ImproveSplitParameterization(SplitParameterization):
+    def __init__(
+        self, 
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        stot_generators: Dict[str, Dict[str, nn.Module]] = gin.REQUIRED,
+        spec_shape: tuple = (24, 30),  # (D, F)
+    ):
+        super().__init__(
+            spectra_entransform,
+            spectra_detransform,
+            spectra_mapper,
+            spatial_mapper,
+            stot_generators,
+            spec_shape
+        )
+
+        self.kflux_calculator = flux_calculation.WavenumberFlux2()
+    
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None
+    ) -> wavetypings.StotSpectra:
+        """
+        使用多个U-Net和动态特征工程进行参数化。
+        """
+        spectra = self.spectra_entransform(spectra, mask=mask)
+        
+        b, h, w, d, f = spectra.shape
+        num_spatial_points = b * h * w
+        
+        # [B, H, W, D, F] -> [B*H*W, 1, D, F]
+        spectra_points = spectra.reshape(num_spatial_points, 1, d, f)
+        
+        stot_list = []
+        for feature_name, stot_net in self.networks.items():
+            if feature_name == 'wwinter':
+                feature_map_1 = self.feature_generators[feature_name](spectra_points, environdata, metadata, num_spatial_points)
+                # 相比原版多了一个sdn特征生成器, 在WW这里希望能够加入地形的显性影响（思路来自k通量的计算公式）
+                # 2025.10.30: 相比原版抛开了spectra的输入，因为这里stot_image扮演的是Cg的角色，而Cg是一个与环境相关的变量，与频谱无关
+                # 2025.10.30: 之前容易跑崩，推测很大的问题就在与spectra的输入，导致大spectra -> 大Cg -> 大stot，形成正反馈，最终数值爆炸
+                # 2025.10.31: 已验证确实不会跑崩，但是sparse=0.1的效果不如预期。谱内传播好像不太准确，当前还在测试（scale和add spcetra）。
+                feature_map_2 = self.feature_generators['sdn'](spectra_points, environdata, metadata, num_spatial_points) 
+                feature_input = torch.cat([feature_map_1, feature_map_2], dim=1)
+                stot_image = stot_net(feature_input)
+                kstot_image = self.apply_kflux_prog(spectra, stot_image[:, 0:1].reshape(b, h, w, d, f), metadata)
+                stot_list.append(kstot_image)   # [1, B, H, W, D, F]
+                thstot_image = self.apply_thflux_prog(spectra, stot_image[:, 1:2].reshape(b, h, w, d, f), metadata)
+                stot_list.append(thstot_image)   # [1, B, H, W, D, F]
+            else:
+                feature_map = self.feature_generators[feature_name](spectra_points, environdata, metadata, num_spatial_points)
+                feature_input = torch.cat([spectra_points, feature_map], dim=1)
+                stot_image = stot_net(feature_input)
+                stot_image = stot_image.reshape(b, h, w, d, f)
+                stot_list.append(stot_image)   # [B, H, W, D, F]
+
+        stot_image_sum = torch.stack(stot_list, dim=0).sum(dim=0)
         stot_final = self.spectra_detransform(stot_image_sum, mask=mask)
 
         return stot_final
