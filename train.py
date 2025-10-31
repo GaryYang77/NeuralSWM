@@ -86,7 +86,8 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
     logger.info("Starting Model Training with Performance Profiling")
     model.to(device)
     loss_func = nn.MSELoss(reduction='none')
-    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=1e-5)
+    # optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=1e-5)
+    optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5, betas=(0.9, 0.99))
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=20, gamma=0.5)
 
     best_val_loss = float('inf')
