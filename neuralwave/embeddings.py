@@ -11,7 +11,7 @@ class BaseFeatureGenerator(nn.Module, ABC):
     """
     特征工程模块
     """
-    def __init__(self, spec_shape: tuple):
+    def __init__(self, spec_shape: tuple, scale_factor: float = 1.0):
         super().__init__()
         self.spec_D, self.spec_F = spec_shape
         # 这里使用 register_buffer 来保存一个非参数的张量
@@ -20,6 +20,7 @@ class BaseFeatureGenerator(nn.Module, ABC):
         self.register_buffer('embedding', initial_embedding)
         # 如果你想让它可学习，就用 nn.Parameter
         # self.embedding = nn.Parameter(initial_embedding)
+        self.scale_factor = scale_factor
 
     @abstractmethod
     def forward(
@@ -37,11 +38,12 @@ class BaseFeatureGenerator(nn.Module, ABC):
 @gin.register
 class ConstEmbeddings(BaseFeatureGenerator):
     """使用常数作为输入特征"""
-    def __init__(self, spec_shape: tuple = (24, 30)):
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 1.0):
         super().__init__(spec_shape)
         """
         constembeddings = 1
         """
+        self.scale_factor = scale_factor
     
     def forward(
         self, 
@@ -59,11 +61,12 @@ class ConstEmbeddings(BaseFeatureGenerator):
 @gin.register
 class BaseWindEmbeddings(BaseFeatureGenerator):
     """直接用风速作为输入特征"""
-    def __init__(self, spec_shape: tuple = (24, 30)):
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 1.0):
         super().__init__(spec_shape)
         """
         basewindembeddings = wind_u & wind_v
         """
+        self.scale_factor = scale_factor
     
     def forward(
         self, 
@@ -86,12 +89,13 @@ class BaseWindEmbeddings(BaseFeatureGenerator):
 @gin.register
 class BaseBathyEmbeddings(BaseFeatureGenerator):
     """直接用水深作为输入特征"""
-    def __init__(self, spec_shape: tuple = (24, 30)):
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 100.0):
         super().__init__(spec_shape)
         """
         basebathyembeddings = bathymetry
         """
-    
+        self.scale_factor = scale_factor
+
     def forward(
         self, 
         spectra_points: wavetypings.StationSpectra,
@@ -102,7 +106,7 @@ class BaseBathyEmbeddings(BaseFeatureGenerator):
         bathy = environdata.get('bathymetry').unsqueeze(-1).unsqueeze(-1)  # [b, h, w, 1, 1]
         weights = bathy.repeat(1,1,1,self.spec_D,self.spec_F).view(num_spatial_points, 1, self.spec_D, self.spec_F)  # [b, 1, d, f]
 
-        weights = weights / 100  # make sure the scale of features are similar
+        weights = weights / self.scale_factor  # make sure the scale of features are similar
         # print(f"BaseBathyEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
 
         return weights
@@ -110,12 +114,13 @@ class BaseBathyEmbeddings(BaseFeatureGenerator):
 @gin.register
 class WindEmbeddings(BaseFeatureGenerator):
     """基于风场数据 (u, v) 生成特征图。"""
-    def __init__(self, spec_shape: tuple = (24, 30)):
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 20.0):
         super().__init__(spec_shape)
         """
         windembeddings = (wind_u * sin(theta) + wind_v * cos(theta)) * Cg
         风场在各个方向上的投影 - 群速度
         """
+        self.scale_factor = scale_factor
 
     def forward(
         self, 
@@ -131,8 +136,8 @@ class WindEmbeddings(BaseFeatureGenerator):
         U_proj = wind_u * torch.sin(theta_rad) + wind_v * torch.cos(theta_rad)
         weights = U_proj * metadata.get('Cg')
 
-        weights = weights / 20  # 简单实现rescale
-        # print(f"WindEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+        weights = weights / self.scale_factor  # 简单实现rescale
+        print(f"WindEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
 
         return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
 
@@ -140,13 +145,14 @@ class WindEmbeddings(BaseFeatureGenerator):
 @gin.register
 class SdnEmbeddings(BaseFeatureGenerator):
     """基于水深等环境数据生成破碎和耗散的特征图。"""
-    def __init__(self, spec_shape: tuple = (24, 30)):
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 20.0):
         super().__init__(spec_shape)
         """
         sdnembeddings = (DdDx * sin(theta) + DdDy * cos(theta)) * DFreq * spectra_points
         地形梯度沿着方向的作用量 - 频率密度 - 频谱自身能量密度
         """
         # self.mapper = nn.Linear(1, self.spec_D * self.spec_F)
+        self.scale_factor = scale_factor
         
     def forward(
         self, 
@@ -175,16 +181,60 @@ class SdnEmbeddings(BaseFeatureGenerator):
         # 将bathymetry映射到与频率和方向相同的维度
         weights = bathy_proj.reshape(num_spatial_points, 1, self.spec_D, self.spec_F) * spectra_points  # 乘以频谱以体现其对频谱的影响
 
-        weights = weights / 20  # 简单实现rescale
+        weights = weights / self.scale_factor  # 简单实现rescale
         # print(f"SdnEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
 
         return weights
 
+@gin.register
+class SdnEmbeddings2(BaseFeatureGenerator):
+    """基于水深等环境数据生成破碎和耗散的特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 20.0):
+        super().__init__(spec_shape)
+        """
+        sdnembeddings = (DdDx * sin(theta) + DdDy * cos(theta)) * DFreq * spectra_points
+        地形梯度沿着方向的作用量 - 频率密度 - 频谱自身能量密度
+        """
+        # self.mapper = nn.Linear(1, self.spec_D * self.spec_F)
+        self.scale_factor = scale_factor
+        
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        depth = environdata.get('bathymetry')
+        # depth.shape: [2, 37, 45, 1, 1]
+        depth_3d = depth.squeeze(-1).squeeze(-1)
+        depthx_3d = nn.functional.pad(depth_3d.permute(0, 2, 1), (1,1), mode='circular').permute(0, 2, 1)
+        # For depthy, pad dim=2 (W)
+        depthy_3d = nn.functional.pad(depth_3d, (1,1), mode='replicate')
+        depthx = depthx_3d.unsqueeze(-1).unsqueeze(-1)
+        depthy = depthy_3d.unsqueeze(-1).unsqueeze(-1)
+        DdDx = 0.5 * ((depthx[:, 2:, ...] - depthx[:, 1:-1, ...]) + (depthx[:, 1:-1, ...] - depthx[:, :-2, ...])) / metadata['Dlon']
+        DdDy = 0.5 * ((depthy[:, :, 2:, ...] - depthy[:, :, 1:-1, ...]) + (depthy[:, :, 1:-1, ...] - depthy[:, :, :-2, ...])) / metadata['Dlat']
+        theta_reg = metadata.get('theta') * 180.0 / torch.pi  # 转为角度
+        theta_rad = ((180 - theta_reg) % 360) * torch.pi / 180.0  # 转为弧度并调整参考系
+
+        # 处理方式与wind类似，目的是得到地形在各个方向上的梯度作用
+        bathy_proj = DdDx * torch.sin(theta_rad) + DdDy * torch.cos(theta_rad)
+        bathy_proj = bathy_proj * metadata.get('DFreq')[None,None,None,None,:]  # 考虑频率分辨率的影响(谱密度信息)
+
+        # 将bathymetry映射到与频率和方向相同的维度
+        # 与之前版本不同，这里不乘以频谱值 (避免spectra迭代造成的数值不稳定)
+        weights = bathy_proj.reshape(num_spatial_points, 1, self.spec_D, self.spec_F)
+
+        weights = weights / self.scale_factor  # 简单实现rescale
+        print(f"SdnEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights
 
 @gin.register
 class WwInterEmbeddings(BaseFeatureGenerator):
     """生成波浪间相互作用的特征图。"""
-    def __init__(self, spec_shape: tuple = (24, 30)):
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 2.0):
         super().__init__(spec_shape)
         """
         wwinterembeddings = (wavenum + freq)
@@ -192,6 +242,7 @@ class WwInterEmbeddings(BaseFeatureGenerator):
         所以直接相加，也可以使得embedding1 + embedding2 = embedding3 + embedding4
         满足四波相互作用的基本条件
         """
+        self.scale_factor = scale_factor
         
     def forward(
         self, 
@@ -204,6 +255,7 @@ class WwInterEmbeddings(BaseFeatureGenerator):
         wave_freq = metadata.get('freq').expand_as(wave_num)  # [b, h, w, d, f]
         weights = wave_num + wave_freq
 
-        # print(f"WwInterEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+        weights = weights / self.scale_factor  # 简单实现rescale
+        print(f"WwInterEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
 
         return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
