@@ -293,6 +293,43 @@ def _denormalize_forcings(forcings, norm_factors):
     
     return forcings_denorm
 
+# --- Added: quick RMSE helpers ---
+def _rmse_masked(pred: np.ndarray, label: np.ndarray, mask: np.ndarray):
+    """
+    Compute RMSE with mask applied. Returns (rmse, sum_squared_error, n_samples).
+    pred/label: [B, L, W, H], mask: broadcastable to pred shape (bool)
+    """
+    # Align mask shape and ensure boolean
+    m = mask.astype(bool)
+    # Remove NaNs
+    valid = m & (~np.isnan(pred)) & (~np.isnan(label))
+    n = int(valid.sum())
+    if n == 0:
+        return np.nan, 0.0, 0
+    se = (pred[valid] - label[valid]) ** 2
+    return float(np.sqrt(se.mean())), float(se.sum()), n
+
+def _circular_rmse_deg_masked(pred_deg: np.ndarray, label_deg: np.ndarray, mask: np.ndarray):
+    """
+    Circular RMSE in degrees using vector method, with mask. Returns (rmse, sum_squared_error, n_samples).
+    """
+    m = mask.astype(bool)
+    # Convert to radians
+    pr = np.deg2rad(pred_deg)
+    lr = np.deg2rad(label_deg)
+    # Unit vectors
+    px, py = np.cos(pr), np.sin(pr)
+    lx, ly = np.cos(lr), np.sin(lr)
+    cos_d = np.clip(px * lx + py * ly, -1.0, 1.0)
+    delta_deg = np.rad2deg(np.arccos(cos_d))
+    valid = m & (~np.isnan(delta_deg))
+    n = int(valid.sum())
+    if n == 0:
+        return np.nan, 0.0, 0
+    se = (delta_deg[valid]) ** 2
+    return float(np.sqrt(se.mean())), float(se.sum()), n
+# --- end added helpers ---
+
 def run_inference(
     data_path: str,
     model_path: str,
@@ -365,7 +402,6 @@ def run_inference(
         actual_times.append(pred_times)
     
     integral_params_list = []
-    
     pbar = tqdm(range(0, len(sample_indices), batch_size), desc="Inference Batches")
     for i in pbar:
         batch_indices = sample_indices[i:i + batch_size]
@@ -397,6 +433,24 @@ def run_inference(
         # 计算积分参数
         pred_params = calculate_wave_parameters(predictions.cpu().numpy(), freq=ds_info['freq'], theta=ds_info['theta'])
         label_params = calculate_wave_parameters(batch_data['spec_label'].cpu().numpy(), freq=ds_info['freq'], theta=ds_info['theta'])
+
+        # --- Added: per-batch RMSE (masked) and live pbar display ---
+        mask_np = batch_data['mask'].cpu().numpy()
+        # squeeze trailing channel if exists; ensure shape [B, W, H]
+        if mask_np.ndim == 4:
+            mask_2d = np.squeeze(mask_np, axis=-1)
+        else:
+            mask_2d = mask_np
+        # expand to [B, L, W, H]
+        mask_exp = np.broadcast_to(mask_2d[:, None, :, :], pred_params['swh'].shape)
+
+        swh_rmse, _, _ = _rmse_masked(pred_params['swh'], label_params['swh'], mask_exp)
+        mwp_rmse, _, _ = _rmse_masked(pred_params['mwp'], label_params['mwp'], mask_exp)
+        mwd_rmse, _, _ = _circular_rmse_deg_masked(pred_params['mwd'], label_params['mwd'], mask_exp)
+
+        # show batch RMSEs on progress bar
+        pbar.set_postfix(swh_rmse=f"{swh_rmse:.3f}m", mwd_rmse=f"{mwd_rmse:.2f}°", mwp_rmse=f"{mwp_rmse:.3f}s")
+        # --- end added ---
 
         # 保存感兴趣样本的完整谱数据
         if save_spectra_samples:
