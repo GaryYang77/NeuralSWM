@@ -23,6 +23,10 @@ RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_train_norm_stats.json"
 SPARSE_MASK_PATH=""
 
+# Reproducibility (added)
+SEED=42
+DETERMINISTIC=false
+
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -90,6 +94,15 @@ while [[ $# -gt 0 ]]; do
             SPARSE_MASK_PATH="$2"
             shift 2
             ;;
+        # Reproducibility (added)
+        --seed)
+            SEED="$2"
+            shift 2
+            ;;
+        --deterministic)
+            DETERMINISTIC=true
+            shift
+            ;;
         -h|--help)
             echo "Neural Wave Model Training Script"
             echo "Usage: $0 [options]"
@@ -111,6 +124,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --rescale-forcings         Use raw normalized forcing values"
             echo "  --norm-stats-path PATH     Path to normalization statistics JSON file"
             echo "  --sparse-mask-path PATH    Path to sparse mask .nc file (optional)"
+            echo "  --seed N                   Global random seed (default: 42)"
+            echo "  --deterministic            Enable deterministic algorithms"
             echo "  -h, --help                 Show this help message"
             exit 0
             ;;
@@ -136,6 +151,7 @@ CMD="$CMD --train-split-ratio $TRAIN_SPLIT_RATIO"
 CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --device $DEVICE"
 CMD="$CMD --norm-stats-path \"$NORM_STATS_PATH\""
+CMD="$CMD --seed $SEED"  # added
 
 if [[ -n "$SPARSE_MASK_PATH" ]]; then
     CMD="$CMD --sparse-mask-path \"$SPARSE_MASK_PATH\""
@@ -151,6 +167,10 @@ fi
 
 if [[ "$RESCALE_FORCINGS" == true ]]; then
     CMD="$CMD --rescale-forcings"
+fi
+
+if [[ "$DETERMINISTIC" == true ]]; then
+    CMD="$CMD --deterministic"
 fi
 
 # Print configuration
@@ -173,6 +193,8 @@ echo "Use NPY: $USE_NPY"
 echo "Rescale Forcings: $RESCALE_FORCINGS"
 echo "Norm Stats Path: $NORM_STATS_PATH"
 echo "Sparse Mask Path: ${SPARSE_MASK_PATH:-<none>}"
+echo "Seed: $SEED"
+echo "Deterministic: $DETERMINISTIC"
 echo "=========================================="
 echo "Command: $CMD"
 echo "=========================================="

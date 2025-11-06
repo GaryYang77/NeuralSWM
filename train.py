@@ -16,6 +16,7 @@ import gin
 from datetime import datetime
 from torch.profiler import profile, record_function, ProfilerActivity
 import argparse
+import random  # added
 
 from HPC import Prefetcher, Profiler
 from utils.logger import create_logger
@@ -23,10 +24,30 @@ from neuralwave import NeuralWave
 from dataset import WaveSequenceDataset, WaveSequenceMemmapDataset
 from visualization import create_training_summary_report
 
+# Global reproducibility helpers (added)
+def set_global_seed(seed: int, deterministic: bool = False):
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
+    # For deterministic cuBLAS (must be set before certain CUDA ops)
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    if deterministic:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        # Warn-only avoids hard errors if an op lacks a deterministic impl
+        torch.use_deterministic_algorithms(True, warn_only=True)
+
+def _seed_worker(worker_id: int):
+    worker_seed = torch.initial_seed() % 2**32
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
 
 logger = create_logger()
 def create_dataloaders(processed_data_path, lead_time, batch_size, train_split_ratio, num_workers, 
-                       rescale_forcings=True, norm_stats_path="./data/data_validate_norm_stats.json", sparse_mask_path=None):
+                       rescale_forcings=True, norm_stats_path="./data/data_validate_norm_stats.json", sparse_mask_path=None,
+                       seed: int | None = None):  # added seed
     logger.info("Creating DataLoaders with Lazy Loading")
     with xr.open_dataset(processed_data_path) as ds:
         total_samples = ds.dims['batch']
@@ -44,18 +65,25 @@ def create_dataloaders(processed_data_path, lead_time, batch_size, train_split_r
     val_dataset = WaveSequenceDataset(processed_data_path, val_indices, lead_time,
                                        rescale_forcings=rescale_forcings, norm_stats_path=norm_stats_path, sparse_mask_path=sparse_mask_path)
 
+    # deterministic shuffling and worker seeds (added)
+    generator = torch.Generator(device="cpu")
+    if seed is not None:
+        generator.manual_seed(seed)
+
     train_loader = DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True, 
-        num_workers=num_workers, pin_memory=True # pin_memory=True 是 Prefetcher 高效工作的前提
+        num_workers=num_workers, pin_memory=True,
+        worker_init_fn=_seed_worker, generator=generator
     )
     val_loader = DataLoader(
         val_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=True
+        num_workers=num_workers, pin_memory=True,
+        worker_init_fn=_seed_worker, generator=generator
     )
     logger.info("DataLoaders created successfully!")
     return train_loader, val_loader
 
-def create_npy_dataloaders(processed_data_path, lead_time, batch_size, train_split_ratio, num_workers):
+def create_npy_dataloaders(processed_data_path, lead_time, batch_size, train_split_ratio, num_workers, seed: int | None = None):  # added seed
     logger.info("Creating DataLoaders with Memory-Mapped (.npy) Dataset")
     spec_shape = np.load(os.path.join(processed_data_path, 'wave_spectrum.npy'), mmap_mode='r').shape
     total_samples = spec_shape[0]
@@ -71,13 +99,20 @@ def create_npy_dataloaders(processed_data_path, lead_time, batch_size, train_spl
     train_dataset = WaveSequenceMemmapDataset(processed_data_path, train_indices, lead_time)
     val_dataset = WaveSequenceMemmapDataset(processed_data_path, val_indices, lead_time)
     
+    # deterministic shuffling and worker seeds (added)
+    generator = torch.Generator(device="cpu")
+    if seed is not None:
+        generator.manual_seed(seed)
+
     train_loader = DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True, 
-        num_workers=num_workers, pin_memory=True # pin_memory=True 是 Prefetcher 高效工作的前提
+        num_workers=num_workers, pin_memory=True,
+        worker_init_fn=_seed_worker, generator=generator
     )
     val_loader = DataLoader(
         val_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=True
+        num_workers=num_workers, pin_memory=True,
+        worker_init_fn=_seed_worker, generator=generator
     )
     logger.info("DataLoaders created successfully!")
     return train_loader, val_loader
@@ -271,12 +306,19 @@ def parse_args():
                        help='Path to normalization statistics JSON file')
     parser.add_argument('--sparse-mask-path', type=str, default=None,
                        help='Path to sparse mask file (.nc) for training')
+    # Reproducibility (added)
+    parser.add_argument('--seed', type=int, default=42,
+                        help='Global random seed for reproducibility')
+    parser.add_argument('--deterministic', action='store_true',
+                        help='Enable deterministic algorithms (may impact performance)')
     
     return parser.parse_args()
 
 if __name__ == '__main__':
     args = parse_args()
-    
+    # Set seeds before any randomness (added)
+    set_global_seed(args.seed, deterministic=args.deterministic)
+
     # Set up save directory
     if args.save_dir is None:
         config_name = os.path.splitext(os.path.basename(args.config_file))[0]
@@ -287,6 +329,7 @@ if __name__ == '__main__':
     logger = create_logger()
     logger.info(f"Using device: {device}")
     logger.info(f"Training configuration: {vars(args)}")
+    logger.info(f"Seeding with seed={args.seed}, deterministic={args.deterministic}")  # added
     
     logger.info(f"Loading gin config from {args.config_file}")
     gin.clear_config()
@@ -301,7 +344,7 @@ if __name__ == '__main__':
         train_loader, val_loader = create_npy_dataloaders(
             processed_data_path=args.npy_data_dir, lead_time=args.lead_time,
             batch_size=args.batch_size, train_split_ratio=args.train_split_ratio,
-            num_workers=args.num_workers
+            num_workers=args.num_workers, seed=args.seed  # added
         )
         # Load dimensions from npy files
         spec_shape = np.load(os.path.join(args.npy_data_dir, 'wave_spectrum.npy'), mmap_mode='r').shape
@@ -316,7 +359,8 @@ if __name__ == '__main__':
             batch_size=args.batch_size, train_split_ratio=args.train_split_ratio,
             num_workers=args.num_workers, rescale_forcings=args.rescale_forcings,
             norm_stats_path=args.norm_stats_path,
-            sparse_mask_path=args.sparse_mask_path
+            sparse_mask_path=args.sparse_mask_path,
+            seed=args.seed  # added
         )
         logger.info("Loading dataset dimensions...")
         with xr.open_dataset(args.data_path) as ds:
