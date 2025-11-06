@@ -22,6 +22,7 @@ NUM_WORKERS=8
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_train_norm_stats.json"
 SPARSE_MASK_PATH=""
+CHECKPOINT=""
 
 # Reproducibility (added)
 SEED=42
@@ -94,6 +95,10 @@ while [[ $# -gt 0 ]]; do
             SPARSE_MASK_PATH="$2"
             shift 2
             ;;
+        --checkpoint)
+            CHECKPOINT="$2"
+            shift 2
+            ;;
         # Reproducibility (added)
         --seed)
             SEED="$2"
@@ -124,6 +129,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --rescale-forcings         Use raw normalized forcing values"
             echo "  --norm-stats-path PATH     Path to normalization statistics JSON file"
             echo "  --sparse-mask-path PATH    Path to sparse mask .nc file (optional)"
+            echo "  --checkpoint PATH          Path to checkpoint .pth to resume training"
             echo "  --seed N                   Global random seed (default: 42)"
             echo "  --deterministic            Enable deterministic algorithms"
             echo "  -h, --help                 Show this help message"
@@ -151,10 +157,14 @@ CMD="$CMD --train-split-ratio $TRAIN_SPLIT_RATIO"
 CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --device $DEVICE"
 CMD="$CMD --norm-stats-path \"$NORM_STATS_PATH\""
-CMD="$CMD --seed $SEED"  # added
+CMD="$CMD --seed $SEED"
 
 if [[ -n "$SPARSE_MASK_PATH" ]]; then
     CMD="$CMD --sparse-mask-path \"$SPARSE_MASK_PATH\""
+fi
+
+if [[ -n "$CHECKPOINT" ]]; then
+    CMD="$CMD --checkpoint \"$CHECKPOINT\""
 fi
 
 if [[ ! -z "$SAVE_DIR" ]]; then
@@ -193,6 +203,7 @@ echo "Use NPY: $USE_NPY"
 echo "Rescale Forcings: $RESCALE_FORCINGS"
 echo "Norm Stats Path: $NORM_STATS_PATH"
 echo "Sparse Mask Path: ${SPARSE_MASK_PATH:-<none>}"
+echo "Checkpoint: ${CHECKPOINT:-<none>}"
 echo "Seed: $SEED"
 echo "Deterministic: $DETERMINISTIC"
 echo "=========================================="

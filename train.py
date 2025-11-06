@@ -311,6 +311,8 @@ def parse_args():
                         help='Global random seed for reproducibility')
     parser.add_argument('--deterministic', action='store_true',
                         help='Enable deterministic algorithms (may impact performance)')
+    parser.add_argument('--checkpoint', type=str, default=None,
+                    help='Checkpoint of pretrained network if Continue Training is needed.')
     
     return parser.parse_args()
 
@@ -379,6 +381,11 @@ if __name__ == '__main__':
         freq=torch.tensor(freq, dtype=torch.float32, device=device)
     )
     model = torch.compile(model.to(device))  
+    
+    if args.checkpoint is not None:
+        state_dict = torch.load(args.checkpoint, map_location=device)
+        model.load_state_dict(state_dict)
+        logger.info(f"Loaded checkpoint from {args.checkpoint} to continue training.")
     logger.info("Wave environment parameters set successfully")
     
     train_model(
