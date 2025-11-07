@@ -234,7 +234,7 @@ class SdnEmbeddings2(BaseFeatureGenerator):
 @gin.register
 class WwInterEmbeddings(BaseFeatureGenerator):
     """生成波浪间相互作用的特征图。"""
-    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 2.0):
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 1.0):
         super().__init__(spec_shape)
         """
         wwinterembeddings = (wavenum + freq)
