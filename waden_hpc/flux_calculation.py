@@ -338,7 +338,7 @@ class ThetaFlux(FirstOrderFlux):
             return FLN_minus, FLN_plus
 
 @gin.register
-class WavenumberFlux(QuickestFlux):
+class WavenumberFlux(ThetaFlux):
     """
     Wavenumber flux calculator, refactored for compiler-friendliness.
     """
@@ -434,7 +434,7 @@ class WavenumberFlux(QuickestFlux):
         return self._apply_wavenumber_boundaries(FLN_minus, N, Cg, wavenum, target_dim, khf, m, mode)
 
 @gin.register
-class WavenumberFlux2(QuickestFlux):
+class WavenumberFlux2(ThetaFlux):
     # TODO：!!!导致高低边界有问题的，其实不是动力框架，依旧是tvd limiter!!! 其使得这些边界为负值，然后产生无端通量，慢慢积累导致MWP异常增大！
     # 第二个原因：数值精度导致有极小值的残留，从而导致通量异常。如何解决？rounding to zero? 每次传播完都round一下spectrum？确实可以尝试一下。
     # TODO: 当前只是把边界通量定性调整了：低边界和高边界只出不进！
