@@ -137,7 +137,7 @@ class WindEmbeddings(BaseFeatureGenerator):
         weights = U_proj * metadata.get('Cg')
 
         weights = weights / self.scale_factor  # 简单实现rescale
-        print(f"WindEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+        # print(f"WindEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
 
         return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
 
@@ -227,7 +227,7 @@ class SdnEmbeddings2(BaseFeatureGenerator):
         weights = bathy_proj.reshape(num_spatial_points, 1, self.spec_D, self.spec_F)
 
         weights = weights / self.scale_factor  # 简单实现rescale
-        print(f"SdnEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+        # print(f"SdnEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
 
         return weights
 
@@ -256,6 +256,6 @@ class WwInterEmbeddings(BaseFeatureGenerator):
         weights = wave_num + wave_freq
 
         weights = weights / self.scale_factor  # 简单实现rescale
-        print(f"WwInterEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+        # print(f"WwInterEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
 
         return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
