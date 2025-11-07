@@ -135,6 +135,8 @@ def save_results_and_visualize(
     ds_info: Dict, 
     lead_time: int, 
     model_path: str,
+    # 新增：稳定性矩阵将从各 batch 汇总
+    
     save_sample_results: bool = False,
     create_viz_for_samples: Optional[List[int]] = None
 ):
@@ -142,12 +144,13 @@ def save_results_and_visualize(
     logger.info("Saving integral parameters and calculating metrics...")
     
     # 合并所有批次的数据
-    all_indices = []
+    all_indices = []  # 对应数据集中 sample 的原始索引（与 arrays 第 0 维对齐）
     all_pred_params = {'swh': [], 'mwd': [], 'mwp': []}
     all_label_params = {'swh': [], 'mwd': [], 'mwp': []}
     all_masks = []
     all_actual_times = []
     all_forcings = []
+    all_stability = []  # [num_samples_in_all_batches, lead_time]，1=稳定，0=出现NaN
 
     for batch_params in params_list:
         all_indices.extend(batch_params['indices'])
@@ -157,6 +160,9 @@ def save_results_and_visualize(
         all_masks.append(batch_params['mask'])
         all_actual_times.append(batch_params['actual_times'])
         all_forcings.append(batch_params['forcings'])
+        # 新增：收集稳定性矩阵
+        if 'stability' in batch_params:
+            all_stability.append(batch_params['stability'])
 
     for param in ['swh', 'mwd', 'mwp']:
         all_pred_params[param] = np.concatenate(all_pred_params[param], axis=0)
@@ -164,15 +170,65 @@ def save_results_and_visualize(
     all_masks = np.concatenate(all_masks, axis=0)
     all_actual_times = np.concatenate(all_actual_times, axis=0)
     all_forcings = np.concatenate(all_forcings, axis=0)  # 合并强迫场数据
+    if len(all_stability) > 0:
+        all_stability = np.concatenate(all_stability, axis=0).astype(np.uint8)
+    else:
+        # 若意外缺失，则假定全部稳定（向后兼容）
+        all_stability = np.ones((len(all_indices), lead_time), dtype=np.uint8)
 
-    # 创建 xarray Dataset
-    coords = {'sample': all_indices, 'time_step': range(lead_time), 'lon': ds_info['lon'], 'lat': ds_info['lat']}
+    # 统计与保存稳定性矩阵
+    total_samples = len(all_indices)
+    stable_steps_per_sample = all_stability.sum(axis=1)  # [N]
+    sample_valid_mask = (stable_steps_per_sample == lead_time)  # 全部 step 稳定才保留
+    num_unstable = int((~sample_valid_mask).sum())
+    avg_stable_steps = float(stable_steps_per_sample.mean())
+
+    logger.info(f"Numerical stability summary: {num_unstable}/{total_samples} samples had NaNs; average stable steps = {avg_stable_steps:.2f}")
+
+    # 保存 0/1 稳定性矩阵到 NetCDF，sample 维度使用数据集原始索引
+    try:
+        stab_coords = {'sample': all_indices, 'time_step': range(lead_time)}
+        stab_ds = xr.Dataset({'stability': (('sample', 'time_step'), all_stability.astype(np.uint8))}, coords=stab_coords)
+        stab_ds.attrs['description'] = 'Per-sample, per-step numerical stability (1=stable, 0=NaN)'
+        stab_ds.attrs['created'] = datetime.now().isoformat()
+        os.makedirs(os.path.join(results_dir, 'metrics'), exist_ok=True)
+        stab_path = os.path.join(results_dir, 'metrics', 'stability_matrix.nc')
+        stab_ds.to_netcdf(stab_path)
+        logger.info(f"Stability matrix saved to {stab_path}")
+    except Exception as e:
+        logger.warning(f"Failed to save stability matrix: {e}")
+
+    # 基于稳定性矩阵过滤 sample，后续计算/可视化仅使用稳定样本
+    if num_unstable > 0:
+        logger.info(f"Filtering out {num_unstable} unstable samples before metrics/visualizations")
+    valid_positions = np.nonzero(sample_valid_mask)[0].tolist()
+    filtered_indices = [all_indices[i] for i in valid_positions]
+
+    def _filter_first_axis(arr):
+        return arr[sample_valid_mask]
+
+    all_pred_params_filtered = {
+        'swh': _filter_first_axis(all_pred_params['swh']),
+        'mwd': _filter_first_axis(all_pred_params['mwd']),
+        'mwp': _filter_first_axis(all_pred_params['mwp'])
+    }
+    all_label_params_filtered = {
+        'swh': _filter_first_axis(all_label_params['swh']),
+        'mwd': _filter_first_axis(all_label_params['mwd']),
+        'mwp': _filter_first_axis(all_label_params['mwp'])
+    }
+    all_masks_filtered = _filter_first_axis(all_masks)
+    all_actual_times_filtered = _filter_first_axis(all_actual_times)
+    all_forcings_filtered = _filter_first_axis(all_forcings)
+
+    # 创建 xarray Dataset（仅保存稳定样本，避免 NaN 导致后续问题）
+    coords = {'sample': filtered_indices, 'time_step': range(lead_time), 'lon': ds_info['lon'], 'lat': ds_info['lat']}
     data_vars = {}
     for param in ['swh', 'mwd', 'mwp']:
-        data_vars[f'{param}_pred'] = (('sample', 'time_step', 'lon', 'lat'), all_pred_params[param])
-        data_vars[f'{param}_true'] = (('sample', 'time_step', 'lon', 'lat'), all_label_params[param])
-    data_vars['mask'] = (('sample', 'lon', 'lat'), all_masks.squeeze(-1))
-    data_vars['actual_time'] = (('sample', 'time_step'), all_actual_times)
+        data_vars[f'{param}_pred'] = (('sample', 'time_step', 'lon', 'lat'), all_pred_params_filtered[param])
+        data_vars[f'{param}_true'] = (('sample', 'time_step', 'lon', 'lat'), all_label_params_filtered[param])
+    data_vars['mask'] = (('sample', 'lon', 'lat'), all_masks_filtered.squeeze(-1))
+    data_vars['actual_time'] = (('sample', 'time_step'), all_actual_times_filtered)
 
     # 保存 NetCDF 文件
     if save_sample_results:
@@ -185,44 +241,55 @@ def save_results_and_visualize(
         logger.info(f"Integral parameters saved to {output_path}")
 
     # 整体性能图表的可视化
-    create_overall_visualizations(all_pred_params, all_label_params, all_masks, results_dir, lead_time, logger)
+    create_overall_visualizations(all_pred_params_filtered, all_label_params_filtered, all_masks_filtered, results_dir, lead_time, logger)
 
     # 为指定的 interesting_samples 创建详细的逐帧对比图
     if create_viz_for_samples:
-        logger.info(f"Creating detailed visualizations for specific samples: {create_viz_for_samples}")
+        logger.info(f"Creating detailed visualizations for specific samples (pre-filter positions): {create_viz_for_samples}")
         viz_dir = os.path.join(results_dir, "visualizations")
         
-        # 筛选出需要可视化的样本在数据集中的索引位置
-        # sample_to_vis_indices = [idx for idx, s_idx in enumerate(all_indices) if s_idx in create_viz_for_samples]
-
-        # 直接提供索引位置
-        sample_to_vis_indices = create_viz_for_samples
+        # 将“原始位置索引”映射到过滤后的新位置索引
+        orig_to_new = -np.ones((len(all_indices),), dtype=int)
+        for new_pos, orig_pos in enumerate(np.nonzero(sample_valid_mask)[0]):
+            orig_to_new[orig_pos] = new_pos
+        sample_to_vis_indices = []
+        dropped_viz = []
+        for pos in create_viz_for_samples:
+            if 0 <= pos < len(all_indices) and orig_to_new[pos] != -1:
+                sample_to_vis_indices.append(int(orig_to_new[pos]))
+            else:
+                dropped_viz.append(pos)
+        if dropped_viz:
+            logger.info(f"Skipped {len(dropped_viz)} requested viz samples due to instability: {dropped_viz}")
+        if not sample_to_vis_indices:
+            logger.info("No valid samples left for detailed visualization after filtering.")
+            return
 
         for var in ['swh', 'mwd', 'mwp']:
             var_dir = os.path.join(viz_dir, var)
             os.makedirs(var_dir, exist_ok=True)
             
             for ds_idx in sample_to_vis_indices:
-                original_sample_idx = all_indices[ds_idx]
+                original_sample_idx = filtered_indices[ds_idx]
                 sample_var_dir = os.path.join(var_dir, f"sample_{original_sample_idx:06d}")
                 os.makedirs(sample_var_dir, exist_ok=True)
 
-                sample_times = all_actual_times[ds_idx]
+                sample_times = all_actual_times_filtered[ds_idx]
                 
                 # 直接使用已经收集好的强迫场数据
                 # sample_forcings = all_forcings[ds_idx:ds_idx+1]  # [1, L, W, H, C]
 
                 create_comprehensive_visualization_from_params(
-                    pred_params_dict=all_pred_params,
-                    label_params_dict=all_label_params,
-                    masks=np.broadcast_to(all_masks.squeeze(-1)[:,None,:,:], all_pred_params['swh'].shape),
+                    pred_params_dict=all_pred_params_filtered,
+                    label_params_dict=all_label_params_filtered,
+                    masks=np.broadcast_to(all_masks_filtered.squeeze(-1)[:,None,:,:], all_pred_params_filtered['swh'].shape),
                     target_var=var, 
                     sample_idx=ds_idx, # 函数需要的是在数组中的索引
                     save_dir=sample_var_dir,
                     lon=ds_info['lon'], 
                     lat=ds_info['lat'],
                     times=sample_times,
-                    forcings=all_forcings
+                    forcings=all_forcings_filtered
                 )
                 logger.info(f"Created visualization for {var} sample {original_sample_idx}")
 
@@ -430,6 +497,11 @@ def run_inference(
         with torch.no_grad():
             predictions = run_model_inference(model, batch_data, lead_time, use_compile=compile_model)
         
+        # 统计该 batch 每个 sample 在各 step 的稳定性（1=稳定，0=出现NaN）
+        # predictions: [B, L, ...]
+        nan_present = torch.isnan(predictions).any(dim=tuple(range(2, predictions.ndim)))  # [B, L]
+        stability_flags = (~nan_present).to(torch.uint8).cpu().numpy()  # 1=stable, 0=nan
+        
         # 计算积分参数
         pred_params = calculate_wave_parameters(predictions.cpu().numpy(), freq=ds_info['freq'], theta=ds_info['theta'])
         label_params = calculate_wave_parameters(batch_data['spec_label'].cpu().numpy(), freq=ds_info['freq'], theta=ds_info['theta'])
@@ -452,7 +524,7 @@ def run_inference(
         pbar.set_postfix(swh_rmse=f"{swh_rmse:.3f}m", mwd_rmse=f"{mwd_rmse:.2f}°", mwp_rmse=f"{mwp_rmse:.3f}s")
         # --- end added ---
 
-        # 保存感兴趣样本的完整谱数据
+        # 保存感兴趣样本的完整谱数据（仅保存稳定样本，避免 NaN）
         if save_spectra_samples:
             predictions_np = predictions.cpu().numpy()
             spec_label_np = batch_data['spec_label'].cpu().numpy()
@@ -461,7 +533,7 @@ def run_inference(
             mask_np = batch_data['mask'].cpu().numpy()
             
             for j, sample_idx in enumerate(batch_indices):
-                if sample_idx in save_spectra_samples:
+                if sample_idx in save_spectra_samples and stability_flags[j].sum() == lead_time:
                     save_sample_spectra(
                         sample_idx=sample_idx,
                         predictions=predictions_np[j],
@@ -473,6 +545,8 @@ def run_inference(
                         ds_info=ds_info,
                         results_dir=results_dir
                     )
+                elif sample_idx in save_spectra_samples:
+                    logger.info(f"Skip saving spectra for sample {sample_idx} due to instability (NaNs detected)")
 
         integral_params_list.append({
             'indices': batch_indices,
@@ -480,7 +554,8 @@ def run_inference(
             'labels': label_params,
             'mask': batch_data['mask'].cpu().numpy(),
             'actual_times': actual_times_batch,
-            'forcings': batch_data['forcings'].cpu().numpy()  # 添加强迫场数据
+            'forcings': batch_data['forcings'].cpu().numpy(),  # 添加强迫场数据
+            'stability': stability_flags  # 新增：该 batch 的稳定性矩阵 [B, L]
         })
     
     ds.close()
