@@ -305,12 +305,11 @@ class KTendency(BaseTendency):
         safe_Cg = torch.clamp(metadata['Cg'], min=self.eps)
         VCWN = -1.0 * metadata['FACK'] * (1.0 / safe_Cg) * DsDd * (metadata['sinTheta'] * DdDx + metadata['cosTheta'] * DdDy)
         VAA = spectra
-        
         VCWN = torch.nan_to_num(VCWN, nan=0.0, posinf=0.0, neginf=0.0)
         
         # Calculate flux using wavenumber-specific scheme (target_dim=4)
         FLN_negK, FLN_posK = self.flux_calculator.calculate_flux(
-            N=VAA, Cg=VCWN, wavenum=metadata['wavenum'], target_dim=4, 
+            N=VAA, Cg=VCWN, wavenum=metadata['wavenum'], target_dim=4, land_mask=depth>0,   # add land_mask to debug
             khf=metadata.get('khf', metadata['wavenum'].max()), dt=dt, m=metadata.get('m', 5.0)
         )
         

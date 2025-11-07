@@ -83,7 +83,7 @@ class WaveNumSolver(nn.Module):
         # close boundary for land-area
         # k[torch.isnan(k)] = 0; # close boundary for land-area
         k = torch.where(torch.isnan(k), 0.0, k)
-        return torch.round(k, decimals=3).squeeze(-2)
+        return torch.round(k, decimals=5).squeeze(-2)    # change decimals from 3 to 5 for better precision
 
 @gin.configurable
 class GroupVelocityCalculator(nn.Module):
