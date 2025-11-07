@@ -93,7 +93,7 @@ class ModelArchitecture(nn.Module):
         self.metadata['Nk'] = len(freq)
         self.metadata['DTH'] = torch.tensor(2 * torch.pi / self.metadata['Ntheta'], dtype=torch.float32)  # If the theta distributed uniformly.
         freqc = torch.nn.functional.pad(freq, (0, 1), value=0)
-        freqc[..., -1] = 0.5  # Pad the last frequency with 0.5, a parameter still to be tuned.
+        freqc[..., -1] = 1  # Pad the last frequency with 1, a parameter still to be tuned.
         self.metadata['DFreq'] = torch.diff(freqc, dim=-1)
 
         lonc = torch.cat((self.metadata['lon'][:, -2:-1], self.metadata['lon'], self.metadata['lon'][:, 0:1]), dim=1)
