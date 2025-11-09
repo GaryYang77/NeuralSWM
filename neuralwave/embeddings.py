@@ -5,6 +5,7 @@ from torch import nn
 from typing import Dict, Optional
 
 import waden_hpc.wavetypings as wavetypings
+from waden_hpc.flux_calculation import get_stencils
 
 
 class BaseFeatureGenerator(nn.Module, ABC):
@@ -257,5 +258,40 @@ class WwInterEmbeddings(BaseFeatureGenerator):
 
         weights = weights / self.scale_factor  # 简单实现rescale
         # print(f"WwInterEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
+    
+@gin.register
+class NeighborLandEmbeddings(BaseFeatureGenerator):
+    """基于邻近陆地距离生成特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 1.0):
+        super().__init__(spec_shape)
+        """
+        1. 首先, 基于land_mask计算临近格点的neighbor_land_point的个数。
+        2. 这个类先实现这个吧, 如果想结合水深, 那么再往下继承实现。
+        """
+        self.scale_factor = scale_factor
+    
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        depth = environdata.get('depth')
+        land_mask = depth.unsqueeze(-1).unsqueeze(-1) > 0   # True for Sea, False for Land
+        lm_im1, lm_i, lm_ip1 = get_stencils(land_mask.float(), 1, pad_left=1, pad_right=1, mode='replicate')
+        # neighbor_land_mask_x = ((lm_i == 0) | (lm_im1 == 0) | (lm_ip1 == 0)).bool()
+        neighbor_land_mask_x = ((lm_i == 0).float() + (lm_im1 == 0).float() + (lm_ip1 == 0).float())
+        lm_im1, lm_i, lm_ip1 = get_stencils(land_mask.float(), 2, pad_left=1, pad_right=1, mode='replicate')
+        # neighbor_land_mask_y = ((lm_i == 0) | (lm_im1 == 0) | (lm_ip1 == 0)).bool()
+        neighbor_land_mask_y = ((lm_i == 0).float() + (lm_im1 == 0).float() + (lm_ip1 == 0).float())
+        neighbor_land_mask = neighbor_land_mask_x + neighbor_land_mask_y
+        neighbor_land_mask[~land_mask] = -1  # Land points set to -1
+        weights = neighbor_land_mask.repeat(1,1,1,self.spec_D,self.spec_F)
+
+        weights = weights / self.scale_factor  # 简单实现rescale
+        # print(f"NeighborLandEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
 
         return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
