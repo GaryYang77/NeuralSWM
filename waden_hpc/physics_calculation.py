@@ -13,22 +13,31 @@ from abc import ABC, abstractmethod
 
 from . import wavetypings
 
-@gin.register
+@gin.configurable
 def calculate_depth_dispersion_derivative(
     Cg: torch.Tensor, 
     wavenum: torch.Tensor, 
     freq: torch.Tensor, 
-    depth: torch.Tensor
+    depth: torch.Tensor,
+    eps: float = 1e-9
 ) -> torch.Tensor:
-    """Calculate partial derivative of sigma with respect to depth (refactored)."""
+    """
+    Refactored to be compiler-friendly (out-of-place).
+    """
     mk_dsdd = depth * wavenum >= 5
-    DsDd = (Cg * wavenum - 0.5 * freq * 2 * torch.pi) / depth
-    mk_neg = DsDd < 0
-    mk_nan = torch.isnan(DsDd)
-    zero_mask = mk_dsdd | mk_neg | mk_nan
-    final_DsDd = torch.where(zero_mask, 0.0, DsDd)
-    assert final_DsDd.min() >= 0, 'The value of DsDd should be positive.'
-    return final_DsDd
+    
+    # 使用 torch.where 代替原地赋值
+    safe_depth = torch.clamp(depth, min=eps)
+    DsDd = (Cg * wavenum - 0.5 * freq * 2 * torch.pi) / safe_depth
+    
+    # 使用 nan_to_num 和 clamp 代替多重原地赋值
+    DsDd = torch.nan_to_num(DsDd, nan=0.0, posinf=0.0, neginf=0.0)
+    DsDd = torch.where(mk_dsdd, 0.0, DsDd)
+    DsDd = torch.clamp(DsDd, min=0.0)
+    
+    assert DsDd.min() >= 0, 'The value of DsDd should be positive. See line 1047 in w3pro1md.F90'
+    
+    return DsDd
 
 @gin.configurable
 class WaveNumSolver(nn.Module):

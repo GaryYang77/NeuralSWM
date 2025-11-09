@@ -176,31 +176,6 @@ class ThetaTendency(BaseTendency):
         self.dsdd_calculator = dsdd_calculator
         self.eps = eps
 
-    def _calculate_depth_dispersion_derivative(
-        self, 
-        Cg: torch.Tensor, 
-        wavenum: torch.Tensor, 
-        freq: torch.Tensor, 
-        depth: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Refactored to be compiler-friendly (out-of-place).
-        """
-        mk_dsdd = depth * wavenum >= 5
-        
-        # 使用 torch.where 代替原地赋值
-        safe_depth = torch.clamp(depth, min=self.eps)
-        DsDd = (Cg * wavenum - 0.5 * freq * 2 * torch.pi) / safe_depth
-        
-        # 使用 nan_to_num 和 clamp 代替多重原地赋值
-        DsDd = torch.nan_to_num(DsDd, nan=0.0, posinf=0.0, neginf=0.0)
-        DsDd = torch.where(mk_dsdd, 0.0, DsDd)
-        DsDd = torch.clamp(DsDd, min=0.0)
-        
-        assert DsDd.min() >= 0, 'The value of DsDd should be positive. See line 1047 in w3pro1md.F90'
-        
-        return DsDd
-
     def forward(
         self, 
         spectra: wavetypings.FieldSpectra, 
@@ -212,7 +187,7 @@ class ThetaTendency(BaseTendency):
     ) -> wavetypings.FieldSpectra:
         
         # Calculate depth-dependent dispersion derivative
-        DsDd = self._calculate_depth_dispersion_derivative(
+        DsDd = self.dsdd_calculator(
             metadata['Cg'], metadata['wavenum'], metadata['freq'], depth
         )
 
@@ -264,25 +239,6 @@ class KTendency(BaseTendency):
         self.dsdd_calculator = dsdd_calculator
         self.eps = eps
 
-    def _calculate_depth_dispersion_derivative(
-        self, 
-        Cg: torch.Tensor, 
-        wavenum: torch.Tensor, 
-        freq: torch.Tensor, 
-        depth: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Refactored to be compiler-friendly (out-of-place).
-        """
-        mk_dsdd = depth * wavenum >= 5
-        safe_depth = torch.clamp(depth, min=self.eps)
-        DsDd = (Cg * wavenum - 0.5 * freq * 2 * torch.pi) / safe_depth
-        DsDd = torch.nan_to_num(DsDd, nan=0.0, posinf=0.0, neginf=0.0)
-        DsDd = torch.where(mk_dsdd, 0.0, DsDd)
-        DsDd = torch.clamp(DsDd, min=0.0)
-        assert DsDd.min() >= 0, 'The value of DsDd should be positive.'
-        return DsDd
-
     def forward(
         self, 
         spectra: wavetypings.FieldSpectra, 
@@ -294,7 +250,7 @@ class KTendency(BaseTendency):
     ) -> wavetypings.FieldSpectra:
         
         # Calculate depth-dependent dispersion derivative
-        DsDd = self._calculate_depth_dispersion_derivative(
+        DsDd = self.dsdd_calculator(
             metadata['Cg'], metadata['wavenum'], metadata['freq'], depth
         )
 
