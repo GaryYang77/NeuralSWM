@@ -175,6 +175,35 @@ class ThetaTendency(BaseTendency):
         self.flux_calculator = flux_calculator
         self.dsdd_calculator = dsdd_calculator
         self.eps = eps
+    
+    def _get_VCTH(
+            self,
+            metadata: wavetypings.MetadataDict,
+            depth: torch.Tensor,
+            DdDx: torch.Tensor,
+            DdDy: torch.Tensor
+        ) -> torch.Tensor:
+            # Calculate depth-dependent dispersion derivative
+            DsDd = self.dsdd_calculator(
+                metadata['Cg'], metadata['wavenum'], metadata['freq'], depth
+            )
+
+            # Handle current effects if needed
+            if metadata.get('FULCR', False):
+                pass  # Current handling implementation can be added here
+            
+            safe_wavenum = torch.clamp(metadata['wavenum'], min=self.eps)
+            # VCTH = metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
+            VCTH = -metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
+            VCTH = torch.nan_to_num(VCTH, nan=0.0, posinf=0.0, neginf=0.0)
+            
+            # Calculate spherical coordinate correction term
+            if metadata['coordinate_type'] == 'Spherical':
+                cgt = metadata['FDG'] * (metadata['Cg'] * torch.tan(metadata['lat']) * metadata['cosTheta']) / metadata['r_earth']
+                cgt = torch.nan_to_num(cgt, nan=0.0, posinf=0.0, neginf=0.0)
+                VCTH = VCTH - cgt
+            
+            return VCTH
 
     def forward(
         self, 
@@ -185,26 +214,8 @@ class ThetaTendency(BaseTendency):
         DdDx: torch.Tensor,
         DdDy: torch.Tensor,
     ) -> wavetypings.FieldSpectra:
-        
-        # Calculate depth-dependent dispersion derivative
-        DsDd = self.dsdd_calculator(
-            metadata['Cg'], metadata['wavenum'], metadata['freq'], depth
-        )
-
-        # Handle current effects if needed
-        if metadata.get('FULCR', False):
-            pass  # Current handling implementation can be added here
-        
-        safe_wavenum = torch.clamp(metadata['wavenum'], min=self.eps)
-        # VCTH = metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
-        VCTH = -metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
-        VCTH = torch.nan_to_num(VCTH, nan=0.0, posinf=0.0, neginf=0.0)
-        
-        # Calculate spherical coordinate correction term
-        if metadata['coordinate_type'] == 'Spherical':
-            cgt = metadata['FDG'] * (metadata['Cg'] * torch.tan(metadata['lat']) * metadata['cosTheta']) / metadata['r_earth']
-            cgt = torch.nan_to_num(cgt, nan=0.0, posinf=0.0, neginf=0.0)
-            VCTH = VCTH - cgt
+        # Calculate VCTH
+        VCTH = self._get_VCTH(metadata, depth, DdDx, DdDy)
         
         # Calculate flux along theta-axis (target_dim=3)
         FLN_negth, FLN_posth = self.flux_calculator.calculate_flux(
@@ -238,17 +249,14 @@ class KTendency(BaseTendency):
         self.flux_calculator = flux_calculator
         self.dsdd_calculator = dsdd_calculator
         self.eps = eps
-
-    def forward(
-        self, 
-        spectra: wavetypings.FieldSpectra, 
-        dt: float,
+    
+    def _get_VCWN(
+        self,
         metadata: wavetypings.MetadataDict,
         depth: torch.Tensor,
         DdDx: torch.Tensor,
-        DdDy: torch.Tensor,
-    ) -> wavetypings.FieldSpectra:
-        
+        DdDy: torch.Tensor
+    ) -> torch.Tensor:
         # Calculate depth-dependent dispersion derivative
         DsDd = self.dsdd_calculator(
             metadata['Cg'], metadata['wavenum'], metadata['freq'], depth
@@ -260,12 +268,25 @@ class KTendency(BaseTendency):
         
         safe_Cg = torch.clamp(metadata['Cg'], min=self.eps)
         VCWN = -1.0 * metadata['FACK'] * (1.0 / safe_Cg) * DsDd * (metadata['sinTheta'] * DdDx + metadata['cosTheta'] * DdDy)
-        VAA = spectra
         VCWN = torch.nan_to_num(VCWN, nan=0.0, posinf=0.0, neginf=0.0)
+        
+        return VCWN
+
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra, 
+        dt: float,
+        metadata: wavetypings.MetadataDict,
+        depth: torch.Tensor,
+        DdDx: torch.Tensor,
+        DdDy: torch.Tensor,
+    ) -> wavetypings.FieldSpectra:
+        # Calculate VCWN
+        VCWN = self._get_VCWN(metadata, depth, DdDx, DdDy)
         
         # Calculate flux using wavenumber-specific scheme (target_dim=4)
         FLN_negK, FLN_posK = self.flux_calculator.calculate_flux(
-            N=VAA, Cg=VCWN, wavenum=metadata['wavenum'], target_dim=4, land_mask=depth>0,   # add land_mask to debug
+            N=spectra, Cg=VCWN, wavenum=metadata['wavenum'], target_dim=4, land_mask=depth>0,   # add land_mask to debug
             khf=metadata.get('khf', metadata['wavenum'].max()), dt=dt, m=metadata.get('m', 5.0)
         )
         
