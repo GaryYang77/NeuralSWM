@@ -316,8 +316,7 @@ class ThetaFlux(FirstOrderFlux):
         safe_Dgrid = torch.clamp(Dgrid_expanded, min=self.eps)
         
         Cg_b = 0.5 * (Cg_im1 + Cg_i)
-        CFL = (Cg_b * dt) / safe_Dgrid
-
+        CFL = (torch.abs(Cg_b) * dt) / safe_Dgrid
         is_positive = Cg_b >= 0
         
         # Calculate CU using stencils and out-of-place torch.where

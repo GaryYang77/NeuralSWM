@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from . import wavetypings
 from . import flux_calculation
 from . import physics_calculation
+from networks import UNet, MLP
 
 @gin.register
 class BaseTendency(nn.Module, ABC):
@@ -177,33 +178,33 @@ class ThetaTendency(BaseTendency):
         self.eps = eps
     
     def _get_VCTH(
-            self,
-            metadata: wavetypings.MetadataDict,
-            depth: torch.Tensor,
-            DdDx: torch.Tensor,
-            DdDy: torch.Tensor
-        ) -> torch.Tensor:
-            # Calculate depth-dependent dispersion derivative
-            DsDd = self.dsdd_calculator(
-                metadata['Cg'], metadata['wavenum'], metadata['freq'], depth
-            )
+        self,
+        metadata: wavetypings.MetadataDict,
+        depth: torch.Tensor,
+        DdDx: torch.Tensor,
+        DdDy: torch.Tensor
+    ) -> torch.Tensor:
+        # Calculate depth-dependent dispersion derivative
+        DsDd = self.dsdd_calculator(
+            metadata['Cg'], metadata['wavenum'], metadata['freq'], depth
+        )
 
-            # Handle current effects if needed
-            if metadata.get('FULCR', False):
-                pass  # Current handling implementation can be added here
-            
-            safe_wavenum = torch.clamp(metadata['wavenum'], min=self.eps)
-            # VCTH = metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
-            VCTH = -metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
-            VCTH = torch.nan_to_num(VCTH, nan=0.0, posinf=0.0, neginf=0.0)
-            
-            # Calculate spherical coordinate correction term
-            if metadata['coordinate_type'] == 'Spherical':
-                cgt = metadata['FDG'] * (metadata['Cg'] * torch.tan(metadata['lat']) * metadata['cosTheta']) / metadata['r_earth']
-                cgt = torch.nan_to_num(cgt, nan=0.0, posinf=0.0, neginf=0.0)
-                VCTH = VCTH - cgt
-            
-            return VCTH
+        # Handle current effects if needed
+        if metadata.get('FULCR', False):
+            pass  # Current handling implementation can be added here
+        
+        safe_wavenum = torch.clamp(metadata['wavenum'], min=self.eps)
+        # VCTH = metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
+        VCTH = -metadata['FACTH'] * (1.0 / safe_wavenum) * (DsDd * (metadata['cosTheta'] * DdDx - metadata['sinTheta'] * DdDy))
+        VCTH = torch.nan_to_num(VCTH, nan=0.0, posinf=0.0, neginf=0.0)
+        
+        # Calculate spherical coordinate correction term
+        if metadata['coordinate_type'] == 'Spherical':
+            cgt = metadata['FDG'] * (metadata['Cg'] * torch.tan(metadata['lat']) * metadata['cosTheta']) / metadata['r_earth']
+            cgt = torch.nan_to_num(cgt, nan=0.0, posinf=0.0, neginf=0.0)
+            VCTH = VCTH - cgt
+        
+        return VCTH
 
     def forward(
         self, 
