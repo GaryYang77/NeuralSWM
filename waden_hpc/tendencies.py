@@ -8,6 +8,7 @@ Created on Wed Jun 25 20:35:26 2025
 import torch
 from typing import Dict, Any, Optional, Literal, Tuple
 from torch import nn
+import torch.nn.functional as F
 import gin
 from abc import ABC, abstractmethod
 
@@ -293,5 +294,177 @@ class KTendency(BaseTendency):
         
         wavenumPro = FLN_negK - FLN_posK
         wavenumPro = torch.nan_to_num(wavenumPro, nan=0.0, posinf=0.0, neginf=0.0)
+        
+        return wavenumPro[:,1:-1,1:-1,:,:]
+
+@gin.register
+class NeuralThetaTendency(ThetaTendency):
+    """
+    Class for calculating propagation of wave spectra along the theta-axis (direction).
+    Using Neural Network to estimate VCTH.
+    Refactored to be compiler-friendly.
+    """
+    
+    def __init__(
+        self,
+        flux_calculator: flux_calculation.QuickestFlux,
+        dsdd_calculator: physics_calculation.calculate_depth_dispersion_derivative,
+        network: Optional[nn.Module] = None,
+        eps: float = 1e-9
+    ):
+        super().__init__(flux_calculator, dsdd_calculator, eps)
+        self.flux_calculator = flux_calculator
+        self.dsdd_calculator = dsdd_calculator
+        self.network = nn.Sequential(
+            nn.Linear(90, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 60)
+        ) if network is None else network
+        self.eps = eps
+    
+    def _get_VCTH(
+        self,
+        metadata: wavetypings.MetadataDict,
+        depth: torch.Tensor,
+        DdDx: torch.Tensor,
+        DdDy: torch.Tensor
+    ) -> torch.Tensor:
+        # Calculate depth-dependent dispersion derivative
+        DsDd = self.dsdd_calculator(
+            metadata['Cg'], metadata['wavenum'], metadata['freq'], depth
+        )
+
+        # Handle current effects if needed
+        if metadata.get('FULCR', False):    
+            pass  # Current handling implementation can be added here
+        
+        safe_wavenum = torch.clamp(metadata['wavenum'], min=self.eps)
+        b, h, w, d, f = safe_wavenum.shape
+        inputs = torch.cat([
+            (safe_wavenum * DdDx).view(b*h*w, d*f),
+            (safe_wavenum * DdDy).view(b*h*w, d*f),
+            DsDd.view(b*h*w, d*f)
+        ], dim=-1)  # [b*h*w, d*f*3]
+        hat_A = self.network(inputs).view(b, h, w, d, f, 2)
+        VCTH = hat_A[...,0] * metadata['cosTheta'] - hat_A[...,1] * metadata['sinTheta']
+        # VCTH = torch.nan_to_num(VCTH, nan=0.0, posinf=0.0, neginf=0.0)
+        
+        VCTH_per = F.tanh(VCTH)   # VCTH_per -> [-1,1]
+        return VCTH_per
+    
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra, 
+        dt: float,
+        metadata: wavetypings.MetadataDict,
+        depth: torch.Tensor,
+        DdDx: torch.Tensor,
+        DdDy: torch.Tensor,
+    ) -> wavetypings.FieldSpectra:
+        # Calculate VCTH
+        Cg_b_th = self._get_VCTH(metadata, depth, DdDx, DdDy)
+        
+        # Use FirstOrder Flux Directly.
+        N_im1, N_i = flux_calculation.get_stencils(spectra, target_dim=3, pad_left=1, pad_right=0, mode='circular')
+        is_positive = Cg_b_th >= 0
+        N_upwind = torch.where(is_positive, N_im1, N_i)
+        FLN_negth = Cg_b_th * N_upwind / dt if dt else Cg_b_th * N_upwind / 3600
+
+        # FLN_plus is the i+1 view of FLN_minus
+        FLN_posth = flux_calculation.get_stencils(FLN_negth, target_dim=3, pad_left=0, pad_right=1, mode='circular')[1]
+        
+        # safe_DTH = torch.clamp(metadata['DTH'], min=self.eps)
+        # thetaPro = (FLN_negth - FLN_posth) / safe_DTH
+        thetaPro = FLN_negth - FLN_posth
+        
+        # Verify conservation (periodic boundary condition)
+        dis_cir = FLN_posth[:,:,:,-1].sum().round(decimals=6) - FLN_negth[:,:,:,0].sum().round(decimals=6)
+        jdg = dis_cir / FLN_negth[:,:,:,0].sum().round(decimals=6)
+        # assert jdg < 1e-3, \
+        #     f'jdg = {jdg}, \nFLN_posth[:,:,:,-1].sum() = {FLN_posth[:,:,:,-1].sum()}, \nFLN_negth[:,:,:,0].sum() = {FLN_negth[:,:,:,0].sum()}'
+
+        return thetaPro[:,1:-1,1:-1,:,:]
+
+@gin.register
+class NeuralKTendency(KTendency):
+    def __init__(
+        self,
+        flux_calculator: flux_calculation.QuickestFlux,
+        dsdd_calculator: physics_calculation.calculate_depth_dispersion_derivative,
+        network: Optional[nn.Module] = None,
+        eps: float = 1e-9
+    ):
+        super().__init__(flux_calculator, dsdd_calculator, eps)
+        self.flux_calculator = flux_calculator
+        self.dsdd_calculator = dsdd_calculator
+        self.network = nn.Sequential(
+            nn.Linear(90, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 60)
+        ) if network is None else network
+        self.eps = eps
+    
+    def _get_VCWN(
+        self,
+        metadata: wavetypings.MetadataDict,
+        depth: torch.Tensor,
+        DdDx: torch.Tensor,
+        DdDy: torch.Tensor
+    ) -> torch.Tensor:
+        """思路与NeuralThetaTendency一致"""
+        # Calculate depth-dependent dispersion derivative
+        DsDd = self.dsdd_calculator(
+            metadata['Cg'], metadata['wavenum'], metadata['freq'], depth
+        )
+
+        # Handle current effects if needed
+        if metadata.get('FULCR', False):    
+            pass  # Current handling implementation can be added here
+        
+        safe_wavenum = torch.clamp(metadata['wavenum'], min=self.eps)
+        b, h, w, d, f = safe_wavenum.shape
+        inputs = torch.cat([
+            (safe_wavenum * DdDx).view(b*h*w, d*f),
+            (safe_wavenum * DdDy).view(b*h*w, d*f),
+            DsDd.view(b*h*w, d*f)
+        ], dim=-1)  # [b*h*w, d*f*3]
+        hat_A = self.network(inputs).view(b, h, w, d, f, 2)
+        VCWN = hat_A[...,0] * metadata['cosTheta'] + hat_A[...,1] * metadata['sinTheta']
+        # VCWN = torch.nan_to_num(VCWN, nan=0.0, posinf=0.0, neginf=0.0)
+
+        VCWN_per = F.tanh(VCWN)   # VCWN_per -> [-1,1]
+        return VCWN_per
+    
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra, 
+        dt: float,
+        metadata: wavetypings.MetadataDict,
+        depth: torch.Tensor,
+        DdDx: torch.Tensor,
+        DdDy: torch.Tensor,
+    ) -> wavetypings.FieldSpectra:
+        # Calculate VCWN
+        Cg_b_k = self._get_VCWN(metadata, depth, DdDx, DdDy)
+
+        # Use FirstOrder Flux Directly.
+        N_im1, N_i = flux_calculation.get_stencils(spectra, target_dim=4, pad_left=1, pad_right=0, mode='replicate')
+        is_positive = Cg_b_k >= 0
+        N_upwind = torch.where(is_positive, N_im1, N_i)
+        FLN_negK = Cg_b_k * N_upwind / dt if dt else Cg_b_k * N_upwind / 3600
+
+        # FLN_plus is the i+1 view of FLN_minus
+        FLN_posK = flux_calculation.get_stencils(FLN_negK, target_dim=4, pad_left=0, pad_right=1, mode='replicate')[1]
+        
+        wavenumPro = FLN_negK - FLN_posK
+        # wavenumPro = torch.nan_to_num(wavenumPro, nan=0.0, posinf=0.0, neginf=0.0)
         
         return wavenumPro[:,1:-1,1:-1,:,:]

@@ -5,8 +5,8 @@
 
 # Default configuration
 DATA_PATH="./data/E2EWaveDataset_train.nc"
-CONFIG_FILE="./model_configs/model_cnnfusion.gin"
-SAVE_DIR="./saved_models/model_cnnfusion"  # Auto-generated if empty
+CONFIG_FILE="./model_configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
+SAVE_DIR="./saved_models/model_mlpParam_c5_sdnEmb2_NNTend/stage_whole"  # Auto-generated if empty
 
 DEVICE="cuda:1"
 USE_NPY=false
@@ -25,7 +25,7 @@ SPARSE_MASK_PATH=""
 CHECKPOINT=""
 
 # Freeze options
-FREEZE_CLASSES="MLPParameterizations"   # e.g. NeuralThetaTendency,NeuralKTendency
+FREEZE_CLASSES=""   # e.g. NeuralThetaTendency,NeuralKTendency
 FREEZE_ATTR="mlp"  # optional; set empty to freeze whole module
 
 # Reproducibility
