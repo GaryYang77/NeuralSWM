@@ -45,6 +45,45 @@ def _seed_worker(worker_id: int):
     random.seed(worker_seed)
 
 logger = create_logger()
+
+# =========================
+# Freeze/unfreeze helpers
+# =========================
+def _set_module_trainable(module: nn.Module, requires_grad: bool, set_eval: bool | None = None):
+    for p in module.parameters(recurse=True):
+        p.requires_grad = requires_grad
+    if set_eval is None:
+        set_eval = not requires_grad
+    module.eval() if set_eval else module.train()
+
+def set_trainable_by_class(
+    model: nn.Module,
+    class_names: list[str],
+    requires_grad: bool,
+    attr: str | None = None,
+    set_eval: bool | None = None,
+) -> tuple[int, int]:
+    """
+    按类名批量设置 requires_grad；如果提供 attr，则仅对该子模块生效。
+    返回 (受影响的参数数量, 命中的模块数量)。
+    """
+    affected_params = 0
+    hit_modules = 0
+    class_set = set(class_names)
+    for m in model.modules():
+        if m.__class__.__name__ in class_set:
+            target = m
+            if attr is not None:
+                if hasattr(m, attr) and isinstance(getattr(m, attr), nn.Module):
+                    target = getattr(m, attr)
+                else:
+                    logger.warning(f"Module {m.__class__.__name__} has no submodule attr '{attr}', skip its attr freeze.")
+                    continue
+            _set_module_trainable(target, requires_grad, set_eval)
+            affected_params += sum(p.numel() for p in target.parameters())
+            hit_modules += 1
+    return affected_params, hit_modules
+
 def create_dataloaders(processed_data_path, lead_time, batch_size, train_split_ratio, num_workers, 
                        rescale_forcings=True, norm_stats_path="./data/data_validate_norm_stats.json", sparse_mask_path=None,
                        seed: int | None = None):  # added seed
@@ -313,6 +352,10 @@ def parse_args():
                         help='Enable deterministic algorithms (may impact performance)')
     parser.add_argument('--checkpoint', type=str, default=None,
                     help='Checkpoint of pretrained network if Continue Training is needed.')
+    parser.add_argument('--freeze-classes', type=str, default="",
+                        help='Comma-separated class names to freeze (e.g., NeuralThetaTendency,NeuralKTendency,MLPParameterization). Empty = no freeze')
+    parser.add_argument('--freeze-attr', type=str, default=None,
+                        help="Optional submodule attribute name to freeze within matched classes (e.g., 'network'). If omitted, freeze the whole matched module")
     
     return parser.parse_args()
 
@@ -388,6 +431,20 @@ if __name__ == '__main__':
         logger.info(f"Loaded checkpoint from {args.checkpoint} to continue training.")
     logger.info("Wave environment parameters set successfully")
     
+    if args.freeze_classes:
+        # parse list
+        classes = [c.strip() for c in args.freeze_classes.split(',') if c.strip()]
+        if classes:
+            n_params, n_mods = set_trainable_by_class(
+                model=model,
+                class_names=classes,
+                requires_grad=False,
+                attr=args.freeze_attr,
+                set_eval=True,
+            )
+            logger.info(f"[Freeze] Frozen {n_params} params in {n_mods} modules. Classes={classes}, attr={args.freeze_attr}")
+        else:
+            logger.info("[Freeze] freeze-classes provided but empty after parsing; skip freezing.")
     train_model(
         train_loader=train_loader, val_loader=val_loader, model=model,
         lead_time=args.lead_time, epochs=args.epochs, lr=args.learning_rate,
