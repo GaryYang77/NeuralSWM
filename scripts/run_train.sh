@@ -24,7 +24,11 @@ NORM_STATS_PATH="./data/data_train_norm_stats.json"
 SPARSE_MASK_PATH=""
 CHECKPOINT=""
 
-# Reproducibility (added)
+# Freeze options
+FREEZE_CLASSES="MLPParameterizations"   # e.g. NeuralThetaTendency,NeuralKTendency
+FREEZE_ATTR="mlp"  # optional; set empty to freeze whole module
+
+# Reproducibility
 SEED=42
 DETERMINISTIC=false
 
@@ -99,8 +103,15 @@ while [[ $# -gt 0 ]]; do
             CHECKPOINT="$2"
             shift 2
             ;;
-        # Reproducibility (added)
-        --seed)
+        --freeze-classes) 
+            FREEZE_CLASSES="$2"
+            shift 2 
+            ;;
+        --freeze-attr) 
+            FREEZE_ATTR="$2"
+            shift 2 
+            ;;
+        --seed) 
             SEED="$2"
             shift 2
             ;;
@@ -130,6 +141,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --norm-stats-path PATH     Path to normalization statistics JSON file"
             echo "  --sparse-mask-path PATH    Path to sparse mask .nc file (optional)"
             echo "  --checkpoint PATH          Path to checkpoint .pth to resume training"
+            echo "  --freeze-classes LIST      Comma-separated class names to freeze"
+            echo "  --freeze-attr NAME         Submodule attribute within class to freeze (default: network)"
             echo "  --seed N                   Global random seed (default: 42)"
             echo "  --deterministic            Enable deterministic algorithms"
             echo "  -h, --help                 Show this help message"
@@ -183,6 +196,14 @@ if [[ "$DETERMINISTIC" == true ]]; then
     CMD="$CMD --deterministic"
 fi
 
+# Freeze flags
+if [[ -n "$FREEZE_CLASSES" ]]; then
+    CMD="$CMD --freeze-classes \"$FREEZE_CLASSES\""
+fi
+if [[ -n "$FREEZE_ATTR" ]]; then
+    CMD="$CMD --freeze-attr \"$FREEZE_ATTR\""
+fi
+
 # Print configuration
 echo "=========================================="
 echo "Neural Wave Model Training Configuration"
@@ -194,6 +215,8 @@ echo "Save Dir: $SAVE_DIR"
 echo "Lead Time: $LEAD_TIME"
 echo "Batch Size: $BATCH_SIZE"
 echo "Epochs: $EPOCHS"
+echo "Freeze Classes: ${FREEZE_CLASSES:-<none>}"
+echo "Freeze Attr: ${FREEZE_ATTR:-<none>}"
 echo "Learning Rate: $LEARNING_RATE"
 echo "Patience: $PATIENCE"
 echo "Train Split: $TRAIN_SPLIT_RATIO"
