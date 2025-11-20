@@ -179,6 +179,10 @@ if [[ ! -z "$SAVE_SPECTRA_SAMPLES" ]]; then
     CMD="$CMD --save-spectra-samples \"$SAVE_SPECTRA_SAMPLES\""
 fi
 
+if [[ "$SAVE_SAMPLE_NC" == true ]]; then
+    CMD="$CMD --save-sample-nc"
+fi
+
 if [[ "$NO_COMPILE" == true ]]; then
     CMD="$CMD --no-compile"
 fi
