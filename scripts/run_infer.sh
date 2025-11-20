@@ -180,7 +180,7 @@ if [[ ! -z "$SAVE_SPECTRA_SAMPLES" ]]; then
 fi
 
 if [[ "$SAVE_SAMPLE_NC" == true ]]; then
-    CMD="$CMD --save-sample-nc"
+    CMD="$CMD --save-sample-nc $SAVE_SAMPLE_NC"
 fi
 
 if [[ "$NO_COMPILE" == true ]]; then
