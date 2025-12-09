@@ -111,7 +111,7 @@ def main():
     """主函数 - 可以在这里修改配置"""
     
     # 配置路径 - 根据需要修改
-    config_file = "./model_configs/model_cnnfusionParam.gin"
+    config_file = "./model_configs/model_MoEmlpParam_c5_sdnEmb2_NNTend.gin"
     # model_path = "./saved_models/best_model.pth"  # 可选，设为None跳过权重加载
     model_path = None 
     
