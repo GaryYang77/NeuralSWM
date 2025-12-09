@@ -1,0 +1,224 @@
+from torch.utils.data import DataLoader
+import pandas as pd
+import numpy as np
+from dataset_source import WaveSequenceDataset, WaveInferDataset
+import os
+import torch
+
+def create_raw_dataloaders(
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    start_date, end_date,
+    lead_time,
+    batch_size,
+    num_workers,
+    rescale_forcings=False,
+    norm_stats_path=None
+):
+    # 时间轴
+    time_index = pd.date_range(start=start_date, end=end_date, freq='H')
+    total_samples = len(time_index) - lead_time
+    
+    # TODO: 这里加一个可以batch之间按顺序的时候进行跳步的选项，或者新开一个dataset和loader。
+    
+    # 索引
+    indices = np.arange(total_samples)
+    # np.random.shuffle(indices)
+    
+    split = int(len(indices) * 0.9)
+    train_idx = indices[:split]
+    val_idx = indices[split:]
+    
+    # Dataset
+    train_ds = WaveSequenceDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=train_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path
+    )
+    
+    val_ds = WaveSequenceDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=val_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path
+    )
+    
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+    
+    return train_loader, val_loader
+
+# ... (上面是 WaveSequenceDataset 类和 create_raw_dataloaders 函数) ...
+
+def create_infer_dataloader(
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    sample_indices,
+    time_index,
+    lead_time,
+    batch_size,
+    num_workers,
+    rescale_forcings=False,
+    norm_stats_path=None,
+    sparse_mask_path=None,
+):
+    """Create an inference DataLoader using WaveInferDataset with non-contiguous indices."""
+    ds = WaveInferDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=sample_indices,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+    return loader
+
+if __name__ == "__main__":
+    import sys
+    import time
+    
+    print("="*50)
+    print("开始测试 NeuralWave Dataset (On-the-fly Mode)")
+    print("="*50)
+
+    # --- 1. 配置路径 (请根据您的实际环境确认) ---
+    # 假设脚本运行目录是 D:\GaryYang77\DataCollectionAndPreprocess\ 或类似
+    
+    # GRIB 文件夹根目录
+    SPEC_DIR = "./data_window/SouthChinaSea/" 
+    
+    # 原始 ERA5 NC 文件路径
+    WAVE_NC_FILE = "./data_window/SouthChinaSea/nc_source_data/ERA5_2022_wave_fujian.nc"
+    WIND_NC_FILE = "./data_window/SouthChinaSea/nc_source_data/ERA5_2022_wind_fujian.nc"
+    # 统计文件 (如果 rescale_forcings=False, 这个文件可以不存在，传 None 即可)
+    # 建议先运行 cal_stats_raw.py 生成这个文件
+    # STATS_FILE = "./data/raw_stats.json"
+    
+    # 测试参数
+    BATCH_SIZE = 8
+    LEAD_TIME = 3  # 预测未来 12 小时
+    NUM_WORKERS = 0 # 【调试关键】设置为0可以在主进程中运行，报错信息更直观
+    
+    # 时间范围 (选取 2022 年 1 月的前几天进行快速测试)
+    START_DATE = '2022-01-03 00:00:00'
+    END_DATE = '2022-01-07 23:00:00'
+
+    # --- 2. 创建 DataLoader ---
+    try:
+        print(f"\n正在创建 Loader...")
+        print(f" - Wave Source: {WAVE_NC_FILE}")
+        print(f" - Wind Source: {WIND_NC_FILE}")
+        
+        train_loader, val_loader = create_raw_dataloaders(
+            spectrum_dir=SPEC_DIR,
+            wave_nc=WAVE_NC_FILE,
+            wind_nc=WIND_NC_FILE,
+            start_date=START_DATE,
+            end_date=END_DATE,
+            lead_time=LEAD_TIME,
+            batch_size=BATCH_SIZE,
+            num_workers=NUM_WORKERS,
+            rescale_forcings=False, # 先测试不归一化的原始数据
+            norm_stats_path= None
+        )
+        print("Loader 创建成功！")
+        
+    except Exception as e:
+        print(f"Loader 创建失败: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
+
+    # --- 3. 迭代测试 (取一个 Batch) ---
+    print("\n正在尝试读取第一个 Batch 数据 (这可能需要几秒钟读取 GRIB)...")
+    t0 = time.time()
+    
+    try:
+        # 从 train_loader 中获取第一个 batch
+        for batch_idx, batch_data in enumerate(train_loader):
+            # 解包数据
+            # Dataset 返回: (spec_input, forcings, bathy, spec_label, mask, sparse_mask)
+            spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs = batch_data
+            
+            t1 = time.time()
+            print(f"Batch 读取完成，耗时: {t1 - t0:.2f} 秒")
+            
+            print("-" * 30)
+            print(f"Batch Size: {BATCH_SIZE}")
+            print(f"Lead Time:  {LEAD_TIME}")
+            print("-" * 30)
+            
+            # --- 4. 打印维度形状检查 ---
+            print(">>> Tensor Shapes check:")
+            
+            # [Batch, 1, Lon, Lat, Dir, Freq]
+            print(f"1. Spec Input (t0):    {spec_input.shape}") 
+            
+            # [Batch, LeadTime, Lon, Lat, 3] (3 = Bathy, U, V)
+            print(f"2. Forcings (Features):{forcings.shape}")   
+            
+            # [Batch, LeadTime, Lon, Lat]
+            print(f"3. Bathy (Raw slice):  {bathy.shape}")      
+            
+            # [Batch, LeadTime, Lon, Lat, Dir, Freq]
+            print(f"4. Spec Label (Target):{spec_label.shape}") 
+            
+            # [Batch, 1, Lon, Lat, 1]
+            print(f"5. Mask (Static):      {mask.shape}")       
+            
+            # [Batch, 1, Lon, Lat, 1]
+            print(f"6. Sparse Mask:        {sparse_mask.shape}")
+            
+            # 7. Time Info
+            print(f"7. Time Info Shape:    {len(batch_time_strs)} (Batch Size) x {len(batch_time_strs)} (Lead Time)")
+            print(f"   Time_info:      {batch_time_strs}") 
+            
+            print("-" * 30)
+            
+            # --- 5. 数值有效性检查 ---
+            print(">>> Data Validity check:")
+            
+            # 检查是否有 NaN
+            has_nan = torch.isnan(spec_input).any() or torch.isnan(forcings).any()
+            print(f" - Contains NaN?       {'YES (Warning!)' if has_nan else 'No'}")
+            
+            # 检查 Mask 有效点数量
+            ocean_points = mask.sum()
+            print(f" - Ocean Points count: {ocean_points.item()} / {mask.numel()} pixels")
+            
+            # 检查数值范围 (简单的物理意义检查)
+            print(f" - Bathy Range (m):    Min={bathy.min():.2f}, Max={bathy.max():.2f}")
+            print(f" - Wind U Range (m/s): Min={forcings[..., 1].min():.2f}, Max={forcings[..., 1].max():.2f}")
+            print(f" - Spectrum Max val:   {spec_input.max():.6f}")
+            
+            # 检查时间维度是否匹配
+            # Forcings 的时间维应该是 lead_time
+            if forcings.shape[1] == LEAD_TIME:
+                print(" - Temporal Dimension: Correct (Matches Lead Time)")
+            else:
+                print(f" - Temporal Dimension: INCORRECT! Expected {LEAD_TIME}, got {forcings.shape[1]}")
+
+            print("="*50)
+            print("测试通过！Dataset 逻辑正常。")
+            break # 只测一个 batch
+
+    except Exception as e:
+        print(f"\n读取 Batch 时发生错误: {e}")
+        import traceback
+        traceback.print_exc()

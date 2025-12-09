@@ -11,3 +11,5 @@ seaborn==0.13.2
 torch==2.5.1
 tqdm==4.66.5
 xarray==2023.6.0
+cfgrib
+netCDF4
