@@ -167,6 +167,16 @@ def save_results_and_visualize(
     }
     all_masks_filtered = _filter_first_axis(all_masks)
     all_actual_times_filtered = _filter_first_axis(all_actual_times)
+    # 规范化 actual_time 形状与类型：确保为二维 [sample, time_step]，并转换为 datetime64
+    all_actual_times_filtered = np.asarray(all_actual_times_filtered)
+    if all_actual_times_filtered.ndim > 2:
+        all_actual_times_filtered = np.squeeze(all_actual_times_filtered)
+    if all_actual_times_filtered.ndim == 1:
+        all_actual_times_filtered = all_actual_times_filtered.reshape(-1, 1)
+    try:
+        all_actual_times_filtered = np.array(pd.to_datetime(all_actual_times_filtered), dtype='datetime64[ns]')
+    except Exception:
+        pass
     all_forcings_filtered = _filter_first_axis(all_forcings)
 
     # 创建 xarray Dataset（仅保存稳定样本，避免 NaN 导致后续问题）
@@ -184,7 +194,7 @@ def save_results_and_visualize(
         ds.attrs['description'] = 'Wave integral parameters from neural wave model inference'
         ds.attrs['created'] = datetime.now().isoformat()
         ds.attrs['model_path'] = model_path if model_path else 'N/A'
-        output_path = os.path.join(results_dir, "integral_parameters", "wave_parameters.nc")
+        output_path = os.path.join(results_dir, 'integral_parameters', 'wave_parameters.nc')
         ds.to_netcdf(output_path)
         logger.info(f"Integral parameters saved to {output_path}")
 
