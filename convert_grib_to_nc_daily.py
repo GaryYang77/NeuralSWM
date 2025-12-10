@@ -51,6 +51,26 @@ def parse_args():
         action="store_true",
         help="Overwrite existing NetCDF files if present",
     )
+    parser.add_argument(
+        "--lon-min",
+        type=float,
+        help="Minimum longitude bound for cropping (supports -180~180 or 0~360)",
+    )
+    parser.add_argument(
+        "--lon-max",
+        type=float,
+        help="Maximum longitude bound for cropping (supports -180~180 or 0~360)",
+    )
+    parser.add_argument(
+        "--lat-min",
+        type=float,
+        help="Minimum latitude bound for cropping",
+    )
+    parser.add_argument(
+        "--lat-max",
+        type=float,
+        help="Maximum latitude bound for cropping",
+    )
     return parser.parse_args()
 
 
@@ -121,6 +141,98 @@ def normalize_variable_names(ds):
     return ds
 
 
+def _coord_name(ds, preferred, fallback):
+    if preferred in ds.coords:
+        return preferred
+    if fallback in ds.coords:
+        return fallback
+    # also check dims in case coords aren't set explicitly
+    if preferred in ds.dims:
+        return preferred
+    if fallback in ds.dims:
+        return fallback
+    return preferred  # default
+
+
+def _normalize_lon_bounds_for_domain(lon_min, lon_max, ds_lon_vals):
+    """Map user lon bounds to dataset domain.
+    If dataset uses 0..360 and user provides negative bounds, add 360.
+    If dataset uses -180..180 and user provides >180, subtract 360.
+    Returns (min, max) in dataset domain.
+    """
+    if lon_min is None or lon_max is None:
+        return lon_min, lon_max
+    ds_min = float(np.min(ds_lon_vals))
+    ds_max = float(np.max(ds_lon_vals))
+    domain_0360 = ds_min >= 0 and ds_max > 180
+
+    lm, lx = float(lon_min), float(lon_max)
+    if domain_0360:
+        if lm < 0:
+            lm += 360
+        if lx < 0:
+            lx += 360
+    else:  # assume -180..180
+        if lm > 180:
+            lm -= 360
+        if lx > 180:
+            lx -= 360
+    return lm, lx
+
+
+def crop_hour_dataset(ds_hour, lon_min=None, lon_max=None, lat_min=None, lat_max=None):
+    """Crop a single-hour dataset on lon/lat. Handles ascending/descending lat,
+    and 0..360 vs -180..180 lon domains. Supports cross-dateline by concatenation.
+    """
+    if all(v is None for v in (lon_min, lon_max, lat_min, lat_max)):
+        return ds_hour
+
+    lon_name = _coord_name(ds_hour, "lon", "longitude")
+    lat_name = _coord_name(ds_hour, "lat", "latitude")
+
+    out = ds_hour
+
+    # Latitude cropping
+    if lat_min is not None and lat_max is not None and lat_name in out.coords:
+        lat_vals = out[lat_name].values
+        asc = float(lat_vals[0]) < float(lat_vals[-1])
+        if asc:
+            out = out.sel({lat_name: slice(float(lat_min), float(lat_max))})
+        else:
+            out = out.sel({lat_name: slice(float(lat_max), float(lat_min))})
+
+    # Longitude cropping
+    if lon_min is not None and lon_max is not None and lon_name in out.coords:
+        lon_vals = out[lon_name].values
+        lon_vals = lon_vals.astype(float)
+        lm, lx = _normalize_lon_bounds_for_domain(lon_min, lon_max, lon_vals)
+        asc = float(lon_vals[0]) < float(lon_vals[-1])
+
+        # Normal case: bounds don't cross dateline
+        if lm <= lx:
+            if asc:
+                out = out.sel({lon_name: slice(lm, lx)})
+            else:
+                out = out.sel({lon_name: slice(lx, lm)})
+        else:
+            # Cross-dateline: union of [lm, max] U [min, lx]
+            ds_min = float(np.min(lon_vals))
+            ds_max = float(np.max(lon_vals))
+            if asc:
+                part1 = out.sel({lon_name: slice(lm, ds_max)})
+                part2 = out.sel({lon_name: slice(ds_min, lx)})
+            else:
+                part1 = out.sel({lon_name: slice(ds_min, lm)})
+                part2 = out.sel({lon_name: slice(lx, ds_max)})
+            try:
+                out = xr.concat([part1, part2], dim=lon_name)
+            except Exception:
+                # Fallback: prefer the larger part if concat fails
+                out = part1 if part1.sizes.get(lon_name, 0) >= part2.sizes.get(lon_name, 0) else part2
+
+    return out
+
+
 def write_hour_nc(ds_hour, out_path, overwrite=False):
     if (not overwrite) and os.path.exists(out_path):
         return
@@ -134,7 +246,8 @@ def write_hour_nc(ds_hour, out_path, overwrite=False):
     ds_hour.to_netcdf(out_path, format="NETCDF4", encoding=encoding)
 
 
-def convert_month_file(grib_file, target_daily_root, overwrite=False):
+def convert_month_file(grib_file, target_daily_root, overwrite=False,
+                       lon_min=None, lon_max=None, lat_min=None, lat_max=None):
     # Open once; cfgrib creates an index file alongside for speed
     ds = xr.open_dataset(
         grib_file,
@@ -173,6 +286,10 @@ def convert_month_file(grib_file, target_daily_root, overwrite=False):
         # Use the original (non-decoded) ds to avoid unintended dtype conversions
         ds_hour = ds.isel(time=i)
 
+        # Apply lon/lat cropping if requested
+        ds_hour = crop_hour_dataset(ds_hour, lon_min=lon_min, lon_max=lon_max,
+                        lat_min=lat_min, lat_max=lat_max)
+
         # Standardize a minimal set of attributes to keep compatibility
         ds_hour = ds_hour.assign_attrs({
             "Conventions": ds.attrs.get("Conventions", "CF-1.6"),
@@ -184,7 +301,8 @@ def convert_month_file(grib_file, target_daily_root, overwrite=False):
         write_hour_nc(ds_hour, out_path, overwrite=overwrite)
 
 
-def run_conversion(source_root, year, target_root, month=None, overwrite=False):
+def run_conversion(source_root, year, target_root, month=None, overwrite=False,
+                   lon_min=None, lon_max=None, lat_min=None, lat_max=None):
     # target_root is expected to be the year folder, e.g., .../wave_spectrum_nc_2022
     target_year_root = target_root
     ensure_dir(target_year_root)
@@ -205,21 +323,56 @@ def run_conversion(source_root, year, target_root, month=None, overwrite=False):
         files.sort()
         for fname in tqdm(files, desc="Monthly GRIB files", unit="file"):
             grib_path = os.path.join(mdir, fname)
-            convert_month_file(grib_path, target_year_root, overwrite=overwrite)
+            convert_month_file(
+                grib_path,
+                target_year_root,
+                overwrite=overwrite,
+                lon_min=lon_min,
+                lon_max=lon_max,
+                lat_min=lat_min,
+                lat_max=lat_max,
+            )
 
 
 if __name__ == "__main__":
-    # 仅需设置输入/月度GRIB上级目录与输出/年度NC目录
-    SOURCE_ROOT = "./data_window/SouthChinaSea/wave_spectrum_grib_2022"  # 包含各月 wave_spectrum_YYYY_MM 的目录，或直接包含 .grib 的目录
-    YEAR = 2022                                      # 年份
-    MONTH = 1                                        # 可选：月份（1-12）；设为 None 处理整年
-    TARGET_ROOT = "./data_window/SouthChinaSea/wave_spectrum_nc_2022"   # 直接指定年度 NC 输出目录
-    OVERWRITE = True                                  # 是否覆盖已存在的 nc 文件
+    # 支持两种运行方式：
+    # 1) 无命令行参数：使用下方默认设置
+    # 2) 提供命令行参数：使用 parse_args() 解析
+    if len(sys.argv) > 1 and any(arg.startswith("-") for arg in sys.argv[1:]):
+        args = parse_args()
+        run_conversion(
+            source_root=args.source_root,
+            year=args.year,
+            target_root=args.target_root,
+            month=args.month,
+            overwrite=args.overwrite,
+            lon_min=args.lon_min,
+            lon_max=args.lon_max,
+            lat_min=args.lat_min,
+            lat_max=args.lat_max,
+        )
+    else:
+        # 仅需设置输入/月度GRIB上级目录与输出/年度NC目录
+        SOURCE_ROOT = "./data_window/Global/"  # 包含各月 wave_spectrum_YYYY_MM 的目录，或直接包含 .grib 的目录
+        YEAR = 2022                                      # 年份
+        MONTH = 1                                        # 可选：月份（1-12）；设为 None 处理整年
+        TARGET_ROOT = "./data_window/Global/wave_spectrum_nc_2022"   # 直接指定年度 NC 输出目录
+        OVERWRITE = True                                  # 是否覆盖已存在的 nc 文件
 
-    run_conversion(
-        source_root=SOURCE_ROOT,
-        year=YEAR,
-        target_root=TARGET_ROOT,
-        month=MONTH,
-        overwrite=OVERWRITE,
-    )
+        # 可选裁剪范围（默认不裁剪）
+        LON_MIN = None
+        LON_MAX = None
+        LAT_MIN = -60
+        LAT_MAX = 70
+
+        run_conversion(
+            source_root=SOURCE_ROOT,
+            year=YEAR,
+            target_root=TARGET_ROOT,
+            month=MONTH,
+            overwrite=OVERWRITE,
+            lon_min=LON_MIN,
+            lon_max=LON_MAX,
+            lat_min=LAT_MIN,
+            lat_max=LAT_MAX,
+        )
