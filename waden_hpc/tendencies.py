@@ -310,6 +310,7 @@ class NeuralThetaTendency(ThetaTendency):
         flux_calculator: flux_calculation.QuickestFlux,
         dsdd_calculator: physics_calculation.calculate_depth_dispersion_derivative,
         network: Optional[nn.Module] = None,
+        num_intra_batch_block: Optional[int] = None,
         eps: float = 1e-9
     ):
         super().__init__(flux_calculator, dsdd_calculator, eps)
@@ -324,6 +325,7 @@ class NeuralThetaTendency(ThetaTendency):
             nn.ReLU(),
             nn.Linear(128, 60)
         ) if network is None else network
+        self.num_intra_batch_block = num_intra_batch_block
         self.eps = eps
     
     def _get_VCTH(
@@ -349,7 +351,19 @@ class NeuralThetaTendency(ThetaTendency):
             (safe_wavenum * DdDy).view(b*h*w, d*f),
             DsDd.view(b*h*w, d*f)
         ], dim=-1)  # [b*h*w, d*f*3]
-        hat_A = self.network(inputs).view(b, h, w, d, f, 2)
+        # 支持分块推理，保持向后兼容
+        if self.num_intra_batch_block is None or self.num_intra_batch_block <= 1:
+            hat_A = self.network(inputs)
+        else:
+            n_points = inputs.shape[0]
+            blocks = int(self.num_intra_batch_block)
+            block_size = (n_points + blocks - 1) // blocks
+            out_chunks = []
+            for start in range(0, n_points, block_size):
+                end = min(start + block_size, n_points)
+                out_chunks.append(self.network(inputs[start:end]))
+            hat_A = torch.cat(out_chunks, dim=0)
+        hat_A = hat_A.view(b, h, w, d, f, 2)
         VCTH = hat_A[...,0] * metadata['cosTheta'] - hat_A[...,1] * metadata['sinTheta']
         # VCTH = torch.nan_to_num(VCTH, nan=0.0, posinf=0.0, neginf=0.0)
         
@@ -396,6 +410,7 @@ class NeuralKTendency(KTendency):
         flux_calculator: flux_calculation.QuickestFlux,
         dsdd_calculator: physics_calculation.calculate_depth_dispersion_derivative,
         network: Optional[nn.Module] = None,
+        num_intra_batch_block: Optional[int] = None,
         eps: float = 1e-9
     ):
         super().__init__(flux_calculator, dsdd_calculator, eps)
@@ -410,6 +425,7 @@ class NeuralKTendency(KTendency):
             nn.ReLU(),
             nn.Linear(128, 60)
         ) if network is None else network
+        self.num_intra_batch_block = num_intra_batch_block
         self.eps = eps
     
     def _get_VCWN(
@@ -436,7 +452,19 @@ class NeuralKTendency(KTendency):
             (safe_wavenum * DdDy).view(b*h*w, d*f),
             DsDd.view(b*h*w, d*f)
         ], dim=-1)  # [b*h*w, d*f*3]
-        hat_A = self.network(inputs).view(b, h, w, d, f, 2)
+        # 支持分块推理，保持向后兼容
+        if self.num_intra_batch_block is None or self.num_intra_batch_block <= 1:
+            hat_A = self.network(inputs)
+        else:
+            n_points = inputs.shape[0]
+            blocks = int(self.num_intra_batch_block)
+            block_size = (n_points + blocks - 1) // blocks
+            out_chunks = []
+            for start in range(0, n_points, block_size):
+                end = min(start + block_size, n_points)
+                out_chunks.append(self.network(inputs[start:end]))
+            hat_A = torch.cat(out_chunks, dim=0)
+        hat_A = hat_A.view(b, h, w, d, f, 2)
         VCWN = hat_A[...,0] * metadata['cosTheta'] + hat_A[...,1] * metadata['sinTheta']
         # VCWN = torch.nan_to_num(VCWN, nan=0.0, posinf=0.0, neginf=0.0)
 

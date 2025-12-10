@@ -60,6 +60,7 @@ class MLPParameterization(nn.Module):
         spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
         feature_generators: Optional[Dict[str, embeddings.BaseFeatureGenerator]] = gin.REQUIRED,
         mlp_input_dim: int = gin.REQUIRED,
+        num_intra_batch_block: Optional[int] = None,
         **kwargs
     ):
         super().__init__()
@@ -68,6 +69,7 @@ class MLPParameterization(nn.Module):
         self.spectra_mapper = spectra_mapper
         self.spatial_mapper = spatial_mapper
         self.feature_generators = nn.ModuleDict(feature_generators) if feature_generators is not None else nn.ModuleDict()
+        self.num_intra_batch_block = num_intra_batch_block
         self.mlp = nn.Sequential(
             nn.Linear(mlp_input_dim, 128),
             nn.LayerNorm(128),
@@ -127,7 +129,19 @@ class MLPParameterization(nn.Module):
         
         # 5. 应用 MLP
         # MLP 将对所有点进行计算，包括陆地点（输入为0）
-        stot_flat = self.mlp(combined_features)  # [B*H*W, Features]
+        if self.num_intra_batch_block is None or self.num_intra_batch_block <= 1:
+            stot_flat = self.mlp(combined_features)  # [B*H*W, Features]
+        else:
+            # 分块推理：将 [B*H*W, Features] 切分为 num_intra_batch_block 份，逐块送入 MLP
+            n_points = combined_features.shape[0]
+            blocks = int(self.num_intra_batch_block)
+            # 以尽量均匀的大小切分，最后一块可能略小
+            block_size = (n_points + blocks - 1) // blocks
+            outputs = []
+            for start in range(0, n_points, block_size):
+                end = min(start + block_size, n_points)
+                outputs.append(self.mlp(combined_features[start:end]))
+            stot_flat = torch.cat(outputs, dim=0)
         
         # 6. Reshape 回原始谱形状
         stot = stot_flat.view(b, h, w, d, f)
