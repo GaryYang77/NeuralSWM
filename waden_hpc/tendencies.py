@@ -80,7 +80,7 @@ class XTendency(BaseTendency):
         # Prepare spectral data
         if metadata['coordinate_type'] == 'Spherical':
             # 使用 clone() 避免修改原始 spectra
-            spec = metadata['FACHFA'] * spectra.clone() / metadata['cosLAT']
+            spec = metadata['FACHFA'] * spectra.clone()
             dxgrid = metadata['Dlon'] * (metadata['r_earth'] * metadata['cosLAT'])
             lamda = metadata['FACVX'] * metadata['Cg'] * metadata['sinTheta']
         elif metadata['coordinate_type'] == 'Cartesian':

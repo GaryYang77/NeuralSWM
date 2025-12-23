@@ -161,16 +161,22 @@ class QuickestFlux(FirstOrderFlux):
 
         Nc_tilde = torch.clamp((N_c - N_u) / DQNZ, -0.1, 1.1)
         Nb_tilde = torch.maximum((Nb - N_u) / DQNZ, Nc_tilde)
-        
         CFL = torch.clamp(torch.abs(CFL), min=self.eps)
         Nclimit = Nc_tilde / CFL
         Nb_tilde = torch.minimum(Nb_tilde, torch.clamp(Nclimit, max=1.0))
+        
+        Nclimit2 = ((N_c / CFL) - N_u) / DQNZ
+        Nc_tilde = torch.where(DQ < 0,
+                    torch.maximum(Nc_tilde, Nclimit2),
+                    torch.minimum(Nc_tilde, Nclimit2))
+        Nc_rev = N_u + Nc_tilde * DQ
         
         Nb_rev = N_u + Nb_tilde * DQ
         # Definition of CFAC see Page 129 of WW3 Manual v6.07, it helps to judge the monotonicity.
         # If |Nc_tilde - 0.5| < 0.5 means 0 < Nc_tilde <= 1, then use Nb_rev; else use Nc_rev.
         CFAC = torch.clamp(torch.floor(2.0 * torch.abs(Nc_tilde - 0.5)), 0.0, 1.0)
 
+        N_c = torch.where(CFL > 1.0, Nc_rev, N_c)
         return (1.0 - CFAC) * Nb_rev + CFAC * N_c
 
     def _handle_land_boundaries(
