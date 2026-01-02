@@ -142,6 +142,37 @@ class WindEmbeddings(BaseFeatureGenerator):
 
         return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
 
+# new version of WindEmbeddings, make sure backward compatibility
+@gin.register
+class NewWindEmbeddings(BaseFeatureGenerator):
+    """基于风场数据 (u, v) 生成特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 10.0):
+        super().__init__(spec_shape)
+        """
+        windembeddings = (wind_u * sin(theta) + wind_v * cos(theta)) * Cg
+        风场在各个方向上的投影 - 群速度
+        """
+        self.scale_factor = scale_factor
+
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        theta_reg = metadata.get('theta') * 180.0 / torch.pi  # 转为角度
+        theta_rad = ((180 - theta_reg) % 360) * torch.pi / 180.0  # 转为弧度并调整参考系
+        wind_u = environdata.get('wind_u').unsqueeze(-1).unsqueeze(-1)  # [b, h, w, 1, 1]
+        wind_v = environdata.get('wind_v').unsqueeze(-1).unsqueeze(-1)  # [b, h, w, 1, 1]
+        U_proj = wind_u * torch.sin(theta_rad) + wind_v * torch.cos(theta_rad)
+        weights = U_proj / metadata.get('Cg')   # 区别于之前的版本在于这里改为除以群速度，确保风速对高频波的影响更大
+
+        weights = weights / self.scale_factor  # 简单实现rescale
+        # print(f"WindEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
+
 
 @gin.register
 class SdnEmbeddings(BaseFeatureGenerator):
