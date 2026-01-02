@@ -5,7 +5,7 @@ Created on Wed Jun 25 20:35:26 2025
 @author: Yang
 """
 import torch
-from typing import Dict, Optional, Union
+from typing import Dict, Optional, Union, List
 from torch import nn
 import gin
 
@@ -60,7 +60,6 @@ class MLPParameterization(nn.Module):
         spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
         feature_generators: Optional[Dict[str, embeddings.BaseFeatureGenerator]] = gin.REQUIRED,
         mlp_input_dim: int = gin.REQUIRED,
-        num_intra_batch_block: Optional[int] = None,
         **kwargs
     ):
         super().__init__()
@@ -69,7 +68,6 @@ class MLPParameterization(nn.Module):
         self.spectra_mapper = spectra_mapper
         self.spatial_mapper = spatial_mapper
         self.feature_generators = nn.ModuleDict(feature_generators) if feature_generators is not None else nn.ModuleDict()
-        self.num_intra_batch_block = num_intra_batch_block
         self.mlp = nn.Sequential(
             nn.Linear(mlp_input_dim, 128),
             nn.LayerNorm(128),
@@ -82,6 +80,92 @@ class MLPParameterization(nn.Module):
             nn.ReLU(),
             nn.Linear(256, 720)
         )
+
+    def forward(
+        self, 
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None
+    ) -> wavetypings.StotSpectra:
+        
+        # Step 1 & 2: Transform and map (现在只是应用掩码)
+        spectra_masked = self.spectra_entransform(spectra, mask=mask)
+        spectra_mapped = self.spectra_mapper(spectra_masked, environdata)
+        # --- 关键改动: Reshape for MLP ---
+        b, h, w, d, f = spectra_mapped.shape
+        
+        if len(self.feature_generators) > 0:
+            num_spatial_points = b * h * w
+            # [B, H, W, D, F] -> [B*H*W, 1, D, F]
+            spectra_points = spectra_mapped.reshape(num_spatial_points, 1, d, f)
+            input_channels = [spectra_points]
+            
+            for key, generator in self.feature_generators.items():
+                feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+                input_channels.append(feature_map)
+            
+            # 在通道维度(dim=1)上拼接所有特征
+            # 形状变为 [B*H*W, 1 + N_features*D*F] -> [B*H*W, Features]
+            combined_features = torch.cat(input_channels, dim=1).reshape(num_spatial_points, -1)
+        else:
+            wind_u = environdata.get('wind_u')
+            wind_v = environdata.get('wind_v')
+            bathy = environdata.get('bathymetry')
+
+            # 1. 将谱和环境场都展平为 [B*H*W, Features] 的形式
+            spectra_flat = spectra_mapped.view(b * h * w, d * f)
+            
+            # 后续可以优化，一定要把reshape改为view
+            env_features_flat = torch.stack([
+                wind_u.reshape(b * h * w), 
+                wind_v.reshape(b * h * w), 
+                bathy.reshape(b * h * w)
+            ], dim=-1)
+
+            combined_features = torch.cat([env_features_flat, spectra_flat * 0.01], dim=-1)
+        
+        # 5. 应用 MLP
+        # MLP 将对所有点进行计算，包括陆地点（输入为0）
+        stot_flat = self.mlp(combined_features)  # [B*H*W, Features]
+        
+        # 6. Reshape 回原始谱形状
+        stot = stot_flat.view(b, h, w, d, f)
+        
+        # 7. 使用 DeTransform 再次应用掩码，确保陆地点的输出为0
+        # 这一步至关重要，可以清除 MLP 在陆地点上可能产生的非零输出
+        stot_final = self.spectra_detransform(stot, mask=mask)
+        
+        return stot_final * 0.001
+
+@gin.register
+class GlobalMLPParameterization(MLPParameterization):
+    """
+    Inherits from MLPParameterization but adds intra-batch blocking for memory efficiency (For Global Simulations).
+    """
+    
+    def __init__(
+        self, 
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        feature_generators: Optional[Dict[str, embeddings.BaseFeatureGenerator]] = gin.REQUIRED,
+        mlp_input_dim: int = gin.REQUIRED,
+        num_intra_batch_block: Optional[int] = None,
+        **kwargs
+    ):
+        super().__init__(
+            spectra_entransform,
+            spectra_detransform,
+            spectra_mapper,
+            spatial_mapper,
+            feature_generators,
+            mlp_input_dim,
+        )
+
+        self.num_intra_batch_block = num_intra_batch_block
+
 
     def forward(
         self, 
@@ -151,7 +235,6 @@ class MLPParameterization(nn.Module):
         stot_final = self.spectra_detransform(stot, mask=mask)
         
         return stot_final
-
 
 @gin.register
 class CNNFusionParameterization(nn.Module):

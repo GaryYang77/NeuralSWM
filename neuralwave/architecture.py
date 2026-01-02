@@ -100,10 +100,10 @@ class ModelArchitecture(nn.Module):
         latc = torch.cat((self.metadata['lat'][:, :, -2:-1], self.metadata['lat'], self.metadata['lat'][:, :, 0:1]), dim=2)
         self.metadata['Dlon'] = torch.abs(0.5 * (torch.diff(lonc[:, 1:], dim=1) + torch.diff(lonc[:, :-1], dim=1)))
         self.metadata['Dlat'] = torch.abs(0.5 * (torch.diff(latc[:, :, 1:], dim=2) + torch.diff(latc[:, :, :-1], dim=2)))
-        self.metadata['Dlon'][:, 0] = self.metadata['Dlon'][:, 1]
-        self.metadata['Dlon'][:, -1] = self.metadata['Dlon'][:, -2]
-        self.metadata['Dlat'][:, :, 0] = self.metadata['Dlat'][:, :, 1]
-        self.metadata['Dlat'][:, :, -1] = self.metadata['Dlat'][:, :, -2]
+        #self.metadata['Dlon'][:, 0] = self.metadata['Dlon'][:, 1]
+        #self.metadata['Dlon'][:, -1] = self.metadata['Dlon'][:, -2]
+        #self.metadata['Dlat'][:, :, 0] = self.metadata['Dlat'][:, :, 1]
+        #self.metadata['Dlat'][:, :, -1] = self.metadata['Dlat'][:, :, -2]
         
         self.metadata['sinTheta'] = torch.round(torch.sin(self.metadata['theta']) * 1e+5) * 1e-5
         self.metadata['cosTheta'] = torch.round(torch.cos(self.metadata['theta']) * 1e+5) * 1e-5
