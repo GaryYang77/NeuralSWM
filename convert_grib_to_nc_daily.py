@@ -230,6 +230,14 @@ def crop_hour_dataset(ds_hour, lon_min=None, lon_max=None, lat_min=None, lat_max
                 # Fallback: prefer the larger part if concat fails
                 out = part1 if part1.sizes.get(lon_name, 0) >= part2.sizes.get(lon_name, 0) else part2
 
+    # Post-crop diagnostic (tqdm-friendly)
+    try:
+        lon_span = (float(out[lon_name].min()), float(out[lon_name].max())) if lon_name in out.coords else None
+        lat_span = (float(out[lat_name].min()), float(out[lat_name].max())) if lat_name in out.coords else None
+        # tqdm.write(f"After crop -> lon: {lon_span}, lat: {lat_span}")
+    except Exception:
+        pass
+
     return out
 
 
@@ -353,17 +361,17 @@ if __name__ == "__main__":
         )
     else:
         # 仅需设置输入/月度GRIB上级目录与输出/年度NC目录
-        SOURCE_ROOT = "./data_window/Global/"  # 包含各月 wave_spectrum_YYYY_MM 的目录，或直接包含 .grib 的目录
+        SOURCE_ROOT = "../DataCollectionAndPreprocess/SouthIndianOceanSpec/wave_spectrum_grib_2022"  # 包含各月 wave_spectrum_YYYY_MM 的目录，或直接包含 .grib 的目录
         YEAR = 2022                                      # 年份
         MONTH = 1                                        # 可选：月份（1-12）；设为 None 处理整年
-        TARGET_ROOT = "./data_window/Global/wave_spectrum_nc_2022"   # 直接指定年度 NC 输出目录
+        TARGET_ROOT = "../DataCollectionAndPreprocess/SouthIndianOceanSpec_clipped/wave_spectrum_nc_2022"   # 直接指定年度 NC 输出目录
         OVERWRITE = True                                  # 是否覆盖已存在的 nc 文件
 
         # 可选裁剪范围（默认不裁剪）
         LON_MIN = None
         LON_MAX = None
-        LAT_MIN = -60
-        LAT_MAX = 70
+        LAT_MIN = -45.0
+        LAT_MAX = -30.0
 
         run_conversion(
             source_root=SOURCE_ROOT,
