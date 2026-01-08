@@ -4,6 +4,14 @@ import numpy as np
 from dataset_source import WaveSequenceDataset, WaveInferDataset
 import os
 import torch
+import random
+
+
+def _seed_worker(worker_id: int):
+    """Seed numpy/random for each worker to keep shuffling deterministic when a generator is set."""
+    worker_seed = torch.initial_seed() % 2**32
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
 
 def create_raw_dataloaders(
     spectrum_dir,
@@ -56,6 +64,84 @@ def create_raw_dataloaders(
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
     
+    return train_loader, val_loader
+
+
+def create_train_val_dataloaders_from_source(
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    start_date,
+    end_date,
+    lead_time,
+    batch_size,
+    train_split_ratio,
+    num_workers,
+    rescale_forcings=False,
+    norm_stats_path=None,
+    sparse_mask_path=None,
+    seed: int | None = None,
+):
+    """Create train/val loaders directly from source spectra and ERA5 wave/wind.
+
+    Splits temporal indices by ratio, keeps ordering (no shuffling of indices across split),
+    but enables shuffling within train loader. Deterministic seeding optional.
+    """
+    time_index = pd.date_range(start=start_date, end=end_date, freq='H')
+    total_samples = len(time_index) - lead_time
+    if total_samples <= 0:
+        raise ValueError("time range too short for given lead_time")
+
+    all_indices = np.arange(total_samples)
+    split_idx = int(total_samples * train_split_ratio)
+    train_idx = all_indices[:split_idx]
+    val_idx = all_indices[split_idx:]
+
+    train_ds = WaveSequenceDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=train_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+    val_ds = WaveSequenceDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=val_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+
+    generator = torch.Generator(device="cpu")
+    if seed is not None:
+        generator.manual_seed(seed)
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+        generator=generator,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+        generator=generator,
+    )
     return train_loader, val_loader
 
 # ... (上面是 WaveSequenceDataset 类和 create_raw_dataloaders 函数) ...

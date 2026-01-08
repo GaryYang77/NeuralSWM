@@ -176,7 +176,11 @@ class WaveSequenceDataset(Dataset):
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
-        
+
+        # Persist spectrum coords for downstream use
+        self.spec_lon_full = s_lon
+        self.spec_lat_full = s_lat
+
         # --- C. 【补全的逻辑】经度约定检查与转换 ---
         # 逻辑完全复刻 merge_ForcingsAndSpectra.py
         spec_lon_vals = s_lon
@@ -190,23 +194,22 @@ class WaveSequenceDataset(Dataset):
             print("  - Converting Forcings Longitude to match Spectrum...")
             
             def convert_and_sort(ds):
+                lon_key = 'lon' if 'lon' in ds.coords else 'longitude' if 'longitude' in ds.coords else None
+                if lon_key is None:
+                    raise KeyError("Dataset missing longitude coordinate")
                 if target_is_360:
-                    # 转为 0–360
-                    new_lon = np.mod(ds['lon'], 360.0)
+                    new_lon = np.mod(ds[lon_key], 360.0)
                 else:
-                    # 转为 -180–180
-                    new_lon = ((ds['lon'] + 180.0) % 360.0) - 180.0
-                
-                # assign_coords 并 sortby ('lon')
-                # xarray 对 lazy dataset 执行 sortby 会建立索引映射，不会立即读取全部数据
-                return ds.assign_coords(lon=new_lon).sortby('lon')
+                    new_lon = ((ds[lon_key] + 180.0) % 360.0) - 180.0
+                return ds.assign_coords({lon_key: new_lon}).sortby(lon_key)
 
             # 对 Wave 和 Wind 同时应用转换
             self.ds_wave = convert_and_sort(self.ds_wave)
             self.ds_wind = convert_and_sort(self.ds_wind)
             
             # 更新 raw_lon 用于后续计算
-            raw_lon = self.ds_wave['lon'].values
+            lon_key_wave = 'lon' if 'lon' in self.ds_wave.coords else 'longitude'
+            raw_lon = self.ds_wave[lon_key_wave].values
             print("  - Conversion complete.")
         else:
             print("  - Longitude conventions match.")
@@ -221,6 +224,21 @@ class WaveSequenceDataset(Dataset):
             raise ValueError("Spatial grids do not overlap!")
 
         print(f"  - Overlap: Lon [{lon_min}, {lon_max}], Lat [{lat_min}, {lat_max}]")
+
+        # Cache intersection bounds and aligned spectrum coordinates
+        self.lon_min = lon_min
+        self.lon_max = lon_max
+        self.lat_min = lat_min
+        self.lat_max = lat_max
+        self.spec_lon_aligned = self.spec_lon_full[(self.spec_lon_full >= lon_min) & (self.spec_lon_full <= lon_max)]
+        self.spec_lat_aligned = self.spec_lat_full[(self.spec_lat_full >= lat_min) & (self.spec_lat_full <= lat_max)]
+        if self.spec_lon_aligned.size == 0:
+            self.spec_lon_aligned = self.spec_lon_full
+        if self.spec_lat_aligned.size == 0:
+            self.spec_lat_aligned = self.spec_lat_full
+        # Expose aligned coords for downstream (e.g., training env setup)
+        self.spec_lon = self.spec_lon_aligned
+        self.spec_lat = self.spec_lat_aligned
 
         # --- D. 生成切片 ---
         
