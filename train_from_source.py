@@ -21,6 +21,7 @@ import random  # added
 import json
 import hashlib
 import glob
+from pathlib import Path
 
 from HPC import Prefetcher, Profiler
 from utils.logger import create_logger
@@ -203,7 +204,16 @@ def _make_cache_dir(args) -> str:
     # 缓存键只看数据路径/时间窗/lead_time（不含 gin 配置），在这些条件不变时会直接命中已有 cache，跳过重建。
     key = f"{args.spectrum_dir}|{args.wave_nc}|{args.wind_nc}|{args.start_date}|{args.end_date}|lead{args.lead_time}"
     key_hash = hashlib.md5(key.encode("utf-8")).hexdigest()[:10]  # 根据缓存建设置唯一哈希值作为目录
-    return os.path.join("./cache_from_source", key_hash)
+    base_root = _resolve_cache_root(getattr(args, "cache_root", None))
+    return os.path.join(base_root, key_hash)
+
+
+def _resolve_cache_root(cache_root: str | None) -> str:
+    """Resolve cache root to an absolute path; default to repo parent/cache_from_source."""
+    if cache_root:
+        return os.path.abspath(cache_root)
+    script_dir = Path(__file__).resolve().parent
+    return str((script_dir.parent / "cache_from_source").resolve())
 
 
 def _write_cache_batchwise(split_name: str, loader: DataLoader, cache_root: str) -> int:
@@ -483,6 +493,8 @@ def parse_args():
                         help='Enable torch.compile for model (default: enabled)')
     parser.add_argument('--no-compile', dest='compile', action='store_false',
                         help='Disable torch.compile (fallback to eager)')
+    parser.add_argument('--cache-root', type=str, default=None,
+                        help='Cache root directory; default: <repo parent>/cache_from_source')
     
     return parser.parse_args()
 

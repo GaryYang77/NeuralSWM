@@ -24,6 +24,7 @@ RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_train_norm_stats.json"
 SPARSE_MASK_PATH=""
 CHECKPOINT=""
+CACHE_ROOT=""  # leave empty to use default: <repo parent>/cache_from_source
 
 # Freeze options
 FREEZE_CLASSES=""   # e.g. NeuralThetaTendency,NeuralKTendency
@@ -60,6 +61,7 @@ print_help() {
     echo "  --norm-stats-path PATH     Path to normalization stats JSON"
     echo "  --sparse-mask-path PATH    Path to sparse mask (.nc)"
     echo "  --checkpoint PATH          Checkpoint to resume"
+    echo "  --cache-root PATH          Cache root (default: <repo parent>/cache_from_source)"
     echo "  --freeze-classes LIST      Comma-separated class names to freeze"
     echo "  --freeze-attr NAME         Submodule attribute to freeze (optional)"
     echo "  --seed N                   Global seed (default: 42)"
@@ -109,6 +111,8 @@ while [[ $# -gt 0 ]]; do
             SPARSE_MASK_PATH="$2"; shift 2 ;;
         --checkpoint)
             CHECKPOINT="$2"; shift 2 ;;
+        --cache-root)
+            CACHE_ROOT="$2"; shift 2 ;;
         --freeze-classes)
             FREEZE_CLASSES="$2"; shift 2 ;;
         --freeze-attr)
@@ -157,6 +161,9 @@ fi
 if [[ -n "$CHECKPOINT" ]]; then
     CMD+=" --checkpoint \"$CHECKPOINT\""
 fi
+if [[ -n "$CACHE_ROOT" ]]; then
+    CMD+=" --cache-root \"$CACHE_ROOT\""
+fi
 if [[ -n "$FREEZE_CLASSES" ]]; then
     CMD+=" --freeze-classes \"$FREEZE_CLASSES\""
 fi
@@ -193,6 +200,7 @@ echo "Rescale Forcings: $RESCALE_FORCINGS"
 echo "Norm Stats Path: $NORM_STATS_PATH"
 echo "Sparse Mask Path: ${SPARSE_MASK_PATH:-<none>}"
 echo "Checkpoint: ${CHECKPOINT:-<none>}"
+echo "Cache Root: ${CACHE_ROOT:-<default>}"
 echo "Freeze Classes: ${FREEZE_CLASSES:-<none>}"
 echo "Freeze Attr: ${FREEZE_ATTR:-<none>}"
 echo "Seed: $SEED"
