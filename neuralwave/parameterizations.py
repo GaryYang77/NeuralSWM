@@ -237,6 +237,125 @@ class GlobalMLPParameterization(MLPParameterization):
         return stot_final
 
 @gin.register
+class SamplingMLPParameterization(nn.Module):
+    """
+    Use a simple MLP to learn source/sink terms from sampling environmental data.
+    """
+    
+    def __init__(
+        self, 
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        feature_generators: Optional[Dict[str, embeddings.BaseFeatureGenerator]] = gin.REQUIRED,
+        mlp_input_dim: int = gin.REQUIRED,
+        sample_ratio: Optional[float] = gin.REQUIRED,   # 新增：有效海洋点采样比例
+        min_samples: Optional[int] = gin.REQUIRED,     # 新增：每批次最少采样点
+        num_intra_batch_block: Optional[int] = None,   # 对未采样点分块前向，减激活
+        **kwargs
+    ):
+        super().__init__()
+        self.spectra_entransform = spectra_entransform
+        self.spectra_detransform = spectra_detransform
+        self.spectra_mapper = spectra_mapper
+        self.spatial_mapper = spatial_mapper
+        self.feature_generators = nn.ModuleDict(feature_generators) if feature_generators is not None else nn.ModuleDict()
+        self.mlp = nn.Sequential(
+            nn.Linear(mlp_input_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Linear(128, 256),
+            nn.LayerNorm(256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.LayerNorm(256),
+            nn.ReLU(),
+            nn.Linear(256, 720)
+        )
+        self.sample_ratio = sample_ratio if sample_ratio is not None else 0.2
+        self.min_samples = min_samples if min_samples is not None else 1
+        self.num_intra_batch_block = num_intra_batch_block
+
+    def _run_mlp_blocked(self, inputs: torch.Tensor) -> torch.Tensor:
+        if self.num_intra_batch_block is None or self.num_intra_batch_block <= 1:
+            return self.mlp(inputs)
+        n_points = inputs.shape[0]
+        blocks = int(self.num_intra_batch_block)
+        block_size = (n_points + blocks - 1) // blocks
+        outputs = []
+        for start in range(0, n_points, block_size):
+            end = min(start + block_size, n_points)
+            outputs.append(self.mlp(inputs[start:end]))
+        return torch.cat(outputs, dim=0)
+
+    def forward(
+            self,
+            spectra: wavetypings.FieldSpectra,
+            environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+            metadata: Optional[wavetypings.MetadataDict] = None,
+            mask: Optional[wavetypings.ValidMask] = None,
+        ) -> wavetypings.StotSpectra:
+            spectra_masked = self.spectra_entransform(spectra, mask=mask)
+            spectra_mapped = self.spectra_mapper(spectra_masked, environdata)
+            b, h, w, d, f = spectra_mapped.shape
+
+            # 构建特征同原逻辑
+            if len(self.feature_generators) > 0:
+                num_spatial_points = b * h * w
+                spectra_points = spectra_mapped.reshape(num_spatial_points, 1, d, f)
+                input_channels = [spectra_points]
+                for _, generator in self.feature_generators.items():
+                    feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+                    input_channels.append(feature_map)
+                combined_features = torch.cat(input_channels, dim=1).reshape(num_spatial_points, -1)
+            else:
+                wind_u = environdata.get('wind_u')
+                wind_v = environdata.get('wind_v')
+                bathy = environdata.get('bathymetry')
+                spectra_flat = spectra_mapped.view(b * h * w, d * f)
+                env_features_flat = torch.stack([
+                    wind_u.reshape(b * h * w),
+                    wind_v.reshape(b * h * w),
+                    bathy.reshape(b * h * w)
+                ], dim=-1)
+                combined_features = torch.cat([env_features_flat, spectra_flat * 0.01], dim=-1)
+
+            # 有效海洋点索引
+            mask_flat = mask.view(-1)         # [B*H*W]
+            valid_idx = torch.nonzero(mask_flat, as_tuple=False).squeeze(1)
+            n_valid = valid_idx.numel()
+            if n_valid == 0:
+                stot = torch.zeros((b, h, w, d, f), device=spectra.device, dtype=spectra.dtype)
+                stot_final = self.spectra_detransform(stot, mask=mask)
+                return stot_final * 0.001
+            n_sample = max(int(n_valid * self.sample_ratio), self.min_samples)
+            n_sample = min(n_sample, n_valid)
+
+            # 采样子集（有梯度）
+            sample_idx = valid_idx[torch.randperm(n_valid, device=mask_flat.device)[:n_sample]]
+            stot_sample = self.mlp(combined_features[sample_idx])  # 有梯度
+
+            # 未采样的海洋点（无梯度，避免图膨胀）
+            with torch.no_grad():
+                rest_mask = torch.ones(n_valid, device=mask_flat.device, dtype=torch.bool)
+                rest_mask[:n_sample] = False
+                rest_idx = valid_idx[rest_mask]
+                stot_rest = None
+                if rest_idx.numel() > 0:
+                    stot_rest = self._run_mlp_blocked(combined_features[rest_idx])
+
+            # 汇总回全场
+            stot_full = torch.zeros((b * h * w, d * f), device=combined_features.device, dtype=combined_features.dtype)
+            stot_full[sample_idx] = stot_sample
+            if rest_idx.numel() > 0:
+                stot_full[rest_idx] = stot_rest
+            stot = stot_full.view(b, h, w, d, f)
+
+            stot_final = self.spectra_detransform(stot, mask=mask)
+            return stot_final * 0.001
+
+@gin.register
 class CNNFusionParameterization(nn.Module):
     def __init__(
         self, 
