@@ -10,7 +10,7 @@ WIND_NC="../WaveDataProcess/data/ERA5_2022_wind_global.nc"
 START_DATE="2022-01-01 00:00:00"
 END_DATE="2022-12-31 23:00:00"
 CONFIG_FILE="./model_configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
-SAVE_DIR="./saved_models/use_SIO/model_mlpParam_c5_sdnEmb2_NNTend"
+SAVE_DIR="../saved_models/use_SIO/model_mlpParam_c5_sdnEmb2_NNTend"
 
 DEVICE="cuda:0"
 LEAD_TIME=3
@@ -23,6 +23,7 @@ NUM_WORKERS=8
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_train_norm_stats.json"
 SPARSE_MASK_PATH=""
+SPEC_NORM_PATH="E:/GaryYang77/DataCollectionAndPreprocess/normalization_params/freq_wise_norm_SouthChinaSea.nc"  # per-frequency spectrum normalization NetCDF (freq_mean/freq_std)
 CHECKPOINT=""
 CACHE_ROOT=""  # leave empty to use default: <repo parent>/cache_from_source
 
@@ -59,6 +60,7 @@ print_help() {
     echo "  --device DEVICE            Device (default: cuda:0)"
     echo "  --rescale-forcings         Enable normalization of forcings"
     echo "  --norm-stats-path PATH     Path to normalization stats JSON"
+    echo "  --spec-norm-path PATH      Path to per-frequency spectrum normalization NetCDF"
     echo "  --sparse-mask-path PATH    Path to sparse mask (.nc)"
     echo "  --checkpoint PATH          Checkpoint to resume"
     echo "  --cache-root PATH          Cache root (default: <repo parent>/cache_from_source)"
@@ -107,6 +109,8 @@ while [[ $# -gt 0 ]]; do
             RESCALE_FORCINGS=true; shift ;;
         --norm-stats-path)
             NORM_STATS_PATH="$2"; shift 2 ;;
+        --spec-norm-path)
+            SPEC_NORM_PATH="$2"; shift 2 ;;
         --sparse-mask-path)
             SPARSE_MASK_PATH="$2"; shift 2 ;;
         --checkpoint)
@@ -158,6 +162,9 @@ fi
 if [[ -n "$SPARSE_MASK_PATH" ]]; then
     CMD+=" --sparse-mask-path \"$SPARSE_MASK_PATH\""
 fi
+if [[ -n "$SPEC_NORM_PATH" ]]; then
+    CMD+=" --spec-norm-path \"$SPEC_NORM_PATH\""
+fi
 if [[ -n "$CHECKPOINT" ]]; then
     CMD+=" --checkpoint \"$CHECKPOINT\""
 fi
@@ -198,6 +205,7 @@ echo "Workers: $NUM_WORKERS"
 echo "Device: $DEVICE"
 echo "Rescale Forcings: $RESCALE_FORCINGS"
 echo "Norm Stats Path: $NORM_STATS_PATH"
+echo "Spec Norm Path: ${SPEC_NORM_PATH:-<none>}"
 echo "Sparse Mask Path: ${SPARSE_MASK_PATH:-<none>}"
 echo "Checkpoint: ${CHECKPOINT:-<none>}"
 echo "Cache Root: ${CACHE_ROOT:-<default>}"

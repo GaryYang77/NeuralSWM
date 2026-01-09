@@ -271,7 +271,26 @@ def _maybe_prepare_cache(args, train_loader, val_loader):
     val_loader_cached = DataLoader(val_ds, batch_size=None, shuffle=False, num_workers=val_loader.num_workers, pin_memory=True, worker_init_fn=_seed_worker)
     return train_loader_cached, val_loader_cached, train_ds
 
-def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device):
+def load_spec_norm_params(path: str | None, device: torch.device):
+    """Load per-frequency spectrum normalization params (mean/std) from NetCDF."""
+    if path is None:
+        return None
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Spectrum normalization file not found: {path}")
+    with xr.open_dataset(path) as ds:
+        if "freq_mean" not in ds or "freq_std" not in ds:
+            raise ValueError("Spectrum normalization file missing 'freq_mean' or 'freq_std'")
+        freq_mean = ds["freq_mean"].values.astype(np.float32)
+        freq_std = ds["freq_std"].values.astype(np.float32)
+    # avoid divide-by-zero; fallback std to 1.0 where needed
+    freq_std = np.where(freq_std == 0, 1.0, freq_std)
+    return {
+        "mean": torch.tensor(freq_mean, dtype=torch.float32, device=device),
+        "std": torch.tensor(freq_std, dtype=torch.float32, device=device),
+    }
+
+
+def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device, spec_norm=None):
     logger.info("Starting Model Training with Performance Profiling")
     model.to(device)
     loss_func = nn.MSELoss(reduction='none')
@@ -285,6 +304,11 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
     train_losses, val_losses, learning_rates = [], [], []
 
     profiler = Profiler(device=device)
+    norm_mean = None
+    norm_std = None
+    if spec_norm is not None:
+        norm_mean = spec_norm["mean"].view(1, 1, 1, 1, 1, -1)
+        norm_std = torch.clamp(spec_norm["std"], min=1e-8).view(1, 1, 1, 1, 1, -1)
     
     for epoch in range(epochs):
         model.train()
@@ -331,18 +355,20 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                 # spec_label = torch.log10(spec_label + epsilon)
                 loss_mask = sparse_mask.unsqueeze(-1)
 
-
-                # 20251125: Try KL divergence loss with loss mask
+                # Optional frequency-wise normalization before loss
+                if norm_mean is not None and norm_std is not None:
+                    spec_output_rollout = (spec_output_rollout - norm_mean) / norm_std
+                    spec_label = (spec_label - norm_mean) / norm_std
 
                 # 20251127: use simple weighted MSE Loss
-                diff = spec_output_rollout - spec_label
-                freq_weights = torch.ones(30, device=device)
-                freq_weights[0:10] = torch.logspace(5, 0, 10, device=device)
-                freq_weights[10:20] = 1.0
-                freq_weights[20:30] = torch.logspace(0, 5, 10, device=device)
-                weights = freq_weights.view(1,1,1,1,1,30)
-                weighted_sq_error = (diff ** 2) * weights
-                loss_ = torch.masked_select(weighted_sq_error, loss_mask).mean()
+                # diff = spec_output_for_loss - spec_label_for_loss
+                # freq_weights = torch.ones(30, device=device)
+                # freq_weights[0:10] = torch.logspace(5, 0, 10, device=device)
+                # freq_weights[10:20] = 1.0
+                # freq_weights[20:30] = torch.logspace(0, 5, 10, device=device)
+                # weights = freq_weights.view(1,1,1,1,1,30)
+                # weighted_sq_error = (diff ** 2) * weights
+                # loss_ = torch.masked_select(weighted_sq_error, loss_mask).mean()
 
                 # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
                 # 他们的true都是海洋点，false都是陆地点。
@@ -351,13 +377,13 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
             train_loss_sum += loss.item()
 
             with profiler.profile("4. Backward Pass"):
-                loss_.backward()
+                loss.backward()
 
             with profiler.profile("5. Optimizer Step"):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
             
-            pbar.set_postfix(loss=f"{loss.item():.6f}",  loss_=f"{loss_.item():.6f}",lr=f"{scheduler.get_last_lr()[0]:.1e}")
+            pbar.set_postfix(loss=f"{loss.item():.6f}",lr=f"{scheduler.get_last_lr()[0]:.1e}")
             
         profiler.report()
 
@@ -397,6 +423,11 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                 # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
                 # 他们的true都是海洋点，false都是陆地点。
                 loss_mask_v = sparse_mask_v.unsqueeze(-1)
+                # 验证集不打算进行归一化
+                # if norm_mean is not None and norm_std is not None:
+                #     spec_output_rollout_v = (spec_output_rollout_v - norm_mean) / norm_std
+                #     spec_label_v = (spec_label_v - norm_mean) / norm_std
+
                 loss_v = loss_func(torch.masked_select(spec_output_rollout_v, loss_mask_v), torch.masked_select(spec_label_v, loss_mask_v))
                 loss_v = loss_v.mean()
                 val_loss_sum += loss_v.item()
@@ -476,6 +507,8 @@ def parse_args():
                        help='Use raw normalized forcing values')
     parser.add_argument('--norm-stats-path', type=str, default="./data/data_train_norm_stats.json",
                        help='Path to normalization statistics JSON file')
+    parser.add_argument('--spec-norm-path', type=str, default=None,
+                       help='Path to per-frequency spectrum normalization NetCDF (freq_mean/freq_std) applied before loss')
     parser.add_argument('--sparse-mask-path', type=str, default=None,
                        help='Path to sparse mask file (.nc) for training')
     # Reproducibility (added)
@@ -522,6 +555,10 @@ if __name__ == '__main__':
         logger.info("Gin config loaded successfully")
     else:
         logger.warning(f"Gin config file not found: {args.config_file}")
+
+    spec_norm = load_spec_norm_params(args.spec_norm_path, device) if args.spec_norm_path else None
+    if spec_norm is not None:
+        logger.info(f"Loaded spectrum normalization params from {args.spec_norm_path}")
     
     # Source-data loaders (from raw spectrum + ERA5 wave/wind)
     train_loader, val_loader = create_train_val_dataloaders_from_source(
@@ -592,6 +629,6 @@ if __name__ == '__main__':
     train_model(
         train_loader=train_loader, val_loader=val_loader, model=model,
         lead_time=args.lead_time, epochs=args.epochs, lr=args.learning_rate,
-        patience=args.patience, save_dir=args.save_dir, device=device,
+        patience=args.patience, save_dir=args.save_dir, device=device, spec_norm=spec_norm,
     )
  
