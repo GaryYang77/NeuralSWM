@@ -1,10 +1,17 @@
 from torch.utils.data import DataLoader
 import pandas as pd
 import numpy as np
+import xarray as xr
 from dataset_source import WaveSequenceDataset, WaveInferDataset
+from dataset import WaveSequenceDataset as ProcessedWaveSequenceDataset, WaveSequenceMemmapDataset
+from utils.logger import create_logger
 import os
 import torch
 import random
+import json
+import hashlib
+import glob
+from pathlib import Path
 
 
 def _seed_worker(worker_id: int):
@@ -12,6 +19,48 @@ def _seed_worker(worker_id: int):
     worker_seed = torch.initial_seed() % 2**32
     np.random.seed(worker_seed)
     random.seed(worker_seed)
+
+
+logger = create_logger()
+
+
+class CachedBatchDataset(torch.utils.data.Dataset):
+    """Dataset wrapper for cached batch-wise NPZ files."""
+
+    def __init__(self, cache_dir: str):
+        meta_path = os.path.join(cache_dir, "meta.json")
+        if not os.path.exists(meta_path):
+            raise FileNotFoundError(f"Missing cache metadata at {meta_path}")
+        with open(meta_path, "r") as f:
+            meta = json.load(f)
+        self.spec_lon = np.array(meta.get("spec_lon", []))
+        self.spec_lat = np.array(meta.get("spec_lat", []))
+        self.num_batches = int(meta.get("num_batches", 0))
+
+        self.batch_files = sorted(glob.glob(os.path.join(cache_dir, "batch_*.npz")))
+        if len(self.batch_files) != self.num_batches:
+            raise RuntimeError("Cached batch files count mismatch or incomplete")
+
+    def __len__(self):
+        return self.num_batches
+
+    def __getitem__(self, idx):
+        data = np.load(self.batch_files[idx])
+        spec_b = data["spec"]
+        forc_b = data["forcings"]
+        bathy_b = data["bathy"]
+        label_b = data["label"]
+        mask_b = data["mask"]
+        sparse_b = data["sparse"]
+        return (
+            torch.from_numpy(spec_b).float(),
+            torch.from_numpy(forc_b).float(),
+            torch.from_numpy(bathy_b).float(),
+            torch.from_numpy(label_b).float(),
+            torch.from_numpy(mask_b).bool(),
+            torch.from_numpy(sparse_b).bool(),
+            None,
+        )
 
 def create_raw_dataloaders(
     spectrum_dir,
@@ -64,6 +113,123 @@ def create_raw_dataloaders(
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
     
+    return train_loader, val_loader
+
+
+def create_dataloaders(
+    processed_data_path,
+    lead_time,
+    batch_size,
+    train_split_ratio,
+    num_workers,
+    rescale_forcings=True,
+    norm_stats_path="./data/data_validate_norm_stats.json",
+    sparse_mask_path=None,
+    seed: int | None = None,
+):
+    """Create train/val loaders for preprocessed NetCDF dataset (lazy loading)."""
+    logger.info("Creating DataLoaders with Lazy Loading")
+    with xr.open_dataset(processed_data_path) as ds:
+        total_samples = ds.dims["batch"]
+    num_sequences = total_samples - lead_time
+    all_indices = np.arange(num_sequences)
+    np.random.shuffle(all_indices)
+    split_idx = int(num_sequences * train_split_ratio)
+    train_indices = all_indices[:split_idx]
+    val_indices = all_indices[split_idx:]
+    logger.info(f"Total sequences: {num_sequences}")
+    logger.info(f"Train set size: {len(train_indices)}, Validation set size: {len(val_indices)}")
+
+    train_dataset = ProcessedWaveSequenceDataset(
+        processed_data_path,
+        train_indices,
+        lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+    val_dataset = ProcessedWaveSequenceDataset(
+        processed_data_path,
+        val_indices,
+        lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+
+    generator = torch.Generator(device="cpu")
+    if seed is not None:
+        generator.manual_seed(seed)
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+        generator=generator,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+        generator=generator,
+    )
+    logger.info("DataLoaders created successfully!")
+    return train_loader, val_loader
+
+
+def create_npy_dataloaders(
+    processed_data_path,
+    lead_time,
+    batch_size,
+    train_split_ratio,
+    num_workers,
+    seed: int | None = None,
+):
+    """Create train/val loaders for memmap .npy dataset."""
+    logger.info("Creating DataLoaders with Memory-Mapped (.npy) Dataset")
+    spec_shape = np.load(os.path.join(processed_data_path, "wave_spectrum.npy"), mmap_mode="r").shape
+    total_samples = spec_shape[0]
+    num_sequences = total_samples - lead_time
+    all_indices = np.arange(num_sequences)
+    np.random.shuffle(all_indices)
+    split_idx = int(num_sequences * train_split_ratio)
+    train_indices = all_indices[:split_idx]
+    val_indices = all_indices[split_idx:]
+    logger.info(f"Total sequences: {num_sequences}")
+    logger.info(f"Train set size: {len(train_indices)}, Validation set size: {len(val_indices)}")
+
+    train_dataset = WaveSequenceMemmapDataset(processed_data_path, train_indices, lead_time)
+    val_dataset = WaveSequenceMemmapDataset(processed_data_path, val_indices, lead_time)
+
+    generator = torch.Generator(device="cpu")
+    if seed is not None:
+        generator.manual_seed(seed)
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+        generator=generator,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+        generator=generator,
+    )
+    logger.info("DataLoaders created successfully!")
     return train_loader, val_loader
 
 
@@ -144,7 +310,105 @@ def create_train_val_dataloaders_from_source(
     )
     return train_loader, val_loader
 
-# ... (上面是 WaveSequenceDataset 类和 create_raw_dataloaders 函数) ...
+
+def _resolve_cache_root(cache_root: str | None) -> str:
+    """Resolve cache root to an absolute path; default to repo parent/cache_from_source."""
+    if cache_root:
+        return os.path.abspath(cache_root)
+    script_dir = Path(__file__).resolve().parent
+    return str((script_dir.parent / "cache_from_source").resolve())
+
+
+def _make_cache_dir(args) -> str:
+    """Build a deterministic cache directory based on source data paths and date window."""
+    key = f"{args.spectrum_dir}|{args.wave_nc}|{args.wind_nc}|{args.start_date}|{args.end_date}|lead{args.lead_time}"
+    key_hash = hashlib.md5(key.encode("utf-8")).hexdigest()[:10]
+    base_root = _resolve_cache_root(getattr(args, "cache_root", None))
+    return os.path.join(base_root, key_hash)
+
+
+def _write_cache_batchwise(split_name: str, loader: DataLoader, cache_root: str) -> int:
+    """Persist one full epoch of a loader into batch-wise NPZ files."""
+    split_dir = os.path.join(cache_root, split_name)
+    os.makedirs(split_dir, exist_ok=True)
+    write_loader = DataLoader(loader.dataset, batch_size=loader.batch_size, shuffle=False, num_workers=0, pin_memory=True)
+    count = 0
+    for batch_idx, batch in enumerate(write_loader):
+        spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, _ = batch
+        np.savez(
+            os.path.join(split_dir, f"batch_{batch_idx}.npz"),
+            spec=spec_b.numpy(),
+            forcings=forc_b.numpy(),
+            bathy=bathy_b.numpy(),
+            label=spec_label_b.numpy(),
+            mask=mask_b.numpy(),
+            sparse=sparse_b.numpy(),
+        )
+        count += 1
+    return count
+
+
+def maybe_prepare_cache(args, train_loader, val_loader):
+    """Load cached datasets if present; otherwise build cache once and return cached loaders."""
+    cache_root = _make_cache_dir(args)
+    train_meta = os.path.join(cache_root, "train", "meta.json")
+    val_meta = os.path.join(cache_root, "val", "meta.json")
+
+    def build_meta(ds_obj, split_dir, num_batches: int):
+        meta = {
+            "spec_lon": np.asarray(getattr(ds_obj, "spec_lon", []), dtype=float).tolist(),
+            "spec_lat": np.asarray(getattr(ds_obj, "spec_lat", []), dtype=float).tolist(),
+            "num_batches": num_batches,
+        }
+        with open(os.path.join(split_dir, "meta.json"), "w") as f:
+            json.dump(meta, f)
+
+    if os.path.exists(train_meta) and os.path.exists(val_meta):
+        train_ds = CachedBatchDataset(os.path.join(cache_root, "train"))
+        val_ds = CachedBatchDataset(os.path.join(cache_root, "val"))
+        train_loader_cached = DataLoader(
+            train_ds,
+            batch_size=None,
+            shuffle=True,
+            num_workers=train_loader.num_workers,
+            pin_memory=True,
+            worker_init_fn=_seed_worker,
+        )
+        val_loader_cached = DataLoader(
+            val_ds,
+            batch_size=None,
+            shuffle=False,
+            num_workers=val_loader.num_workers,
+            pin_memory=True,
+            worker_init_fn=_seed_worker,
+        )
+        return train_loader_cached, val_loader_cached, train_ds
+
+    os.makedirs(cache_root, exist_ok=True)
+    train_batches = _write_cache_batchwise("train", train_loader, cache_root)
+    val_batches = _write_cache_batchwise("val", val_loader, cache_root)
+    build_meta(train_loader.dataset, os.path.join(cache_root, "train"), train_batches)
+    build_meta(val_loader.dataset, os.path.join(cache_root, "val"), val_batches)
+
+    train_ds = CachedBatchDataset(os.path.join(cache_root, "train"))
+    val_ds = CachedBatchDataset(os.path.join(cache_root, "val"))
+    train_loader_cached = DataLoader(
+        train_ds,
+        batch_size=None,
+        shuffle=True,
+        num_workers=train_loader.num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+    )
+    val_loader_cached = DataLoader(
+        val_ds,
+        batch_size=None,
+        shuffle=False,
+        num_workers=val_loader.num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+    )
+    return train_loader_cached, val_loader_cached, train_ds
 
 def create_infer_dataloader(
     spectrum_dir,
