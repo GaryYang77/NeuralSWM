@@ -7,6 +7,7 @@ Created on Wed Jun 25 20:35:26 2025
 import torch
 from typing import Dict, Optional, Union, List
 from torch import nn
+from tqdm import tqdm
 import gin
 
 from waden_hpc import wavetypings
@@ -95,7 +96,7 @@ class MLPParameterization(BaseParameterization):
         count = 0
 
         with torch.no_grad():
-            for batch in train_loader:
+            for batch in tqdm(train_loader, desc="Computing input norm"):
                 spec_ini, forcings, bathy, spec_label, mask, sparse_mask, _ = batch
                 spec_ini = spec_ini.squeeze(1).to(device)
                 bathy_step0 = bathy[:, 0].squeeze(-1).to(device)
