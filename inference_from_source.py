@@ -21,6 +21,7 @@ from datetime import datetime
 import gin
 import argparse
 import json
+from utils.norm_utils import load_input_norm
 
 from neuralwave import NeuralWave
 from utils.utils import calculate_wave_parameters
@@ -400,6 +401,7 @@ def run_model_inference(
     lead_time: int,
     use_compile: bool = True,
     device: torch.device = torch.device("cpu"),
+    input_norm: Optional[Dict[str, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """对单个批次执行自回归推理（与 inference.py 保持一致）。"""
     spec_ini = batch_data['spec_ini']
@@ -422,6 +424,7 @@ def run_model_inference(
             'bathymetry': forcings[:, step, :, :, 0].to(device),
             'wind_u': forcings[:, step, :, :, 1].to(device),
             'wind_v': forcings[:, step, :, :, 2].to(device),
+            'input_norm': input_norm,
         }
 
         boundary_condition = spec_label[:, step].clone()
@@ -462,6 +465,7 @@ def run_inference(
     wind_nc: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    input_norm_path: Optional[str] = None,
 ):
     """迁移后的主入口：统一使用新的 dataloader 进行推理。"""
     if not (spectrum_dir and wave_nc and wind_nc and start_date and end_date):
@@ -486,6 +490,7 @@ def run_inference(
         save_spectra_samples=save_spectra_samples,
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
+        input_norm_path=input_norm_path,
     )
 
 
@@ -508,6 +513,7 @@ def run_inference_with_loader(
     save_spectra_samples: Optional[List[int]] = None,
     rescale_forcings: bool = True,
     norm_stats_path: str = "./data/data_validate_norm_stats.json",
+    input_norm_path: Optional[str] = None,
 ):
     """使用新的 dataloader_window 进行推理，保持原有逻辑与可视化。"""
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
@@ -554,6 +560,14 @@ def run_inference_with_loader(
 
     model = load_model(model_path, config_file, ds_info, device, compile_model=compile_model)
 
+    input_norm = None
+    if input_norm_path:
+        if os.path.exists(input_norm_path):
+            input_norm = load_input_norm(input_norm_path, device)
+            logger.info(f"Loaded input normalization stats from {input_norm_path}")
+        else:
+            logger.warning(f"Input normalization file not found: {input_norm_path}; proceeding without input_norm")
+
     integral_params_list = []
     pbar = tqdm(infer_loader, desc="Inference Batches")
     for b_idx, batch in enumerate(pbar):
@@ -574,7 +588,8 @@ def run_inference_with_loader(
                 batch_data=batch_data,
                 lead_time=lead_time,
                 use_compile=compile_model,
-                device=device
+                device=device,
+                input_norm=input_norm,
             )
 
         pred_params = calculate_wave_parameters(
@@ -674,6 +689,7 @@ def parse_args():
     parser.add_argument('--compile', action='store_true', default=True)
     parser.add_argument('--rescale-forcings', action='store_true')
     parser.add_argument('--norm-stats-path', type=str, default="./data/data_validate_norm_stats.json")
+    parser.add_argument('--input-norm-path', type=str, default=None)
     return parser.parse_args()
 
 def parse_sample_indices(indices_str: str, max_samples: int) -> List[int]:
@@ -712,6 +728,7 @@ if __name__ == '__main__':
     parser.add_argument('--save-sample-nc', action='store_true', help='Save per-sample integral params NetCDF')
     parser.add_argument('--rescale-forcings', action='store_true', help='Use raw normalized forcing values (no denorm)')
     parser.add_argument('--norm-stats-path', type=str, default='./data/data_validate_norm_stats.json')
+    parser.add_argument('--input-norm-path', type=str, default=None, help='Path to input normalization stats JSON (mean/std)')
 
     # indices
     parser.add_argument('--sample-indices', type=str, default=None, help="Indices format 'start:end:step' or 'i,j,k'")
@@ -741,6 +758,7 @@ if __name__ == '__main__':
         save_sample_results=args.save_sample_nc,
         rescale_forcings=args.rescale_forcings,
         norm_stats_path=args.norm_stats_path,
+        input_norm_path=args.input_norm_path,
         spectrum_dir=args.spectrum_dir,
         wave_nc=args.wave_nc,
         wind_nc=args.wind_nc,

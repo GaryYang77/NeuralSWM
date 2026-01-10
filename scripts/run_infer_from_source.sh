@@ -21,6 +21,7 @@ COMPILE=false
 SAVE_SAMPLE_NC=true
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_validate_norm_stats.json"
+INPUT_NORM_PATH=""
 
 SAMPLE_INDICES="0:10:1"
 VIZ_SAMPLES="0,1,2"
@@ -47,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --save-sample-nc) SAVE_SAMPLE_NC=true; shift ;;
     --rescale-forcings) RESCALE_FORCINGS=true; shift ;;
     --norm-stats-path) NORM_STATS_PATH="$2"; shift 2 ;;
+    --input-norm-path) INPUT_NORM_PATH="$2"; shift 2 ;;
     -h|--help)
       echo "Neural Wave Inference From Source"
       echo "Usage: $0 [options]"
@@ -72,6 +74,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --save-sample-nc          save integral params NetCDF"
       echo "  --rescale-forcings        no denorm for forcings"
       echo "  --norm-stats-path PATH    normalization stats JSON"
+      echo "  --input-norm-path PATH    input normalization stats JSON (mean/std)"
       exit 0
       ;;
     *) echo "Unknown option: $1"; exit 1 ;;
@@ -104,6 +107,7 @@ if [[ "$COMPILE" == true ]]; then CMD="$CMD --compile"; fi
 if [[ "$SAVE_SAMPLE_NC" == true ]]; then CMD="$CMD --save-sample-nc"; fi
 if [[ "$RESCALE_FORCINGS" == true ]]; then CMD="$CMD --rescale-forcings"; fi
 CMD="$CMD --norm-stats-path \"$NORM_STATS_PATH\""
+if [[ -n "$INPUT_NORM_PATH" ]]; then CMD="$CMD --input-norm-path \"$INPUT_NORM_PATH\""; fi
 
 # Print config
 echo "=========================================="
@@ -127,6 +131,7 @@ echo "Compile: $COMPILE"
 echo "Save Sample NC: $SAVE_SAMPLE_NC"
 echo "Rescale Forcings: $RESCALE_FORCINGS"
 echo "Norm Stats Path: $NORM_STATS_PATH"
+echo "Input Norm Path: $INPUT_NORM_PATH"
 echo "=========================================="
 echo "Command: $CMD"
 echo "=========================================="
