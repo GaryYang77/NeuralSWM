@@ -46,8 +46,12 @@ class BaseParameterization(nn.Module):
         """
         return torch.zeros_like(spectra)  # No-op by default
 
+    def compute_input_norm(self, train_loader, model, device):
+        """Default placeholder for parameterization-specific input norm computation."""
+        return NotImplemented
+
 @gin.register
-class MLPParameterization(nn.Module):
+class MLPParameterization(BaseParameterization):
     """
     Use a simple MLP to learn source/sink terms from environmental data.
     """
@@ -68,6 +72,7 @@ class MLPParameterization(nn.Module):
         self.spectra_mapper = spectra_mapper
         self.spatial_mapper = spatial_mapper
         self.feature_generators = nn.ModuleDict(feature_generators) if feature_generators is not None else nn.ModuleDict()
+        self.mlp_input_dim = mlp_input_dim
         self.mlp = nn.Sequential(
             nn.Linear(mlp_input_dim, 128),
             nn.LayerNorm(128),
@@ -81,6 +86,114 @@ class MLPParameterization(nn.Module):
             nn.Linear(256, 720)
         )
 
+    def compute_input_norm(self, train_loader, model, device):
+        if not hasattr(self, "mlp_input_dim"):
+            return NotImplemented
+
+        sum_ = torch.zeros(self.mlp_input_dim, device=device, dtype=torch.float64)
+        sumsq = torch.zeros(self.mlp_input_dim, device=device, dtype=torch.float64)
+        count = 0
+
+        with torch.no_grad():
+            for batch in train_loader:
+                spec_ini, forcings, bathy, spec_label, mask, sparse_mask, _ = batch
+                spec_ini = spec_ini.squeeze(1).to(device)
+                bathy_step0 = bathy[:, 0].squeeze(-1).to(device)
+                forc_step0 = forcings[:, 0].to(device)
+                mask_in = mask.squeeze(-1).squeeze(1).to(device)
+                spec_ini[torch.isnan(spec_ini)] = 0.0
+
+                environ = {
+                    "depth": bathy_step0,
+                    "bathymetry": forc_step0[:, :, :, 0],
+                    "wind_u": forc_step0[:, :, :, 1],
+                    "wind_v": forc_step0[:, :, :, 2],
+                }
+
+                freq = model.metadata.get("freq", None)
+                depth = environ.get("depth").unsqueeze(-1).unsqueeze(-1)
+                wavenum = model.wavenum_solver(freq=freq, depth=depth, metadata=model.metadata)
+                group_velocity = model.group_velocity_calculator(freq=freq, wavenum=wavenum, depth=depth)
+                metadata = model.metadata.copy()
+                metadata.update({"wavenum": wavenum, "Cg": group_velocity})
+
+                feats = self.build_combined_features(spec_ini, environ, metadata, mask_in)
+                if feats.shape[1] != self.mlp_input_dim:
+                    raise ValueError(
+                        f"归一化维度不匹配: 预期 {self.mlp_input_dim}, 实际 {feats.shape[1]}"
+                    )
+
+                feats = feats.reshape(-1, self.mlp_input_dim).double()
+                sum_ += feats.sum(dim=0)
+                sumsq += (feats ** 2).sum(dim=0)
+                count += feats.shape[0]
+
+        mean = sum_ / count
+        var = sumsq / count - mean ** 2
+        std = torch.sqrt(torch.clamp(var, min=0.0))
+        std = torch.where(std == 0, torch.ones_like(std), std)
+        
+        return mean.float(), std.float()
+    
+    def _apply_input_norm(
+        self,
+        combined_features: torch.Tensor,
+        input_norm: Optional[Dict[str, torch.Tensor]],
+        expected_dim: int,
+    ) -> torch.Tensor:
+        if input_norm is None:
+            return combined_features
+        mean = input_norm.get("mean") if isinstance(input_norm, dict) else None
+        std = input_norm.get("std") if isinstance(input_norm, dict) else None
+        if mean is None or std is None:
+            raise ValueError("input_norm 需要包含 mean 和 std")
+        if mean.numel() != expected_dim or std.numel() != expected_dim:
+            raise ValueError(
+                f"归一化维度不匹配: 预期 {expected_dim}, 实际 mean {mean.numel()} / std {std.numel()}"
+            )
+        std_safe = torch.where(std == 0, torch.ones_like(std), std)
+        return (combined_features - mean) / std_safe
+
+    def build_combined_features(
+        self,
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None,
+    ) -> torch.Tensor:
+
+        spectra_masked = self.spectra_entransform(spectra, mask=mask)
+        spectra_mapped = self.spectra_mapper(spectra_masked, environdata)
+        b, h, w, d, f = spectra_mapped.shape
+
+        if len(self.feature_generators) > 0:
+            num_spatial_points = b * h * w
+            spectra_points = spectra_mapped.reshape(num_spatial_points, 1, d, f)
+            input_channels = [spectra_points]
+
+            for key, generator in self.feature_generators.items():
+                feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+                input_channels.append(feature_map)
+
+            combined_features = torch.cat(input_channels, dim=1).reshape(num_spatial_points, -1)
+        else:
+            wind_u = environdata.get('wind_u')
+            wind_v = environdata.get('wind_v')
+            bathy = environdata.get('bathymetry')
+
+            spectra_flat = spectra_mapped.view(b * h * w, d * f)
+            env_features_flat = torch.stack([
+                wind_u.reshape(b * h * w),
+                wind_v.reshape(b * h * w),
+                bathy.reshape(b * h * w)
+            ], dim=-1)
+
+            combined_features = torch.cat([env_features_flat, spectra_flat * 0.01], dim=-1)
+
+        if combined_features.shape[1] != self.mlp_input_dim:
+            raise ValueError(f"MLP 输入维度不匹配: 预期 {self.mlp_input_dim}, 实际 {combined_features.shape[1]}")
+        return combined_features
+
     def forward(
         self, 
         spectra: wavetypings.FieldSpectra,
@@ -88,45 +201,13 @@ class MLPParameterization(nn.Module):
         metadata: Optional[wavetypings.MetadataDict] = None,
         mask: Optional[wavetypings.ValidMask] = None
     ) -> wavetypings.StotSpectra:
-        
-        # Step 1 & 2: Transform and map (现在只是应用掩码)
-        spectra_masked = self.spectra_entransform(spectra, mask=mask)
-        spectra_mapped = self.spectra_mapper(spectra_masked, environdata)
-        # --- 关键改动: Reshape for MLP ---
-        b, h, w, d, f = spectra_mapped.shape
-        
-        if len(self.feature_generators) > 0:
-            num_spatial_points = b * h * w
-            # [B, H, W, D, F] -> [B*H*W, 1, D, F]
-            spectra_points = spectra_mapped.reshape(num_spatial_points, 1, d, f)
-            input_channels = [spectra_points]
-            
-            for key, generator in self.feature_generators.items():
-                feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
-                input_channels.append(feature_map)
-            
-            # 在通道维度(dim=1)上拼接所有特征
-            # 形状变为 [B*H*W, 1 + N_features*D*F] -> [B*H*W, Features]
-            combined_features = torch.cat(input_channels, dim=1).reshape(num_spatial_points, -1)
-        else:
-            wind_u = environdata.get('wind_u')
-            wind_v = environdata.get('wind_v')
-            bathy = environdata.get('bathymetry')
+        b, h, w, d, f = spectra.shape
 
-            # 1. 将谱和环境场都展平为 [B*H*W, Features] 的形式
-            spectra_flat = spectra_mapped.view(b * h * w, d * f)
-            
-            # 后续可以优化，一定要把reshape改为view
-            env_features_flat = torch.stack([
-                wind_u.reshape(b * h * w), 
-                wind_v.reshape(b * h * w), 
-                bathy.reshape(b * h * w)
-            ], dim=-1)
+        combined_features = self.build_combined_features(spectra, environdata, metadata, mask)
 
-            combined_features = torch.cat([env_features_flat, spectra_flat * 0.01], dim=-1)
-        
-        # 5. 应用 MLP
-        # MLP 将对所有点进行计算，包括陆地点（输入为0）
+        input_norm = None if environdata is None else environdata.get("input_norm")
+        combined_features = self._apply_input_norm(combined_features, input_norm, self.mlp_input_dim)
+
         stot_flat = self.mlp(combined_features)  # [B*H*W, Features]
         
         # 6. Reshape 回原始谱形状
@@ -174,52 +255,18 @@ class GlobalMLPParameterization(MLPParameterization):
         metadata: Optional[wavetypings.MetadataDict] = None,
         mask: Optional[wavetypings.ValidMask] = None
     ) -> wavetypings.StotSpectra:
-        
-        # Step 1 & 2: Transform and map (现在只是应用掩码)
-        spectra_masked = self.spectra_entransform(spectra, mask=mask)
-        spectra_mapped = self.spectra_mapper(spectra_masked, environdata)
-        # --- 关键改动: Reshape for MLP ---
-        b, h, w, d, f = spectra_mapped.shape
-        
-        if len(self.feature_generators) > 0:
-            num_spatial_points = b * h * w
-            # [B, H, W, D, F] -> [B*H*W, 1, D, F]
-            spectra_points = spectra_mapped.reshape(num_spatial_points, 1, d, f)
-            input_channels = [spectra_points]
-            
-            for key, generator in self.feature_generators.items():
-                feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
-                input_channels.append(feature_map)
-            
-            # 在通道维度(dim=1)上拼接所有特征
-            # 形状变为 [B*H*W, 1 + N_features*D*F] -> [B*H*W, Features]
-            combined_features = torch.cat(input_channels, dim=1).reshape(num_spatial_points, -1)
-        else:
-            wind_u = environdata.get('wind_u')
-            wind_v = environdata.get('wind_v')
-            bathy = environdata.get('bathymetry')
+        b, h, w, d, f = spectra.shape
 
-            # 1. 将谱和环境场都展平为 [B*H*W, Features] 的形式
-            spectra_flat = spectra_mapped.view(b * h * w, d * f)
-            
-            # 后续可以优化，一定要把reshape改为view
-            env_features_flat = torch.stack([
-                wind_u.reshape(b * h * w), 
-                wind_v.reshape(b * h * w), 
-                bathy.reshape(b * h * w)
-            ], dim=-1)
+        combined_features = self.build_combined_features(spectra, environdata, metadata, mask)
 
-            combined_features = torch.cat([env_features_flat, spectra_flat * 0.01], dim=-1)
-        
-        # 5. 应用 MLP
-        # MLP 将对所有点进行计算，包括陆地点（输入为0）
+        input_norm = None if environdata is None else environdata.get("input_norm")
+        combined_features = self._apply_input_norm(combined_features, input_norm, self.mlp_input_dim)
+
         if self.num_intra_batch_block is None or self.num_intra_batch_block <= 1:
             stot_flat = self.mlp(combined_features)  # [B*H*W, Features]
         else:
-            # 分块推理：将 [B*H*W, Features] 切分为 num_intra_batch_block 份，逐块送入 MLP
             n_points = combined_features.shape[0]
             blocks = int(self.num_intra_batch_block)
-            # 以尽量均匀的大小切分，最后一块可能略小
             block_size = (n_points + blocks - 1) // blocks
             outputs = []
             for start in range(0, n_points, block_size):
@@ -237,7 +284,7 @@ class GlobalMLPParameterization(MLPParameterization):
         return stot_final
 
 @gin.register
-class SamplingMLPParameterization(nn.Module):
+class SamplingMLPParameterization(MLPParameterization):
     """
     Use a simple MLP to learn source/sink terms from sampling environmental data.
     """
@@ -255,23 +302,13 @@ class SamplingMLPParameterization(nn.Module):
         num_intra_batch_block: Optional[int] = None,   # 对未采样点分块前向，减激活
         **kwargs
     ):
-        super().__init__()
-        self.spectra_entransform = spectra_entransform
-        self.spectra_detransform = spectra_detransform
-        self.spectra_mapper = spectra_mapper
-        self.spatial_mapper = spatial_mapper
-        self.feature_generators = nn.ModuleDict(feature_generators) if feature_generators is not None else nn.ModuleDict()
-        self.mlp = nn.Sequential(
-            nn.Linear(mlp_input_dim, 128),
-            nn.LayerNorm(128),
-            nn.ReLU(),
-            nn.Linear(128, 256),
-            nn.LayerNorm(256),
-            nn.ReLU(),
-            nn.Linear(256, 256),
-            nn.LayerNorm(256),
-            nn.ReLU(),
-            nn.Linear(256, 720)
+        super().__init__(
+            spectra_entransform,
+            spectra_detransform,
+            spectra_mapper,
+            spatial_mapper,
+            feature_generators,
+            mlp_input_dim,
         )
         self.sample_ratio = sample_ratio if sample_ratio is not None else 0.2
         self.min_samples = min_samples if min_samples is not None else 1
@@ -300,26 +337,10 @@ class SamplingMLPParameterization(nn.Module):
             spectra_mapped = self.spectra_mapper(spectra_masked, environdata)
             b, h, w, d, f = spectra_mapped.shape
 
-            # 构建特征同原逻辑
-            if len(self.feature_generators) > 0:
-                num_spatial_points = b * h * w
-                spectra_points = spectra_mapped.reshape(num_spatial_points, 1, d, f)
-                input_channels = [spectra_points]
-                for _, generator in self.feature_generators.items():
-                    feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
-                    input_channels.append(feature_map)
-                combined_features = torch.cat(input_channels, dim=1).reshape(num_spatial_points, -1)
-            else:
-                wind_u = environdata.get('wind_u')
-                wind_v = environdata.get('wind_v')
-                bathy = environdata.get('bathymetry')
-                spectra_flat = spectra_mapped.view(b * h * w, d * f)
-                env_features_flat = torch.stack([
-                    wind_u.reshape(b * h * w),
-                    wind_v.reshape(b * h * w),
-                    bathy.reshape(b * h * w)
-                ], dim=-1)
-                combined_features = torch.cat([env_features_flat, spectra_flat * 0.01], dim=-1)
+            combined_features = self.build_combined_features(spectra, environdata, metadata, mask)
+
+            input_norm = None if environdata is None else environdata.get("input_norm")
+            combined_features = self._apply_input_norm(combined_features, input_norm, self.mlp_input_dim)
 
             # 有效海洋点索引
             mask_flat = mask.view(-1)         # [B*H*W]

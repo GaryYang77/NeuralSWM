@@ -15,6 +15,7 @@ from dataloader_source import create_train_val_dataloaders_from_source, maybe_pr
 import gin
 import argparse
 import random  # added
+from utils.norm_utils import load_input_norm, save_input_norm
 
 from HPC import Prefetcher, Profiler
 from utils.logger import create_logger
@@ -96,7 +97,7 @@ def load_spec_norm_params(path: str | None, device: torch.device):
     }
 
 
-def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device, spec_norm=None):
+def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device, spec_norm=None, input_norm=None):
     logger.info("Starting Model Training with Performance Profiling")
     model.to(device)
     loss_func = nn.MSELoss(reduction='none')
@@ -140,6 +141,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         'bathymetry': forcings[:, step, :, :, 0],
                         'wind_u': forcings[:, step, :, :, 1],
                         'wind_v': forcings[:, step, :, :, 2],
+                        'input_norm': input_norm,
                     }
                     boundary_condition = spec_label[:, step].clone()
                     boundary_condition[:, 1:-1, 1:-1] = 0
@@ -214,6 +216,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         'bathymetry': forcings_v[:, step, :, :, 0],
                         'wind_u': forcings_v[:, step, :, :, 1],
                         'wind_v': forcings_v[:, step, :, :, 2],
+                        'input_norm': input_norm,
                     }
                     boundary_condition_v = spec_label_v[:, step].clone()
                     boundary_condition_v[:, 1:-1, 1:-1] = 0
@@ -317,6 +320,8 @@ def parse_args():
                        help='Path to per-frequency spectrum normalization NetCDF (freq_mean/freq_std) applied before loss')
     parser.add_argument('--sparse-mask-path', type=str, default=None,
                        help='Path to sparse mask file (.nc) for training')
+    parser.add_argument('--input-norm-path', type=str, default=None,
+                        help='Path to parameterization input normalization stats (JSON). If provided and file exists, will load; if provided and missing, will compute and save; if None, skip input normalization')
     # Reproducibility (added)
     parser.add_argument('--seed', type=int, default=42,
                         help='Global random seed for reproducibility')
@@ -407,6 +412,26 @@ if __name__ == '__main__':
         theta=torch.tensor(((180 - theta) % 360) * torch.pi / 180.0, dtype=torch.float32, device=device),
         freq=torch.tensor(freq, dtype=torch.float32, device=device)
     )
+
+    input_norm = None
+    if args.input_norm_path is not None:
+        norm_path = os.path.abspath(args.input_norm_path)
+        param = getattr(model, "parameterization", None)
+        if param is None or not hasattr(param, "compute_input_norm"):
+            logger.info("当前参数化不支持输入归一化，跳过 input_norm")
+        else:
+            if os.path.exists(norm_path):
+                input_norm = load_input_norm(norm_path, device)
+                logger.info(f"加载已有输入归一化参数: {norm_path}")
+            else:
+                logger.info(f"未找到归一化参数，将基于缓存数据计算并保存到: {norm_path}")
+                stats = param.compute_input_norm(train_loader, model, device)
+                if stats is NotImplemented:
+                    logger.info("当前参数化未实现 compute_input_norm，跳过输入归一化")
+                else:
+                    mean, std = stats
+                    save_input_norm(norm_path, mean, std)
+                    input_norm = {"mean": mean.to(device), "std": std.to(device)}
     if args.compile:
         model = torch.compile(model.to(device))
     else:
@@ -433,8 +458,16 @@ if __name__ == '__main__':
         else:
             logger.info("[Freeze] freeze-classes provided but empty after parsing; skip freezing.")
     train_model(
-        train_loader=train_loader, val_loader=val_loader, model=model,
-        lead_time=args.lead_time, epochs=args.epochs, lr=args.learning_rate,
-        patience=args.patience, save_dir=args.save_dir, device=device, spec_norm=spec_norm,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        model=model,
+        lead_time=args.lead_time,
+        epochs=args.epochs,
+        lr=args.learning_rate,
+        patience=args.patience,
+        save_dir=args.save_dir,
+        device=device,
+        spec_norm=spec_norm,
+        input_norm=input_norm,
     )
  

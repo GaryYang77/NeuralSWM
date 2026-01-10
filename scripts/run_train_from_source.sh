@@ -26,6 +26,7 @@ SPARSE_MASK_PATH=""
 SPEC_NORM_PATH="E:/GaryYang77/DataCollectionAndPreprocess/normalization_params/freq_wise_norm_SouthChinaSea.nc"  # per-frequency spectrum normalization NetCDF (freq_mean/freq_std)
 CHECKPOINT=""
 CACHE_ROOT=""  # leave empty to use default: <repo parent>/cache_from_source
+INPUT_NORM_PATH=""
 
 # Freeze options
 FREEZE_CLASSES=""   # e.g. NeuralThetaTendency,NeuralKTendency
@@ -64,6 +65,7 @@ print_help() {
     echo "  --sparse-mask-path PATH    Path to sparse mask (.nc)"
     echo "  --checkpoint PATH          Checkpoint to resume"
     echo "  --cache-root PATH          Cache root (default: <repo parent>/cache_from_source)"
+    echo "  --input-norm-path PATH     Path to MLP input normalization stats (JSON)"
     echo "  --freeze-classes LIST      Comma-separated class names to freeze"
     echo "  --freeze-attr NAME         Submodule attribute to freeze (optional)"
     echo "  --seed N                   Global seed (default: 42)"
@@ -117,6 +119,8 @@ while [[ $# -gt 0 ]]; do
             CHECKPOINT="$2"; shift 2 ;;
         --cache-root)
             CACHE_ROOT="$2"; shift 2 ;;
+        --input-norm-path)
+            INPUT_NORM_PATH="$2"; shift 2 ;;
         --freeze-classes)
             FREEZE_CLASSES="$2"; shift 2 ;;
         --freeze-attr)
@@ -171,6 +175,9 @@ fi
 if [[ -n "$CACHE_ROOT" ]]; then
     CMD+=" --cache-root \"$CACHE_ROOT\""
 fi
+if [[ -n "$INPUT_NORM_PATH" ]]; then
+    CMD+=" --input-norm-path \"$INPUT_NORM_PATH\""
+fi
 if [[ -n "$FREEZE_CLASSES" ]]; then
     CMD+=" --freeze-classes \"$FREEZE_CLASSES\""
 fi
@@ -209,6 +216,7 @@ echo "Spec Norm Path: ${SPEC_NORM_PATH:-<none>}"
 echo "Sparse Mask Path: ${SPARSE_MASK_PATH:-<none>}"
 echo "Checkpoint: ${CHECKPOINT:-<none>}"
 echo "Cache Root: ${CACHE_ROOT:-<default>}"
+echo "Input Norm Path: ${INPUT_NORM_PATH:-<none>}"
 echo "Freeze Classes: ${FREEZE_CLASSES:-<none>}"
 echo "Freeze Attr: ${FREEZE_ATTR:-<none>}"
 echo "Seed: $SEED"

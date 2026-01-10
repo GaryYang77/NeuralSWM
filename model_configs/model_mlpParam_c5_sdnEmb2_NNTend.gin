@@ -53,8 +53,6 @@ tendencies.NeuralThetaTendency.dsdd_calculator = @physics_calculation.calculate_
 # tendencies.NeuralThetaTendency.network = @UNet()
 tendencies.NeuralKTendency.flux_calculator = @flux_calculation.WavenumberFlux()
 tendencies.NeuralKTendency.dsdd_calculator = @physics_calculation.calculate_depth_dispersion_derivative
- tendencies.NeuralThetaTendency.num_intra_batch_block = 20
- tendencies.NeuralKTendency.num_intra_batch_block = 20
 
 # Simple source term integrator
 integrator.SimpleStotIntegrator.method = "explicit"
@@ -83,7 +81,6 @@ parameterizations.MLPParameterization.spectra_mapper = @mappers.BaseSpecMapper()
 parameterizations.MLPParameterization.spatial_mapper = @mappers.BaseSpatialMapper()
 parameterizations.MLPParameterization.feature_generators = %ablation_features
 parameterizations.MLPParameterization.mlp_input_dim = 2880
-parameterizations.MLPParameterization.num_intra_batch_block = 20
 
 # =============================================================================
 # ENCODER CONFIGURATION
