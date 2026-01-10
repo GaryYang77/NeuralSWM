@@ -27,6 +27,7 @@ SAVE_SPECTRA_SAMPLES=${SAVE_SPECTRA_SAMPLES:-""}
 START_DATE=${START_DATE:-"${YEAR}-01-01 00:00:00"}
 END_DATE=${END_DATE:-"${YEAR}-12-31 23:00:00"}
 NORM_STATS_PATH=${NORM_STATS_PATH:-"./data/data_validate_norm_stats.json"}
+INPUT_NORM_PATH=${INPUT_NORM_PATH:-""}
 
 if [[ -z "$MODEL_PATH" || -z "$CONFIG_FILE" ]]; then
   echo "Error: please set MODEL_PATH and CONFIG_FILE (env or inline)."
@@ -72,6 +73,7 @@ run_region() {
   CMD+=" --lead-time $LEAD_TIME"
   CMD+=" --device $DEVICE"
   CMD+=" --norm-stats-path \"$NORM_STATS_PATH\""
+  if [[ -n "$INPUT_NORM_PATH" ]]; then CMD+=" --input-norm-path \"$INPUT_NORM_PATH\""; fi
   CMD+=" --sample-indices \"$SAMPLE_INDICES\""
   if [[ -n "$VIZ_SAMPLES" ]]; then CMD+=" --viz-samples \"$VIZ_SAMPLES\""; fi
   if [[ -n "$SAVE_SPECTRA_SAMPLES" ]]; then CMD+=" --save-spectra-samples \"$SAVE_SPECTRA_SAMPLES\""; fi
@@ -92,6 +94,7 @@ run_region() {
   echo "Compile: $COMPILE"
   echo "Save Sample NC: $SAVE_SAMPLE_NC"
   echo "Rescale Forcings: $RESCALE_FORCINGS"
+  echo "Input Norm Path: $INPUT_NORM_PATH"
   echo "Command: $CMD"
   echo "=========================================="
 
