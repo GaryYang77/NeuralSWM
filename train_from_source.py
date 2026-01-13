@@ -429,9 +429,9 @@ if __name__ == '__main__':
                 if stats is NotImplemented:
                     logger.info("当前参数化未实现 compute_input_norm，跳过输入归一化")
                 else:
-                    mean, std = stats
-                    save_input_norm(norm_path, mean, std)
-                    input_norm = {"mean": mean.to(device), "std": std.to(device)}
+                    scale = stats
+                    save_input_norm(norm_path, scale)
+                    input_norm = {"scale": scale.to(device)}
     if args.compile:
         model = torch.compile(model.to(device))
     else:

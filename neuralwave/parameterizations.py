@@ -91,9 +91,8 @@ class MLPParameterization(BaseParameterization):
         if not hasattr(self, "mlp_input_dim"):
             return NotImplemented
 
-        sum_ = torch.zeros(self.mlp_input_dim, device=device, dtype=torch.float64)
-        sumsq = torch.zeros(self.mlp_input_dim, device=device, dtype=torch.float64)
-        count = 0
+        min_ = torch.full((self.mlp_input_dim,), float("inf"), device=device, dtype=torch.float64)
+        max_ = torch.full((self.mlp_input_dim,), -float("inf"), device=device, dtype=torch.float64)
 
         with torch.no_grad():
             for batch in tqdm(train_loader, desc="Computing input norm"):
@@ -125,16 +124,17 @@ class MLPParameterization(BaseParameterization):
                     )
 
                 feats = feats.reshape(-1, self.mlp_input_dim).double()
-                sum_ += feats.sum(dim=0)
-                sumsq += (feats ** 2).sum(dim=0)
-                count += feats.shape[0]
+                batch_min = feats.min(dim=0).values
+                batch_max = feats.max(dim=0).values
+                min_ = torch.minimum(min_, batch_min)
+                max_ = torch.maximum(max_, batch_max)
 
-        mean = sum_ / count
-        var = sumsq / count - mean ** 2
-        std = torch.sqrt(torch.clamp(var, min=0.0))
-        std = torch.where(std == 0, torch.ones_like(std), std)
-        
-        return mean.float(), std.float()
+        global_max = torch.max(max_)
+        global_max_safe = torch.clamp(global_max, min=1e-8)
+        scale = torch.abs(max_ - min_)
+        scale = torch.where(scale == 0, torch.full_like(scale, global_max_safe), scale)
+
+        return scale.float()
     
     def _apply_input_norm(
         self,
@@ -144,16 +144,15 @@ class MLPParameterization(BaseParameterization):
     ) -> torch.Tensor:
         if input_norm is None:
             return combined_features
-        mean = input_norm.get("mean") if isinstance(input_norm, dict) else None
-        std = input_norm.get("std") if isinstance(input_norm, dict) else None
-        if mean is None or std is None:
-            raise ValueError("input_norm 需要包含 mean 和 std")
-        if mean.numel() != expected_dim or std.numel() != expected_dim:
+        scale = input_norm.get("scale") if isinstance(input_norm, dict) else None
+        if scale is None:
+            raise ValueError("input_norm 需要包含 scale")
+        if scale.numel() != expected_dim:
             raise ValueError(
-                f"归一化维度不匹配: 预期 {expected_dim}, 实际 mean {mean.numel()} / std {std.numel()}"
+                f"归一化维度不匹配: 预期 {expected_dim}, 实际 scale {scale.numel()}"
             )
-        std_safe = torch.where(std == 0, torch.ones_like(std), std)
-        return (combined_features - mean) / std_safe
+        scale_safe = torch.where(scale == 0, torch.ones_like(scale), scale)
+        return combined_features / scale_safe
 
     def build_combined_features(
         self,
@@ -170,13 +169,15 @@ class MLPParameterization(BaseParameterization):
         if len(self.feature_generators) > 0:
             num_spatial_points = b * h * w
             spectra_points = spectra_mapped.reshape(num_spatial_points, 1, d, f)
-            input_channels = [spectra_points]
+
+            # Flatten each channel to tolerate mismatched trailing dims (e.g., D x F vs D x 1).
+            flattened_channels: List[torch.Tensor] = [spectra_points.reshape(num_spatial_points, -1)]
 
             for key, generator in self.feature_generators.items():
                 feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
-                input_channels.append(feature_map)
+                flattened_channels.append(feature_map.reshape(num_spatial_points, -1))
 
-            combined_features = torch.cat(input_channels, dim=1).reshape(num_spatial_points, -1)
+            combined_features = torch.cat(flattened_channels, dim=1)
         else:
             wind_u = environdata.get('wind_u')
             wind_v = environdata.get('wind_v')
@@ -560,7 +561,7 @@ class UNetParameterization(nn.Module):
         
         stot_final = self.spectra_detransform(stot, mask=mask)
         
-        return stot_final
+        return stot_final * 0.001
 
 @gin.register
 class WaveWaveInteractionParameterization(nn.Module):
