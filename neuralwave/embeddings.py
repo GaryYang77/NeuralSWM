@@ -146,7 +146,7 @@ class WindEmbeddings(BaseFeatureGenerator):
 @gin.register
 class NewWindEmbeddings(BaseFeatureGenerator):
     """基于风场数据 (u, v) 生成特征图。"""
-    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 10.0):
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 0.5):
         super().__init__(spec_shape)
         """
         windembeddings = (wind_u * sin(theta) + wind_v * cos(theta)) * Cg
@@ -324,5 +324,221 @@ class NeighborLandEmbeddings(BaseFeatureGenerator):
 
         weights = weights / self.scale_factor  # 简单实现rescale
         # print(f"NeighborLandEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
+    
+@gin.register
+class WindEmbeddings_Vec(BaseFeatureGenerator):
+    """基于风场数据 (u, v) 生成特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 1.0):
+        super().__init__(spec_shape)
+        """
+        windembeddings = (wind_u * sin(theta) + wind_v * cos(theta))
+        风场在各个方向上的投影 (24维)
+        """
+        self.scale_factor = scale_factor
+
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        theta_reg = metadata.get('theta') * 180.0 / torch.pi  # 转为角度
+        theta_rad = ((180 - theta_reg) % 360) * torch.pi / 180.0  # 转为弧度并调整参考系
+        wind_u = environdata.get('wind_u').unsqueeze(-1).unsqueeze(-1)  # [b, h, w, 1, 1]
+        wind_v = environdata.get('wind_v').unsqueeze(-1).unsqueeze(-1)  # [b, h, w, 1, 1]
+        U_proj = wind_u * torch.sin(theta_rad) + wind_v * torch.cos(theta_rad)
+        
+        weights = U_proj / self.scale_factor
+        # print(f"WindEmbeddings: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights.reshape(num_spatial_points, 1, self.spec_D, 1)
+
+@gin.register
+class SdnEmbeddings_Vec(BaseFeatureGenerator):
+    """基于水深等环境数据生成破碎和耗散的特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 10000.0):
+        super().__init__(spec_shape)
+        """
+        sdnembeddings = (DdDx * sin(theta) + DdDy * cos(theta))
+        地形梯度沿着方向的作用量 - 频率密度 - 频谱自身能量密度
+        """ 
+        # self.mapper = nn.Linear(1, self.spec_D * self.spec_F)
+        self.scale_factor = scale_factor
+        
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        depth = environdata.get('bathymetry')
+        # depth.shape: [2, 37, 45, 1, 1]
+        depth_3d = depth.squeeze(-1).squeeze(-1)
+        depthx_3d = nn.functional.pad(depth_3d.permute(0, 2, 1), (1,1), mode='circular').permute(0, 2, 1)
+        # For depthy, pad dim=2 (W)
+        depthy_3d = nn.functional.pad(depth_3d, (1,1), mode='replicate')
+        depthx = depthx_3d.unsqueeze(-1).unsqueeze(-1)
+        depthy = depthy_3d.unsqueeze(-1).unsqueeze(-1)
+        DdDx = 0.5 * ((depthx[:, 2:, ...] - depthx[:, 1:-1, ...]) + (depthx[:, 1:-1, ...] - depthx[:, :-2, ...])) / metadata['Dlon']
+        DdDy = 0.5 * ((depthy[:, :, 2:, ...] - depthy[:, :, 1:-1, ...]) + (depthy[:, :, 1:-1, ...] - depthy[:, :, :-2, ...])) / metadata['Dlat']
+        theta_reg = metadata.get('theta') * 180.0 / torch.pi  # 转为角度
+        theta_rad = ((180 - theta_reg) % 360) * torch.pi / 180.0  # 转为弧度并调整参考系
+
+        bathy_proj = DdDx * torch.sin(theta_rad) + DdDy * torch.cos(theta_rad)
+
+        weights = bathy_proj / self.scale_factor  # 简单实现rescale
+        # print(f"SdnEmbeddings_Vec: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights.reshape(num_spatial_points, 1, self.spec_D, 1)
+
+@gin.register
+class WindEmbeddings_Vec2(BaseFeatureGenerator):
+    """基于风场数据 (u, v) 生成特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 1.0):
+        super().__init__(spec_shape)
+        """
+        windembeddings = wind_u, wind_v
+        风场在各个方向上的投影 (24维)
+        """
+        self.scale_factor = scale_factor
+
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        theta_reg = metadata.get('theta') * 180.0 / torch.pi  # 转为角度
+        theta_rad = ((180 - theta_reg) % 360) * torch.pi / 180.0  # 转为弧度并调整参考系
+        wind_u = environdata.get('wind_u').unsqueeze(-1)  # [b, h, w, 1]
+        wind_v = environdata.get('wind_v').unsqueeze(-1)  # [b, h, w, 1]
+        U_proj = torch.stack([wind_u, wind_v], dim=-1).unsqueeze(-1)  # [b, h, w, 1, 2, 1]
+        
+        weights = U_proj / self.scale_factor
+        # print(f"WindEmbeddings_Vec2: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights.reshape(num_spatial_points, 1, 2, 1)
+    
+@gin.register
+class SdnEmbeddings_Vec2(BaseFeatureGenerator):
+    """基于水深等环境数据生成破碎和耗散的特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 500.0):
+        super().__init__(spec_shape)
+        """
+        sdnembeddings = depth
+        地形梯度沿着方向的作用量 - 频率密度 - 频谱自身能量密度
+        """ 
+        # self.mapper = nn.Linear(1, self.spec_D * self.spec_F)
+        self.scale_factor = scale_factor
+        
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        depth = environdata.get('bathymetry')
+        # depth.shape: [2, 37, 45, 1, 1]
+
+        weights = depth / self.scale_factor  # 简单实现rescale
+        # print(f"SdnEmbeddings_Vec2: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights.reshape(num_spatial_points, 1, 1, 1)
+
+@gin.register
+class WindEmbeddings_noCg(BaseFeatureGenerator):
+    """基于风场数据 (u, v) 生成特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 20.0):
+        super().__init__(spec_shape)
+        """
+        windembeddings = (wind_u * sin(theta) + wind_v * cos(theta)) * Cg
+        风场在各个方向上的投影 - 群速度
+        """
+        self.scale_factor = scale_factor
+
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        theta_reg = metadata.get('theta') * 180.0 / torch.pi  # 转为角度
+        theta_rad = ((180 - theta_reg) % 360) * torch.pi / 180.0  # 转为弧度并调整参考系
+        wind_u = environdata.get('wind_u').unsqueeze(-1).unsqueeze(-1)  # [b, h, w, 1, 1]
+        wind_v = environdata.get('wind_v').unsqueeze(-1).unsqueeze(-1)  # [b, h, w, 1, 1]
+        U_proj = wind_u * torch.sin(theta_rad) + wind_v * torch.cos(theta_rad)
+        weights = U_proj * torch.ones_like(metadata.get('Cg'))
+
+        weights = weights / self.scale_factor  # 简单实现rescale
+        # print(f"WindEmbeddings_noCg: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)
+
+@gin.register
+class SdnEmbeddings_OnlyDepth(BaseFeatureGenerator):
+    """基于水深等环境数据生成破碎和耗散的特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 10000.0):
+        super().__init__(spec_shape)
+        """
+        sdnembeddings = (DdDx * sin(theta) + DdDy * cos(theta)) * DFreq * spectra_points
+        地形梯度沿着方向的作用量 - 频率密度 - 频谱自身能量密度
+        """
+        # self.mapper = nn.Linear(1, self.spec_D * self.spec_F)
+        self.scale_factor = scale_factor
+        
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        depth = environdata.get('bathymetry')
+        # depth.shape: [2, 37, 45, 1, 1]
+        bathy_proj = depth.squeeze(-1).squeeze(-1).repeat(1,1,1,self.spec_D,self.spec_F) # [b, h, w, d, f]
+
+        # 将bathymetry映射到与频率和方向相同的维度
+        # 与之前版本不同，这里不乘以频谱值 (避免spectra迭代造成的数值不稳定)
+        weights = bathy_proj.reshape(num_spatial_points, 1, self.spec_D, self.spec_F)
+
+        weights = weights / self.scale_factor  # 简单实现rescale
+        # print(f"SdnEmbeddings_OnlyDepth: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
+
+        return weights
+    
+@gin.register
+class WindEmbeddings_noCg_Square(BaseFeatureGenerator):
+    """基于风场数据 (u, v) 生成特征图。"""
+    def __init__(self, spec_shape: tuple = (24, 30), scale_factor: float = 10.0):
+        super().__init__(spec_shape)
+        """
+        windembeddings = (wind_u * sin(theta) + wind_v * cos(theta)) * Cg
+        风场在各个方向上的投影 - 群速度
+        """
+        self.scale_factor = scale_factor
+
+    def forward(
+        self, 
+        spectra_points: wavetypings.StationSpectra,
+        environdata: wavetypings.EnvironmentDataDict, 
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        num_spatial_points: int = None
+    ) -> torch.Tensor:
+        theta_reg = metadata.get('theta') * 180.0 / torch.pi  # 转为角度
+        theta_rad = ((180 - theta_reg) % 360) * torch.pi / 180.0  # 转为弧度并调整参考系
+        wind_u = environdata.get('wind_u').unsqueeze(-1).unsqueeze(-1)  # [b, h, w, 1, 1]
+        wind_v = environdata.get('wind_v').unsqueeze(-1).unsqueeze(-1)  # [b, h, w, 1, 1]
+        U_proj = wind_u * torch.sin(theta_rad) + wind_v * torch.cos(theta_rad)
+        weights = U_proj * torch.ones_like(metadata.get('Cg')) * U_proj.abs()
+
+        weights = weights / self.scale_factor  # 简单实现rescale
+        print(f"WindEmbeddings_noCg_square: weights.mean(): {weights.mean().item()}, weights.std(): {weights.std().item()}")
 
         return weights.view(num_spatial_points, 1, self.spec_D, self.spec_F)

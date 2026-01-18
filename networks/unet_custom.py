@@ -25,12 +25,12 @@ class DoubleConv(nn.Module):
 
 @gin.configurable
 class Down(nn.Module):
-    """下采样模块：MaxPool2d + DoubleConv"""
+    """下采样模块：AvgPool2d + DoubleConv"""
     
     def __init__(self, in_channels, out_channels):
         super(Down, self).__init__()
         self.maxpool_conv = nn.Sequential(
-            nn.MaxPool2d(2),
+            nn.AvgPool2d(2),
             DoubleConv(in_channels, out_channels)
         )
     
