@@ -422,16 +422,27 @@ if __name__ == '__main__':
         else:
             if os.path.exists(norm_path):
                 input_norm = load_input_norm(norm_path, device)
-                logger.info(f"加载已有输入归一化参数: {norm_path}")
+                logger.info(f"加载已有输入归一化参数: {norm_path}, mode={input_norm.get('mode', 'scale')}")
             else:
                 logger.info(f"未找到归一化参数，将基于缓存数据计算并保存到: {norm_path}")
                 stats = param.compute_input_norm(train_loader, model, device)
                 if stats is NotImplemented:
                     logger.info("当前参数化未实现 compute_input_norm，跳过输入归一化")
                 else:
-                    scale = stats
-                    save_input_norm(norm_path, scale)
-                    input_norm = {"scale": scale.to(device)}
+                    # Handle both MLP (min, scale, mode) and UNet (min, scale, mode, features) returns
+                    if len(stats) == 3:
+                        # MLP: (min_vals, scale, mode)
+                        min_vals, scale, mode = stats
+                        features = None
+                    else:
+                        # UNet: (min_vals, scale, mode, features)
+                        min_vals, scale, mode, features = stats
+                    
+                    save_input_norm(norm_path, scale, min_vals=min_vals, mode=mode, features=features)
+                    input_norm = {"mode": mode, "scale": scale.to(device), "min": min_vals.to(device)}
+                    if features is not None:
+                        input_norm["features"] = features
+                    logger.info(f"已计算并保存输入归一化参数: mode={mode}, features={features}")
     if args.compile:
         model = torch.compile(model.to(device))
     else:

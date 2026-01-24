@@ -88,6 +88,14 @@ class MLPParameterization(BaseParameterization):
         )
 
     def compute_input_norm(self, train_loader, model, device):
+        """
+        Compute per-channel min/max normalization stats for MLP input features.
+        
+        Returns: tuple (min_vals, scale, mode) where:
+            - min_vals: per-channel minimum [mlp_input_dim]
+            - scale: per-channel (max - min) [mlp_input_dim]
+            - mode: normalization mode string ("minmax")
+        """
         if not hasattr(self, "mlp_input_dim"):
             return NotImplemented
 
@@ -129,12 +137,13 @@ class MLPParameterization(BaseParameterization):
                 min_ = torch.minimum(min_, batch_min)
                 max_ = torch.maximum(max_, batch_max)
 
+        # Handle zero-scale: for minmax mode, use global max; for scale mode, use 10
         global_max = torch.max(max_)
         global_max_safe = torch.clamp(global_max, min=1e-8)
         scale = torch.abs(max_ - min_)
         scale = torch.where(scale == 0, torch.full_like(scale, global_max_safe), scale)
 
-        return scale.float()
+        return min_.float(), scale.float(), "minmax"
     
     def _apply_input_norm(
         self,
@@ -142,8 +151,17 @@ class MLPParameterization(BaseParameterization):
         input_norm: Optional[Dict[str, torch.Tensor]],
         expected_dim: int,
     ) -> torch.Tensor:
+        """
+        Apply input normalization based on mode.
+        
+        Supports:
+        - "minmax": (x - min) / scale, zero-scale -> global max
+        - "scale": x / scale, zero-scale -> 10
+        - Legacy (no mode): treated as scale-only division
+        """
         if input_norm is None:
             return combined_features
+        
         scale = input_norm.get("scale") if isinstance(input_norm, dict) else None
         if scale is None:
             raise ValueError("input_norm 需要包含 scale")
@@ -151,8 +169,22 @@ class MLPParameterization(BaseParameterization):
             raise ValueError(
                 f"归一化维度不匹配: 预期 {expected_dim}, 实际 scale {scale.numel()}"
             )
-        scale_safe = torch.where(scale == 0, torch.ones_like(scale), scale)
-        return combined_features / scale_safe
+        
+        mode = input_norm.get("mode", "scale")  # default to legacy scale mode
+        
+        if mode == "minmax":
+            min_vals = input_norm.get("min")
+            if min_vals is None:
+                raise ValueError("input_norm mode='minmax' 需要包含 min")
+            # Handle zero-scale: use global max for minmax mode
+            global_max = torch.max(scale)
+            global_max_safe = torch.clamp(global_max, min=1e-8)
+            scale_safe = torch.where(scale == 0, torch.full_like(scale, global_max_safe), scale)
+            return (combined_features - min_vals) / scale_safe
+        else:
+            # scale mode: x / scale, zero-scale -> 10
+            scale_safe = torch.where(scale == 0, torch.full_like(scale, 10.0), scale)
+            return combined_features / scale_safe
 
     def build_combined_features(
         self,
@@ -506,7 +538,9 @@ class UNetParameterization(nn.Module):
         spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
         feature_generators: Dict[str, embeddings.BaseFeatureGenerator] = gin.REQUIRED,
         unet: UNet = gin.REQUIRED,
-        spec_shape: tuple = (24, 30)  # (D, F)
+        spec_shape: tuple = (24, 30),  # (D, F)
+        norm_feature: Optional[List[str]] = None,  # features to normalize, e.g., ['spectra', 'wind', 'sdn']
+        norm_mode: str = "minmax",  # "minmax" or "scale"
     ):
         super().__init__()
         self.spectra_entransform = spectra_entransform
@@ -520,6 +554,152 @@ class UNetParameterization(nn.Module):
         
         # 使用gin配置的UNet而不是自己创建
         self.unet = unet
+        
+        # Normalization settings
+        # norm_feature: list of feature names to normalize (including 'spectra' for the spectrum channel)
+        # Only features present in feature_generators (or 'spectra') will be normalized; others silently skipped.
+        self.norm_feature = set(norm_feature) if norm_feature is not None else set()
+        self.norm_mode = norm_mode  # "minmax" or "scale"
+        
+        # Build ordered list of channel names for normalization indexing
+        # Channel order: ['spectra'] + list(feature_generators.keys())
+        self._channel_names = ['spectra'] + list(self.feature_generators.keys())
+
+    def compute_input_norm(self, train_loader, model, device):
+        """
+        Compute per-channel min/max normalization stats for UNet input channels.
+        Only computes stats for channels listed in norm_feature (silently skips others).
+        
+        Returns: tuple (min_vals, scale, mode, features) where:
+            - min_vals: per-channel minimum for norm_feature channels
+            - scale: per-channel (max - min) for norm_feature channels
+            - mode: normalization mode string
+            - features: ordered list of normalized feature names
+        """
+        # Determine which channels to normalize
+        channels_to_norm = []
+        channel_indices = []
+        for i, name in enumerate(self._channel_names):
+            if name in self.norm_feature:
+                channels_to_norm.append(name)
+                channel_indices.append(i)
+        
+        if len(channels_to_norm) == 0:
+            return NotImplemented
+        
+        num_channels = len(channels_to_norm)
+        min_ = torch.full((num_channels,), float("inf"), device=device, dtype=torch.float64)
+        max_ = torch.full((num_channels,), -float("inf"), device=device, dtype=torch.float64)
+
+        with torch.no_grad():
+            for batch in tqdm(train_loader, desc="Computing UNet input norm"):
+                spec_ini, forcings, bathy, spec_label, mask, sparse_mask, _ = batch
+                spec_ini = spec_ini.squeeze(1).to(device)
+                bathy_step0 = bathy[:, 0].squeeze(-1).to(device)
+                forc_step0 = forcings[:, 0].to(device)
+                mask_in = mask.squeeze(-1).squeeze(1).to(device)
+                spec_ini[torch.isnan(spec_ini)] = 0.0
+
+                environ = {
+                    "depth": bathy_step0,
+                    "bathymetry": forc_step0[:, :, :, 0],
+                    "wind_u": forc_step0[:, :, :, 1],
+                    "wind_v": forc_step0[:, :, :, 2],
+                }
+
+                freq = model.metadata.get("freq", None)
+                depth = environ.get("depth").unsqueeze(-1).unsqueeze(-1)
+                wavenum = model.wavenum_solver(freq=freq, depth=depth, metadata=model.metadata)
+                group_velocity = model.group_velocity_calculator(freq=freq, wavenum=wavenum, depth=depth)
+                metadata = model.metadata.copy()
+                metadata.update({"wavenum": wavenum, "Cg": group_velocity})
+
+                # Build UNet input channels
+                spectra_masked = self.spectra_entransform(spec_ini, mask=mask_in)
+                b, h, w, d, f = spectra_masked.shape
+                num_spatial_points = b * h * w
+                spectra_points = spectra_masked.reshape(num_spatial_points, 1, d, f)
+                
+                input_channels = [spectra_points]
+                for key, generator in self.feature_generators.items():
+                    feature_map = generator(spectra_points, environ, metadata, num_spatial_points)
+                    input_channels.append(feature_map)
+                
+                # [N, C, D, F]
+                unet_input = torch.cat(input_channels, dim=1)
+                
+                # Extract only channels to normalize and compute per-channel stats
+                for idx_out, idx_in in enumerate(channel_indices):
+                    channel_data = unet_input[:, idx_in, :, :].reshape(-1).double()
+                    batch_min = channel_data.min()
+                    batch_max = channel_data.max()
+                    min_[idx_out] = torch.minimum(min_[idx_out], batch_min)
+                    max_[idx_out] = torch.maximum(max_[idx_out], batch_max)
+
+        # Handle zero-scale based on mode
+        scale = torch.abs(max_ - min_)
+        if self.norm_mode == "minmax":
+            global_max = torch.max(max_)
+            global_max_safe = torch.clamp(global_max, min=1e-8)
+            scale = torch.where(scale == 0, torch.full_like(scale, global_max_safe), scale)
+        else:
+            # scale mode: zero-scale -> 10
+            scale = torch.where(scale == 0, torch.full_like(scale, 10.0), scale)
+
+        return min_.float(), scale.float(), self.norm_mode, channels_to_norm
+
+    def _apply_input_norm(
+        self,
+        unet_input: torch.Tensor,
+        input_norm: Optional[Dict[str, torch.Tensor]],
+    ) -> torch.Tensor:
+        """
+        Apply per-channel normalization to UNet input based on mode.
+        
+        Args:
+            unet_input: [N, C, D, F] tensor
+            input_norm: dict with 'mode', 'scale', 'min' (optional), 'features'
+        
+        Returns:
+            Normalized unet_input tensor
+        """
+        if input_norm is None:
+            return unet_input
+        
+        mode = input_norm.get("mode", "scale")
+        scale = input_norm.get("scale")
+        features = input_norm.get("features", [])
+        
+        if scale is None or len(features) == 0:
+            return unet_input
+        
+        # Build mapping from feature name to norm index
+        feature_to_norm_idx = {name: i for i, name in enumerate(features)}
+        
+        # Apply normalization to each channel that was normalized
+        # unet_input = unet_input.clone()
+        for ch_idx, ch_name in enumerate(self._channel_names):
+            if ch_name not in feature_to_norm_idx:
+                continue
+            norm_idx = feature_to_norm_idx[ch_name]
+            ch_scale = scale[norm_idx]
+            
+            if mode == "minmax":
+                min_vals = input_norm.get("min")
+                if min_vals is None:
+                    raise ValueError("input_norm mode='minmax' requires 'min'")
+                ch_min = min_vals[norm_idx]
+                # Handle zero-scale: use global max for minmax mode
+                global_max = torch.max(scale)
+                global_max_safe = torch.clamp(global_max, min=1e-8)
+                ch_scale_safe = ch_scale if ch_scale != 0 else global_max_safe
+                unet_input[:, ch_idx, :, :] = (unet_input[:, ch_idx, :, :] - ch_min) / ch_scale_safe
+            else:
+                # scale mode: zero-scale -> 10
+                ch_scale_safe = ch_scale if ch_scale != 0 else 10.0
+                unet_input[:, ch_idx, :, :] = unet_input[:, ch_idx, :, :] / ch_scale_safe
+        
+        return unet_input
 
     def forward(
         self, 
@@ -551,6 +731,10 @@ class UNetParameterization(nn.Module):
         # 在通道维度(dim=1)上拼接所有特征
         # 形状变为 [B*H*W, 1 + N_features, D, F]
         unet_input = torch.cat(input_channels, dim=1)
+        
+        # Apply input normalization if provided
+        input_norm = None if environdata is None else environdata.get("input_norm")
+        unet_input = self._apply_input_norm(unet_input, input_norm)
         
         # 将拼接后的张量送入U-Net
         # U-Net输出形状为 [B*H*W, 1, D, F]
