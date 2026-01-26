@@ -749,6 +749,111 @@ class UNetParameterization(nn.Module):
 
 
 @gin.register
+class BoostingUNetParameterization(nn.Module):
+    """双分支U-Net：主干做全谱，风分支专注高频残差。"""
+
+    def __init__(
+        self,
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        feature_generators: Dict[str, embeddings.BaseFeatureGenerator] = gin.REQUIRED,
+        main_unet: UNet = gin.REQUIRED,
+        wind_unet: UNet = gin.REQUIRED,
+        wind_feature_key: str = "wind",
+        high_freq_start: int = 24,
+        high_freq_end: int = 30,
+        spec_shape: tuple = (24, 30),
+    ):
+        super().__init__()
+        self.spectra_entransform = spectra_entransform
+        self.spectra_detransform = spectra_detransform
+        self.spectra_mapper = spectra_mapper
+        self.spatial_mapper = spatial_mapper
+        self.feature_generators = nn.ModuleDict(feature_generators)
+        self.main_unet = main_unet
+        self.wind_unet = wind_unet
+        self.wind_feature_key = wind_feature_key
+        self.high_freq_start = high_freq_start
+        self.high_freq_end = high_freq_end
+        self.spec_D, self.spec_F = spec_shape
+
+        mask = torch.zeros(1, 1, self.spec_D, self.spec_F)
+        mask[..., self.high_freq_start:self.high_freq_end] = 1.0
+        self.register_buffer("high_freq_mask", mask)
+
+    def _build_main_input(
+        self,
+        spectra_points: torch.Tensor,
+        environdata: Optional[wavetypings.EnvironmentDataDict],
+        metadata: Optional[wavetypings.MetadataDict],
+        num_spatial_points: int,
+    ) -> torch.Tensor:
+        channels = [spectra_points]
+        for key, generator in self.feature_generators.items():
+            if key == self.wind_feature_key:
+                continue
+            feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+            channels.append(feature_map)
+        return torch.cat(channels, dim=1)
+
+    def _build_wind_input(
+        self,
+        spectra_points: torch.Tensor,
+        environdata: Optional[wavetypings.EnvironmentDataDict],
+        metadata: Optional[wavetypings.MetadataDict],
+        num_spatial_points: int,
+    ) -> torch.Tensor:
+        if self.wind_feature_key in self.feature_generators:
+            return self.feature_generators[self.wind_feature_key](
+                spectra_points, environdata, metadata, num_spatial_points
+            )
+
+        if environdata is None:
+            raise ValueError("wind 分支需要 environdata")
+        wind_u = environdata.get("wind_u")
+        wind_v = environdata.get("wind_v")
+        if wind_u is None or wind_v is None:
+            raise ValueError("wind 分支需要 wind_u 与 wind_v")
+
+        wind_mag = torch.sqrt(wind_u ** 2 + wind_v ** 2)
+        wind_mag_flat = wind_mag.reshape(num_spatial_points, 1, 1, 1)
+        return wind_mag_flat.expand(-1, 1, self.spec_D, self.spec_F)
+
+    def forward(
+        self,
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None,
+    ) -> wavetypings.StotSpectra:
+        spectra_masked = self.spectra_entransform(spectra, mask=mask)
+
+        b, h, w, d, f = spectra_masked.shape
+        num_spatial_points = b * h * w
+
+        spectra_points = spectra_masked.reshape(num_spatial_points, 1, d, f)
+
+        main_input = self._build_main_input(spectra_points, environdata, metadata, num_spatial_points)
+        wind_input = self._build_wind_input(spectra_points, environdata, metadata, num_spatial_points)
+
+        stot_main = self.main_unet(main_input).reshape(b, h, w, d, f)
+        stot_wind = self.wind_unet(wind_input).reshape(b, h, w, d, f)
+
+        hf_mask = self.high_freq_mask
+        if hf_mask.device != stot_main.device:
+            hf_mask = hf_mask.to(stot_main.device)
+        if hf_mask.dtype != stot_main.dtype:
+            hf_mask = hf_mask.to(dtype=stot_main.dtype)
+
+        stot_combined = stot_main + stot_wind * hf_mask
+        stot_final = self.spectra_detransform(stot_combined, mask=mask)
+
+        return stot_final * 0.001
+
+
+@gin.register
 class WindFeatMLPUNetParameterization(nn.Module):
     """UNet parameterization with learned wind feature maps via MLP.
 

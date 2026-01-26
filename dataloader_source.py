@@ -322,6 +322,9 @@ def _resolve_cache_root(cache_root: str | None) -> str:
 def _make_cache_dir(args) -> str:
     """Build a deterministic cache directory based on source data paths and date window."""
     key = f"{args.spectrum_dir}|{args.wave_nc}|{args.wind_nc}|{args.start_date}|{args.end_date}|lead{args.lead_time}"
+    # 保持 batch_size=8 时复用旧缓存；非 8 则区分缓存
+    if getattr(args, "batch_size", 8) != 8:
+        key += f"|bs{args.batch_size}"
     key_hash = hashlib.md5(key.encode("utf-8")).hexdigest()[:10]
     base_root = _resolve_cache_root(getattr(args, "cache_root", None))
     return os.path.join(base_root, key_hash)

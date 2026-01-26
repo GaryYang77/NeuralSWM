@@ -1,0 +1,210 @@
+# =============================================================================
+# MODEL ARCHITECTURE CONFIGURATION - BOOSTING UNET
+# Created on 2026/01/24
+# INFO: 双分支U-Net参数化 - 主干处理全谱，风分支专注高频预测
+# 设计目标：提升高频预测能力同时保持参数量与原始UNetParameterization相当
+# =============================================================================
+
+# Main model architecture
+NeuralWave.config = %CONFIG
+NeuralWave.encoder = @encoders.BaseEncoder()
+NeuralWave.parameterization = @parameterizations.BoostingUNetParameterization()
+NeuralWave.integrator = @integrator.ModelAdvance()
+NeuralWave.decoder = @decoders.BaseDecoder()
+NeuralWave.wavenum_solver = @physics_calculation.WaveNumSolver()
+NeuralWave.group_velocity_calculator = @physics_calculation.GroupVelocityCalculator()
+NeuralWave.boundary_processor = @boundary_process.update_absorb_boundary
+NeuralWave.apply_boundary_func= @boundary_process.apply_boundary_condition
+
+# =============================================================================
+# PHYSICS CALCULATION COMPONENTS
+# =============================================================================
+
+# Wave number solver
+physics_calculation.WaveNumSolver.max_iter = 50
+physics_calculation.WaveNumSolver.tol = 1e-6
+
+# Group velocity calculator
+physics_calculation.GroupVelocityCalculator.method = "standard"
+
+# =============================================================================
+# INTEGRATOR CONFIGURATION
+# =============================================================================
+
+# Model advance integrator
+integrator.ModelAdvance.x_tendency = @tendencies.XTendency()
+integrator.ModelAdvance.y_tendency = @tendencies.YTendency()
+integrator.ModelAdvance.th_tendency = @tendencies.ThetaTendency()
+integrator.ModelAdvance.k_tendency = @tendencies.KTendency()
+integrator.ModelAdvance.stot_advance = @integrator.SimpleStotIntegrator()
+integrator.ModelAdvance.boundary_update_func = @boundary_process.update_absorb_boundary
+integrator.ModelAdvance.apply_boundary_func = @boundary_process.apply_boundary_condition
+
+# Tendency components
+tendencies.XTendency.flux_calculator = @flux_calculation.QuickestFlux()
+tendencies.YTendency.flux_calculator = @flux_calculation.QuickestFlux()
+tendencies.ThetaTendency.flux_calculator = @flux_calculation.QuickestFlux()
+tendencies.ThetaTendency.dsdd_calculator = @physics_calculation.calculate_depth_dispersion_derivative
+tendencies.KTendency.flux_calculator = @flux_calculation.WavenumberFlux()
+tendencies.KTendency.dsdd_calculator = @physics_calculation.calculate_depth_dispersion_derivative
+
+# Simple source term integrator
+integrator.SimpleStotIntegrator.method = "explicit"
+
+# Advanced source term integrator (alternative)
+integrator.StotIntegrator.epsilon = 1.0
+integrator.StotIntegrator.dt_min = 0.05
+integrator.StotIntegrator.xp = 0.15
+integrator.StotIntegrator.xr = 0.10
+integrator.StotIntegrator.xf = 0.05
+integrator.StotIntegrator.alpha = 0.62e-4
+
+# =============================================================================
+# PARAMETERIZATION CONFIGURATION - DUAL UNET SETUP
+# =============================================================================
+
+# 主干U-Net配置（处理频谱+非风特征）
+# 输入通道 = 1（频谱）+ 2（sdn, wwInter） = 3
+# base_channels=24, depth=4 确保参数量略少于原始配置
+main_unet/UNet.in_channels = 3
+main_unet/UNet.out_channels = 1
+main_unet/UNet.base_channels = 24
+main_unet/UNet.depth = 4
+
+# 风分支U-Net配置（仅处理风特征的高频残差）
+# 输入通道 = 1（风），输出1个通道
+# base_channels=16, depth=3 确保轻量级，不会过度增加总参数量
+wind_unet/UNet.in_channels = 1
+wind_unet/UNet.out_channels = 1
+wind_unet/UNet.base_channels = 16
+wind_unet/UNet.depth = 3
+
+# 所有特征生成器（包括wind，但wind会被独立路由到wind_unet）
+ablation_features = {
+    'wind': @NewWindEmbeddings(),              # 1 channel - 被风分支使用
+    'sdn': @SdnEmbeddings2(),                # 1 channel - 被主干使用
+    'wwInter': @WwInterEmbeddings()         # 1 channel - 被主干使用
+}
+
+# BoostingUNetParameterization 配置
+parameterizations.BoostingUNetParameterization.spectra_entransform = @transforms.BaseEnTransform()
+parameterizations.BoostingUNetParameterization.spectra_detransform = @transforms.BaseDeTransform()
+parameterizations.BoostingUNetParameterization.spectra_mapper = @mappers.BaseSpecMapper()
+parameterizations.BoostingUNetParameterization.spatial_mapper = @mappers.BaseSpatialMapper()
+parameterizations.BoostingUNetParameterization.feature_generators = %ablation_features
+parameterizations.BoostingUNetParameterization.main_unet = @main_unet/UNet()
+parameterizations.BoostingUNetParameterization.wind_unet = @wind_unet/UNet()
+parameterizations.BoostingUNetParameterization.wind_feature_key = "wind"
+parameterizations.BoostingUNetParameterization.high_freq_start = 24
+parameterizations.BoostingUNetParameterization.high_freq_end = 30
+
+# =============================================================================
+# ENCODER CONFIGURATION
+# =============================================================================
+
+encoders.BaseEncoder.spectra_entransform = @transforms.BaseEnTransform()
+encoders.BaseEncoder.spectra_detransform = @transforms.BaseDeTransform()
+encoders.BaseEncoder.spectra_mapper = @mappers.BaseSpecMapper()
+encoders.BaseEncoder.spatial_mapper = @mappers.BaseSpatialMapper()
+
+# =============================================================================
+# DECODER CONFIGURATION
+# =============================================================================
+
+decoders.BaseDecoder.spectra_entransform = @transforms.BaseEnTransform()
+decoders.BaseDecoder.spectra_detransform = @transforms.BaseDeTransform()
+decoders.BaseDecoder.spectra_mapper = @mappers.BaseSpecMapper()
+decoders.BaseDecoder.spatial_mapper = @mappers.BaseSpatialMapper()
+
+# =============================================================================
+# METADATA AND CONSTANTS
+# =============================================================================
+
+# Grid configuration
+CONFIG = {
+    'metadata': {
+        # Gravity constant
+        'gravity': 9.806,
+        
+        # Grid parameters
+        'coordinate_type': 'Spherical',  # or 'Cartesian'
+        'r_earth': 6366197.7236758135,  # Earth radius in meters
+        
+        # Time stepping parameters
+        'dt_global': 3600,  # Global time step (seconds)
+        'dt_x': 3600,       # X-direction time step
+        'dt_y': 3600,       # Y-direction time step
+        'dt_th': 0,       # Theta direction time step
+        'dt_k': 0,        # Wavenumber time step
+        'dt_stot': 3600,     # Source term time step
+        'yfirst': True,     # Y-first ordering
+        
+        # Scaling factors
+        'FACHFA': 1.0,      # Spectral scaling factor
+        'FACVX': 1.0,       # X-velocity scaling
+        'FACVY': 1.0,       # Y-velocity scaling
+        'FACTH': 1.0,       # Theta scaling
+        'FACK': 1.0,        # Wavenumber scaling
+        'FDG': 1.0,         # Spherical correction factor
+        
+        # Current handling
+        'FULCR': False,     # Full current refraction
+        
+        # Wavenumber solver parameters
+        'khf': 10.0,        # High-frequency cutoff
+        'm': 5.0,           # Wavenumber scheme parameter
+    }
+}
+
+# =============================================================================
+# TRAINING CONFIGURATION
+# =============================================================================
+
+# Learning rate and optimization
+LEARNING_RATE = 1e-4
+WEIGHT_DECAY = 1e-5
+BATCH_SIZE = 4
+
+# Training epochs
+NUM_EPOCHS = 100
+WARMUP_EPOCHS = 10
+
+# Data augmentation
+USE_AUGMENTATION = True
+NOISE_LEVEL = 0.01
+
+# =============================================================================
+# DEVICE AND PRECISION
+# =============================================================================
+
+DEVICE = "cuda"  # or "cpu"
+DTYPE = "float32"  # or "float64"
+
+# =============================================================================
+# 设计说明
+# =============================================================================
+# 
+# 双分支架构设计理由：
+#
+# 1. 高频定向性：
+#    - 传统 UNetParameterization 用 4 通道（频谱+wind+sdn+wwInter）一次性处理所有信息
+#    - 导致风对高频的影响被"稀释"，网络可能倾向于学习低频或其他特征
+#    - BoostingUNetParameterization 将风单独路由到轻量 U-Net，专注学习风对高频残差
+#    - 主干专注于频谱结构+地形/波浪间相互作用，两者解耦
+#
+# 2. 参数量控制：
+#    - 原始：base_channels=32, depth=4 → 通道序列 [32, 64, 128, 256, 512]
+#    - 主干：base_channels=24, depth=4 → 通道序列 [24, 48, 96, 192, 384]（约 36% 参数减少）
+#    - 风分支：base_channels=16, depth=3 → 通道序列 [16, 32, 64, 128]（轻量级）
+#    - 总体：参数量与原始配置相当或略少，不会显著增加显存和训练时长
+#
+# 3. 物理合理性：
+#    - 高频主要受风驱动（风生浪），低频受地形与能量分布影响
+#    - 拆分设计符合物理过程：风单独处理高频，其他特征处理低频/全谱结构
+#
+# 4. 集成方式：
+#    - 高频掩码（频率 bin 24:30，即第 25-30 个 bin）由风分支贡献
+#    - 其余频率（bin 0:24）由主干贡献
+#    - 最后合并：stot_combined = stot_main + stot_wind * high_freq_mask
+#    - 这样保证了低频稳定性，同时增强了风对高频的影响
+#
