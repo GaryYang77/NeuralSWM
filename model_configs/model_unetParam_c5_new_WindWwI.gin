@@ -65,8 +65,8 @@ integrator.StotIntegrator.alpha = 0.62e-4
 # Configure UNet architecture
 main_unet/UNet.in_channels = 4
 main_unet/UNet.out_channels = 1
-main_unet/UNet.base_channels = 4
-main_unet/UNet.depth = 1
+main_unet/UNet.base_channels = 32
+main_unet/UNet.depth = 4
 
 ablation_features = {
     'wind': @NewWindEmbeddings(),              # 1 channel
@@ -74,9 +74,7 @@ ablation_features = {
     'wwInter': @WwInterEmbeddings()         # 1 channel
 }
 
-WwInterEmbeddings.scale_factor = 5
-SdnEmbeddings2.scale_factor = 200
-NewWindEmbeddings.scale_factor = 0.5
+WwInterEmbeddings.scale_factor = 10
 
 parameterizations.UNetParameterization.spectra_entransform = @transforms.BaseEnTransform()
 parameterizations.UNetParameterization.spectra_detransform = @transforms.BaseDeTransform()
