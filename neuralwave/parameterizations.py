@@ -673,13 +673,18 @@ class UNetParameterization(nn.Module):
         if scale is None or len(features) == 0:
             return unet_input
         
+        # Only normalize channels explicitly requested by norm_feature; ignore extra stats in input_norm
+        allowed_features = set(features) if len(self.norm_feature) == 0 else set(features).intersection(self.norm_feature)
+        if len(allowed_features) == 0:
+            return unet_input
+
         # Build mapping from feature name to norm index
         feature_to_norm_idx = {name: i for i, name in enumerate(features)}
         
         # Apply normalization to each channel that was normalized
         # unet_input = unet_input.clone()
         for ch_idx, ch_name in enumerate(self._channel_names):
-            if ch_name not in feature_to_norm_idx:
+            if ch_name not in allowed_features or ch_name not in feature_to_norm_idx:
                 continue
             norm_idx = feature_to_norm_idx[ch_name]
             ch_scale = scale[norm_idx]
@@ -765,6 +770,11 @@ class BoostingUNetParameterization(nn.Module):
         high_freq_start: int = 24,
         high_freq_end: int = 30,
         spec_shape: tuple = (24, 30),
+        norm_feature: Optional[List[str]] = None,
+        norm_mode: str = "minmax",
+        main_features: Optional[List[str]] = None,
+        wind_features: Optional[List[str]] = None,
+        wind_include_spectra: bool = False,
     ):
         super().__init__()
         self.spectra_entransform = spectra_entransform
@@ -778,10 +788,26 @@ class BoostingUNetParameterization(nn.Module):
         self.high_freq_start = high_freq_start
         self.high_freq_end = high_freq_end
         self.spec_D, self.spec_F = spec_shape
+        self.norm_feature = set(norm_feature) if norm_feature is not None else set()
+        self.norm_mode = norm_mode
+        # Resolve feature routing; allow overlaps and optional spectra in wind branch
+        default_main = ["spectra"] + [k for k in feature_generators if k != wind_feature_key]
+        default_wind = [wind_feature_key]
+        self.main_features = main_features if main_features is not None else default_main
+        self.wind_features = wind_features if wind_features is not None else default_wind
+        self.wind_include_spectra = wind_include_spectra
+        if self.wind_include_spectra and "spectra" not in self.wind_features:
+            self.wind_features = ["spectra"] + list(self.wind_features)
+
+        self._channel_names_main = list(self.main_features)
+        self._channel_names_wind = list(self.wind_features)
 
         mask = torch.zeros(1, 1, self.spec_D, self.spec_F)
         mask[..., self.high_freq_start:self.high_freq_end] = 1.0
         self.register_buffer("high_freq_mask", mask)
+    
+    def compute_input_norm(self, train_loader, model, device):
+        return NotImplemented, "BoostingUNetParameterization does not support compute_input_norm directly."
 
     def _build_main_input(
         self,
@@ -790,12 +816,18 @@ class BoostingUNetParameterization(nn.Module):
         metadata: Optional[wavetypings.MetadataDict],
         num_spatial_points: int,
     ) -> torch.Tensor:
-        channels = [spectra_points]
-        for key, generator in self.feature_generators.items():
-            if key == self.wind_feature_key:
+        channels: List[torch.Tensor] = []
+        for name in self.main_features:
+            if name == "spectra":
+                channels.append(spectra_points)
                 continue
-            feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+            if name not in self.feature_generators:
+                raise ValueError(f"main_features 包含未注册的特征: {name}")
+            feature_map = self.feature_generators[name](
+                spectra_points, environdata, metadata, num_spatial_points
+            )
             channels.append(feature_map)
+
         return torch.cat(channels, dim=1)
 
     def _build_wind_input(
@@ -805,21 +837,77 @@ class BoostingUNetParameterization(nn.Module):
         metadata: Optional[wavetypings.MetadataDict],
         num_spatial_points: int,
     ) -> torch.Tensor:
-        if self.wind_feature_key in self.feature_generators:
-            return self.feature_generators[self.wind_feature_key](
-                spectra_points, environdata, metadata, num_spatial_points
-            )
+        channels: List[torch.Tensor] = []
+        for name in self.wind_features:
+            if name == "spectra":
+                channels.append(spectra_points)
+                continue
+            if name in self.feature_generators:
+                feature_map = self.feature_generators[name](
+                    spectra_points, environdata, metadata, num_spatial_points
+                )
+                channels.append(feature_map)
+                continue
 
-        if environdata is None:
-            raise ValueError("wind 分支需要 environdata")
-        wind_u = environdata.get("wind_u")
-        wind_v = environdata.get("wind_v")
-        if wind_u is None or wind_v is None:
-            raise ValueError("wind 分支需要 wind_u 与 wind_v")
+            # Backward-compatible fallback for raw wind magnitude
+            if name == self.wind_feature_key:
+                if environdata is None:
+                    raise ValueError("wind 分支需要 environdata")
+                wind_u = environdata.get("wind_u")
+                wind_v = environdata.get("wind_v")
+                if wind_u is None or wind_v is None:
+                    raise ValueError("wind 分支需要 wind_u 与 wind_v")
+                wind_mag = torch.sqrt(wind_u ** 2 + wind_v ** 2)
+                wind_mag_flat = wind_mag.reshape(num_spatial_points, 1, 1, 1)
+                channels.append(wind_mag_flat.expand(-1, 1, self.spec_D, self.spec_F))
+            else:
+                raise ValueError(f"wind_features 包含未注册的特征: {name}")
 
-        wind_mag = torch.sqrt(wind_u ** 2 + wind_v ** 2)
-        wind_mag_flat = wind_mag.reshape(num_spatial_points, 1, 1, 1)
-        return wind_mag_flat.expand(-1, 1, self.spec_D, self.spec_F)
+        return torch.cat(channels, dim=1)
+
+    def _apply_input_norm_channels(
+        self,
+        unet_input: torch.Tensor,
+        channel_names: List[str],
+        input_norm: Optional[Dict[str, torch.Tensor]],
+    ) -> torch.Tensor:
+        # 本质上是复用UNetParameterization中的_apply_input_norm，但限定了channel_names
+        if input_norm is None:
+            return unet_input
+
+        mode = input_norm.get("mode", "scale")
+        scale = input_norm.get("scale")
+        features = input_norm.get("features", [])
+
+        if scale is None or len(features) == 0:
+            return unet_input
+
+        allowed_features = set(features) if len(self.norm_feature) == 0 else set(features).intersection(self.norm_feature)
+        if len(allowed_features) == 0:
+            return unet_input
+
+        feature_to_norm_idx = {name: i for i, name in enumerate(features)}
+
+        for ch_idx, ch_name in enumerate(channel_names):
+            if ch_name not in allowed_features or ch_name not in feature_to_norm_idx:
+                continue
+            norm_idx = feature_to_norm_idx[ch_name]
+            ch_scale = scale[norm_idx]
+
+            if mode == "minmax":
+                min_vals = input_norm.get("min")
+                if min_vals is None:
+                    raise ValueError("input_norm mode='minmax' requires 'min'")
+                ch_min = min_vals[norm_idx]
+                global_max = torch.max(scale)
+                global_max_safe = torch.clamp(global_max, min=1e-8)
+                ch_scale_safe = ch_scale if ch_scale != 0 else global_max_safe
+                unet_input[:, ch_idx, :, :] = (unet_input[:, ch_idx, :, :] - ch_min) / ch_scale_safe
+            else:
+                ch_scale_safe = ch_scale if ch_scale != 0 else 10.0
+                unet_input[:, ch_idx, :, :] = unet_input[:, ch_idx, :, :] / ch_scale_safe
+
+        return unet_input
 
     def forward(
         self,
@@ -837,6 +925,10 @@ class BoostingUNetParameterization(nn.Module):
 
         main_input = self._build_main_input(spectra_points, environdata, metadata, num_spatial_points)
         wind_input = self._build_wind_input(spectra_points, environdata, metadata, num_spatial_points)
+
+        input_norm = None if environdata is None else environdata.get("input_norm")
+        main_input = self._apply_input_norm_channels(main_input, self._channel_names_main, input_norm)
+        wind_input = self._apply_input_norm_channels(wind_input, self._channel_names_wind, input_norm)
 
         stot_main = self.main_unet(main_input).reshape(b, h, w, d, f)
         stot_wind = self.wind_unet(wind_input).reshape(b, h, w, d, f)
