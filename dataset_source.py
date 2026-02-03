@@ -840,3 +840,81 @@ class WaveInferDataset(Dataset):
 
     def __len__(self):
         return len(self.indices)
+
+
+class MultiRegionWaveSequenceDataset(Dataset):
+    """Wrap multiple regions and expose a unified, shuffled view.
+
+    Allows heterogeneous lon/lat grids; callers must handle per-region shells.
+    """
+
+    def __init__(
+        self,
+        spectrum_root_dirs: dict,
+        wave_nc_path: str,
+        wind_nc_path: str,
+        indices,
+        time_index,
+        lead_time: int = 1,
+        rescale_forcings: bool = False,
+        norm_stats_path: str | None = None,
+        sparse_mask_path: str | None = None,
+        region_order: list[str] | None = None,
+    ) -> None:
+        super().__init__()
+        if not spectrum_root_dirs:
+            raise ValueError("spectrum_root_dirs must be a non-empty dict: region -> path")
+
+        self.region_names = list(region_order) if region_order else sorted(spectrum_root_dirs.keys())
+        self.region_to_idx = {name: i for i, name in enumerate(self.region_names)}
+
+        self.datasets: dict[str, WaveSequenceDataset] = {}
+        self.region_lon_map: dict[str, np.ndarray] = {}
+        self.region_lat_map: dict[str, np.ndarray] = {}
+        for name in self.region_names:
+            if name not in spectrum_root_dirs:
+                raise ValueError(f"Region '{name}' missing in spectrum_root_dirs")
+            ds = WaveSequenceDataset(
+                spectrum_root_dir=spectrum_root_dirs[name],
+                wave_nc_path=wave_nc_path,
+                wind_nc_path=wind_nc_path,
+                indices=indices,
+                time_index=time_index,
+                lead_time=lead_time,
+                rescale_forcings=rescale_forcings,
+                norm_stats_path=norm_stats_path,
+                sparse_mask_path=sparse_mask_path,
+            )
+            self.datasets[name] = ds
+            self.region_lon_map[name] = np.asarray(ds.spec_lon)
+            self.region_lat_map[name] = np.asarray(ds.spec_lat)
+
+        # Flatten (region, local_idx) pairs for a unified sampler
+        self.samples: list[tuple[str, int]] = []
+        for name in self.region_names:
+            region_len = len(self.datasets[name])
+            self.samples.extend([(name, i) for i in range(region_len)])
+
+        # Expose first-region coords for backward compatibility
+        first_region = self.region_names[0]
+        self.spec_lon = self.region_lon_map[first_region]
+        self.spec_lat = self.region_lat_map[first_region]
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        region_name, local_idx = self.samples[idx]
+        ds = self.datasets[region_name]
+        sample = ds[local_idx]
+        region_id = self.region_to_idx[region_name]
+        return (
+            sample[0],  # spec_input
+            sample[1],  # forcings
+            sample[2],  # bathy
+            sample[3],  # spec_label
+            sample[4],  # mask
+            sample[5],  # sparse_mask
+            region_id,
+            sample[6],  # time_strs
+        )

@@ -1,8 +1,13 @@
 from torch.utils.data import DataLoader
+from torch.utils.data import BatchSampler
 import pandas as pd
 import numpy as np
 import xarray as xr
-from dataset_source import WaveSequenceDataset, WaveInferDataset
+from dataset_source import (
+    WaveSequenceDataset,
+    WaveInferDataset,
+    MultiRegionWaveSequenceDataset,
+)
 from dataset import WaveSequenceDataset as ProcessedWaveSequenceDataset, WaveSequenceMemmapDataset
 from utils.logger import create_logger
 import os
@@ -35,7 +40,12 @@ class CachedBatchDataset(torch.utils.data.Dataset):
             meta = json.load(f)
         self.spec_lon = np.array(meta.get("spec_lon", []))
         self.spec_lat = np.array(meta.get("spec_lat", []))
+        # Per-region coord maps (for heterogeneous grids)
+        self.region_lon_map = {k: np.array(v) for k, v in meta.get("region_lons", {}).items()}
+        self.region_lat_map = {k: np.array(v) for k, v in meta.get("region_lats", {}).items()}
         self.num_batches = int(meta.get("num_batches", 0))
+        self.has_region = bool(meta.get("has_region", False))
+        self.region_names = meta.get("region_names", []) if self.has_region else []
 
         self.batch_files = sorted(glob.glob(os.path.join(cache_dir, "batch_*.npz")))
         if len(self.batch_files) != self.num_batches:
@@ -52,15 +62,99 @@ class CachedBatchDataset(torch.utils.data.Dataset):
         label_b = data["label"]
         mask_b = data["mask"]
         sparse_b = data["sparse"]
-        return (
+        region_b = data["region"] if self.has_region else None
+        region_tensor = torch.from_numpy(region_b).long() if region_b is not None else None
+        result = (
             torch.from_numpy(spec_b).float(),
             torch.from_numpy(forc_b).float(),
             torch.from_numpy(bathy_b).float(),
             torch.from_numpy(label_b).float(),
             torch.from_numpy(mask_b).bool(),
             torch.from_numpy(sparse_b).bool(),
-            None,
         )
+        if self.has_region:
+            return result + (region_tensor, None)
+        return result + (None,)
+
+
+class RegionBatchSampler(BatchSampler):
+    """Yield batches where all samples come from the same region.
+
+    Supports a global batch size or a per-region mapping to avoid OOM on
+    large grids. Assumes dataset exposes:
+      - samples: list of (region_name, local_idx)
+      - region_names: list of region names
+    """
+
+    def __init__(
+        self,
+        dataset,
+        batch_size: int,
+        drop_last: bool,
+        generator: torch.Generator | None = None,
+        region_batch_sizes: dict[str, int] | None = None,
+    ):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        self.dataset = dataset
+        self.default_batch_size = int(batch_size)
+        self.drop_last = drop_last
+        self.generator = generator
+
+        region_names = list(dataset.region_names)
+        self.region_batch_sizes: dict[str, int] = {}
+        if region_batch_sizes:
+            if not isinstance(region_batch_sizes, dict):
+                raise ValueError("region_batch_sizes must be a dict of region -> batch_size")
+            unknown = set(region_batch_sizes.keys()) - set(region_names)
+            if unknown:
+                raise ValueError(f"region_batch_sizes contains unknown regions: {unknown}")
+            for rname, bs in region_batch_sizes.items():
+                if not isinstance(bs, (int, float)):
+                    raise ValueError("batch sizes must be numeric")
+                if int(bs) <= 0:
+                    raise ValueError("batch sizes must be positive")
+                self.region_batch_sizes[rname] = int(bs)
+
+        # Build region -> list of global indices
+        region_to_indices = {name: [] for name in region_names}
+        for global_idx, (rname, _) in enumerate(dataset.samples):
+            region_to_indices[rname].append(global_idx)
+        self.region_to_indices = region_to_indices
+
+    def _batch_size_for(self, region_name: str) -> int:
+        return self.region_batch_sizes.get(region_name, self.default_batch_size)
+
+    def __iter__(self):
+        rng = self.generator if self.generator is not None else torch.Generator(device="cpu")
+        # collect per-region shuffled batches
+        region_batches = []
+        for rname, idx_list in self.region_to_indices.items():
+            if not idx_list:
+                continue
+            local_batch_size = self._batch_size_for(rname)
+            perm = torch.randperm(len(idx_list), generator=rng).tolist()
+            shuffled = [idx_list[i] for i in perm]
+            for i in range(0, len(shuffled), local_batch_size):
+                batch = shuffled[i : i + local_batch_size]
+                if len(batch) < local_batch_size and self.drop_last:
+                    continue
+                region_batches.append(batch)
+        if not region_batches:
+            return
+        perm_batches = torch.randperm(len(region_batches), generator=rng).tolist()
+        for j in perm_batches:
+            yield region_batches[j]
+
+    def __len__(self):
+        total = 0
+        for rname, idx_list in self.region_to_indices.items():
+            local_batch_size = self._batch_size_for(rname)
+            if self.drop_last:
+                total += len(idx_list) // local_batch_size
+            else:
+                total += (len(idx_list) + local_batch_size - 1) // local_batch_size
+        return total
 
 def create_raw_dataloaders(
     spectrum_dir,
@@ -311,6 +405,114 @@ def create_train_val_dataloaders_from_source(
     return train_loader, val_loader
 
 
+def create_train_val_dataloaders_from_multisource(
+    spectrum_dirs: dict,
+    wave_nc,
+    wind_nc,
+    start_date,
+    end_date,
+    lead_time,
+    batch_size,
+    train_split_ratio,
+    num_workers,
+    rescale_forcings=False,
+    norm_stats_path=None,
+    sparse_mask_path=None,
+    seed: int | None = None,
+    region_order: list[str] | None = None,
+    region_batch_sizes: dict[str, int] | None = None,
+):
+    """Create train/val loaders from multiple spectrum regions (shared time window).
+
+    All regions must share identical lon/lat grids; otherwise an error is raised.
+    """
+    if not isinstance(spectrum_dirs, dict) or not spectrum_dirs:
+        raise ValueError("spectrum_dirs must be a non-empty dict: region -> spectrum_root_dir")
+
+    time_index = pd.date_range(start=start_date, end=end_date, freq='H')
+    total_samples = len(time_index) - lead_time
+    if total_samples <= 0:
+        raise ValueError("time range too short for given lead_time")
+
+    all_indices = np.arange(total_samples)
+    split_idx = int(total_samples * train_split_ratio)
+    train_idx = all_indices[:split_idx]
+    val_idx = all_indices[split_idx:]
+
+    train_ds = MultiRegionWaveSequenceDataset(
+        spectrum_root_dirs=spectrum_dirs,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=train_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+        region_order=region_order,
+    )
+    val_ds = MultiRegionWaveSequenceDataset(
+        spectrum_root_dirs=spectrum_dirs,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=val_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+        region_order=region_order,
+    )
+
+    generator = torch.Generator(device="cpu")
+    if seed is not None:
+        generator.manual_seed(seed)
+
+    if region_batch_sizes is not None:
+        if not isinstance(region_batch_sizes, dict) or not region_batch_sizes:
+            raise ValueError("region_batch_sizes must be a non-empty dict when provided")
+        unknown_regions = set(region_batch_sizes.keys()) - set(train_ds.region_names)
+        if unknown_regions:
+            raise ValueError(f"region_batch_sizes contains unknown regions: {unknown_regions}")
+        for rname, bs in region_batch_sizes.items():
+            if not isinstance(bs, (int, float)) or int(bs) <= 0:
+                raise ValueError("region_batch_sizes values must be positive integers")
+            region_batch_sizes[rname] = int(bs)
+
+    train_sampler = RegionBatchSampler(
+        train_ds,
+        batch_size=batch_size,
+        drop_last=False,
+        generator=generator,
+        region_batch_sizes=region_batch_sizes,
+    )
+    val_sampler = RegionBatchSampler(
+        val_ds,
+        batch_size=batch_size,
+        drop_last=False,
+        generator=generator,
+        region_batch_sizes=region_batch_sizes,
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_sampler=train_sampler,
+        num_workers=num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+        generator=generator,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_sampler=val_sampler,
+        num_workers=num_workers,
+        pin_memory=True,
+        worker_init_fn=_seed_worker,
+        generator=generator,
+    )
+    return train_loader, val_loader
+
+
 def _resolve_cache_root(cache_root: str | None) -> str:
     """Resolve cache root to an absolute path; default to repo parent/cache_from_source."""
     if cache_root:
@@ -321,9 +523,17 @@ def _resolve_cache_root(cache_root: str | None) -> str:
 
 def _make_cache_dir(args) -> str:
     """Build a deterministic cache directory based on source data paths and date window."""
-    key = f"{args.spectrum_dir}|{args.wave_nc}|{args.wind_nc}|{args.start_date}|{args.end_date}|lead{args.lead_time}"
-    # 保持 batch_size=8 时复用旧缓存；非 8 则区分缓存
-    if getattr(args, "batch_size", 8) != 8:
+    spectrum_part = getattr(args, "spectrum_dir", None)
+    if spectrum_part is None and hasattr(args, "spectrum_dirs"):
+        # Serialize dict in a stable order
+        spectrum_part = "|".join(f"{k}:{args.spectrum_dirs[k]}" for k in sorted(args.spectrum_dirs.keys()))
+    key = f"{spectrum_part}|{args.wave_nc}|{args.wind_nc}|{args.start_date}|{args.end_date}|lead{args.lead_time}"
+    region_batch_sizes = getattr(args, "region_batch_sizes", None)
+    if region_batch_sizes:
+        mapping_str = "|".join(f"{k}:{region_batch_sizes[k]}" for k in sorted(region_batch_sizes.keys()))
+        key += f"|rbs[{mapping_str}]"
+    elif getattr(args, "batch_size", 8) != 8:
+        # 保持 batch_size=8 时复用旧缓存；非 8 则区分缓存
         key += f"|bs{args.batch_size}"
     key_hash = hashlib.md5(key.encode("utf-8")).hexdigest()[:10]
     base_root = _resolve_cache_root(getattr(args, "cache_root", None))
@@ -334,19 +544,28 @@ def _write_cache_batchwise(split_name: str, loader: DataLoader, cache_root: str)
     """Persist one full epoch of a loader into batch-wise NPZ files."""
     split_dir = os.path.join(cache_root, split_name)
     os.makedirs(split_dir, exist_ok=True)
-    write_loader = DataLoader(loader.dataset, batch_size=loader.batch_size, shuffle=False, num_workers=0, pin_memory=True)
     count = 0
-    for batch_idx, batch in enumerate(write_loader):
-        spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, _ = batch
-        np.savez(
-            os.path.join(split_dir, f"batch_{batch_idx}.npz"),
-            spec=spec_b.numpy(),
-            forcings=forc_b.numpy(),
-            bathy=bathy_b.numpy(),
-            label=spec_label_b.numpy(),
-            mask=mask_b.numpy(),
-            sparse=sparse_b.numpy(),
-        )
+    for batch_idx, batch in enumerate(loader):
+        if len(batch) == 7:
+            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, _ = batch
+            region_b = None
+        else:
+            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, region_b, _ = batch
+        save_kwargs = {
+            "spec": spec_b.numpy(),
+            "forcings": forc_b.numpy(),
+            "bathy": bathy_b.numpy(),
+            "label": spec_label_b.numpy(),
+            "mask": mask_b.numpy(),
+            "sparse": sparse_b.numpy(),
+        }
+        if region_b is not None:
+            if torch.is_tensor(region_b):
+                region_arr = region_b.cpu().numpy()
+            else:
+                region_arr = np.asarray(region_b, dtype=np.int64)
+            save_kwargs["region"] = region_arr
+        np.savez(os.path.join(split_dir, f"batch_{batch_idx}.npz"), **save_kwargs)
         count += 1
     return count
 
@@ -358,10 +577,20 @@ def maybe_prepare_cache(args, train_loader, val_loader):
     val_meta = os.path.join(cache_root, "val", "meta.json")
 
     def build_meta(ds_obj, split_dir, num_batches: int):
+        has_region = hasattr(ds_obj, "region_names")
+        region_lons = {}
+        region_lats = {}
+        if has_region:
+            region_lons = {name: np.asarray(getattr(ds_obj, "region_lon_map", {}).get(name, []), dtype=float).tolist() for name in getattr(ds_obj, "region_names", [])}
+            region_lats = {name: np.asarray(getattr(ds_obj, "region_lat_map", {}).get(name, []), dtype=float).tolist() for name in getattr(ds_obj, "region_names", [])}
         meta = {
             "spec_lon": np.asarray(getattr(ds_obj, "spec_lon", []), dtype=float).tolist(),
             "spec_lat": np.asarray(getattr(ds_obj, "spec_lat", []), dtype=float).tolist(),
             "num_batches": num_batches,
+            "has_region": has_region,
+            "region_names": getattr(ds_obj, "region_names", []) if has_region else [],
+            "region_lons": region_lons,
+            "region_lats": region_lats,
         }
         with open(os.path.join(split_dir, "meta.json"), "w") as f:
             json.dump(meta, f)

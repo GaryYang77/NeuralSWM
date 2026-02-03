@@ -4,28 +4,31 @@
 # Usage: bash scripts/run_train_from_source.sh [options]
 
 # Default configuration (edit as needed)
-SPECTRUM_DIR="../WaveDataProcess/data/SouthIndianOceanSpec_clipped/wave_spectrum_nc_2022"
+SPECTRUM_DIR="../WaveDataProcess/data/SouthChinaSea/wave_spectrum_nc_2022"
 WAVE_NC="../WaveDataProcess/data/ERA5_2022_wave_global.nc"
 WIND_NC="../WaveDataProcess/data/ERA5_2022_wind_global.nc"
 START_DATE="2022-01-01 00:00:00"
 END_DATE="2022-12-31 23:00:00"
-CONFIG_FILE="./model_configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
-SAVE_DIR="../saved_models/use_SIO/model_mlpParam_c5_sdnEmb2_NNTend"
+CONFIG_FILE="./model_configs/model_unetParam_c5.gin"
+SAVE_DIR="../saved_models/case_c9"
+#SAVE_DIR="../saved_models/use_SCS_FullYear/input_norm/model_mlpParam_c5_sdnEmb2_NNTend"
 
 DEVICE="cuda:0"
 LEAD_TIME=3
 BATCH_SIZE=8
-EPOCHS=50
+EPOCHS=200
 LEARNING_RATE=5e-4
-PATIENCE=10
+PATIENCE=40
 TRAIN_SPLIT_RATIO=0.9
 NUM_WORKERS=8
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_train_norm_stats.json"
 SPARSE_MASK_PATH=""
-SPEC_NORM_PATH="E:/GaryYang77/DataCollectionAndPreprocess/normalization_params/freq_wise_norm_SouthChinaSea.nc"  # per-frequency spectrum normalization NetCDF (freq_mean/freq_std)
+SPEC_NORM_PATH="../WaveDataProcess/normalization_params/freq_wise_norm_SouthChinaSea_2022.nc"  # per-frequency spectrum normalization NetCDF (freq_mean/freq_std)
 CHECKPOINT=""
 CACHE_ROOT=""  # leave empty to use default: <repo parent>/cache_from_source
+#INPUT_NORM_PATH="../input_norm/model_mlpParam_c5_sdnEmb2_NNTend_SCS_FY.json"
+#INPUT_NORM_PATH="../input_norm/model_unetParam_c5_norm.json"
 INPUT_NORM_PATH=""
 
 # Freeze options
@@ -33,7 +36,7 @@ FREEZE_CLASSES=""   # e.g. NeuralThetaTendency,NeuralKTendency
 FREEZE_ATTR=""       # optional; empty to freeze whole module
 
 # Reproducibility
-SEED=42
+SEED=16
 DETERMINISTIC=false
 
 # Compilation
