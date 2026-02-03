@@ -754,6 +754,125 @@ class UNetParameterization(nn.Module):
 
 
 @gin.register
+class SamplingUNetParameterization(UNetParameterization):
+    """
+    UNet parameterization with sampling and intra-batch blocking for memory efficiency.
+    """
+
+    def __init__(
+        self,
+        spectra_entransform: transforms.BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: transforms.BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: mappers.BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: mappers.BaseSpatialMapper = gin.REQUIRED,
+        feature_generators: Dict[str, embeddings.BaseFeatureGenerator] = gin.REQUIRED,
+        unet: UNet = gin.REQUIRED,
+        spec_shape: tuple = (24, 30),
+        norm_feature: Optional[List[str]] = None,
+        norm_mode: str = "minmax",
+        sample_ratio: Optional[float] = gin.REQUIRED,
+        min_samples: Optional[int] = gin.REQUIRED,
+        num_intra_batch_block: Optional[int] = None,
+        **kwargs,
+    ):
+        super().__init__(
+            spectra_entransform=spectra_entransform,
+            spectra_detransform=spectra_detransform,
+            spectra_mapper=spectra_mapper,
+            spatial_mapper=spatial_mapper,
+            feature_generators=feature_generators,
+            unet=unet,
+            spec_shape=spec_shape,
+            norm_feature=norm_feature,
+            norm_mode=norm_mode,
+        )
+        self.sample_ratio = sample_ratio if sample_ratio is not None else 0.2
+        self.min_samples = min_samples if min_samples is not None else 1
+        self.num_intra_batch_block = num_intra_batch_block
+
+    def _run_unet_blocked(self, inputs: torch.Tensor) -> torch.Tensor:
+        if self.num_intra_batch_block is None or self.num_intra_batch_block <= 1:
+            return self.unet(inputs)
+        n_points = inputs.shape[0]
+        blocks = int(self.num_intra_batch_block)
+        block_size = (n_points + blocks - 1) // blocks
+        outputs = []
+        for start in range(0, n_points, block_size):
+            end = min(start + block_size, n_points)
+            outputs.append(self.unet(inputs[start:end]))
+        return torch.cat(outputs, dim=0)
+
+    def forward(
+        self,
+        spectra: wavetypings.FieldSpectra,
+        environdata: Optional[wavetypings.EnvironmentDataDict] = None,
+        metadata: Optional[wavetypings.MetadataDict] = None,
+        mask: Optional[wavetypings.ValidMask] = None,
+    ) -> wavetypings.StotSpectra:
+        spectra_masked = self.spectra_entransform(spectra, mask=mask)
+
+        b, h, w, d, f = spectra_masked.shape
+        num_spatial_points = b * h * w
+
+        spectra_points = spectra_masked.reshape(num_spatial_points, 1, d, f)
+
+        input_channels = [spectra_points]
+        for key, generator in self.feature_generators.items():
+            feature_map = generator(spectra_points, environdata, metadata, num_spatial_points)
+            input_channels.append(feature_map)
+
+        unet_input = torch.cat(input_channels, dim=1)
+
+        input_norm = None if environdata is None else environdata.get("input_norm")
+        unet_input = self._apply_input_norm(unet_input, input_norm)
+
+        if mask is None:
+            valid_mask = torch.ones(num_spatial_points, device=unet_input.device, dtype=torch.bool)
+        else:
+            mask_flat = mask.view(-1)
+            valid_mask = mask_flat > 0
+
+        valid_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(1)
+        n_valid = valid_idx.numel()
+        if n_valid == 0:
+            stot = torch.zeros((b, h, w, d, f), device=spectra.device, dtype=spectra.dtype)
+            stot_final = self.spectra_detransform(stot, mask=mask)
+            return stot_final * 0.001
+
+        n_sample = max(int(n_valid * self.sample_ratio), self.min_samples)
+        n_sample = min(n_sample, n_valid)
+
+        stot_full = torch.zeros(
+            (num_spatial_points, 1, d, f),
+            device=unet_input.device,
+            dtype=unet_input.dtype,
+        )
+
+        if n_sample == n_valid:
+            stot_full[valid_idx] = self._run_unet_blocked(unet_input[valid_idx])
+        else:
+            perm = torch.randperm(n_valid, device=valid_idx.device)
+            sample_idx = valid_idx[perm[:n_sample]]
+            rest_idx = valid_idx[perm[n_sample:]]
+
+            stot_sample = self._run_unet_blocked(unet_input[sample_idx])
+
+            stot_rest = None
+            if rest_idx.numel() > 0:
+                with torch.no_grad():
+                    stot_rest = self._run_unet_blocked(unet_input[rest_idx])
+
+            stot_full[sample_idx] = stot_sample
+            if stot_rest is not None:
+                stot_full[rest_idx] = stot_rest
+
+        stot = stot_full.reshape(b, h, w, d, f)
+        stot_final = self.spectra_detransform(stot, mask=mask)
+
+        return stot_final * 0.001
+
+
+@gin.register
 class BoostingUNetParameterization(nn.Module):
     """双分支U-Net：主干做全谱，风分支专注高频残差。"""
 

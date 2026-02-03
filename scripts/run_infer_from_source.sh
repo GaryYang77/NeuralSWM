@@ -4,28 +4,29 @@
 # Usage: bash scripts/run_infer_from_source.sh [options]
 
 # Defaults (adjust to your environment)
-SPECTRUM_DIR="./data_window/SouthChinaSea/wave_spectrum_nc_2022"
-WAVE_NC="../DataCollectionAndPreprocess/nc_source_data/global/ERA5_2022_wave_global.nc"
-WIND_NC="../DataCollectionAndPreprocess/nc_source_data/global/ERA5_2022_wind_global.nc"
-START_DATE='2022-01-03 00:00:00'
-END_DATE='2022-01-07 23:00:00'
+SPECTRUM_DIR="../WaveDataProcess/data/Global_clipped2/wave_spectrum_nc_2022"
+WAVE_NC="../WaveDataProcess/data/ERA5_2023_wave_global.nc"
+WIND_NC="../WaveDataProcess/data/ERA5_2023_wind_global.nc"
+START_DATE='2023-01-01 00:00:00'
+END_DATE='2023-12-31 23:00:00'
 
-MODEL_PATH=""
-CONFIG_FILE="./model_configs/model_mlp.gin"
-RESULTS_DIR="./legacy/test_results/inference_window"
+MODEL_PATH="../saved_models/case_c9_allRegions/best_model.pth"
+CONFIG_FILE="./model_configs/model_unetParam_c5_sampling.gin"
+RESULTS_DIR=""
+POSTFIX="_0203_global"
 
 BATCH_SIZE=1
-LEAD_TIME=4
-DEVICE="cuda:0"
-COMPILE=false
+LEAD_TIME=240
+DEVICE="cuda:4"
+COMPILE=true
 SAVE_SAMPLE_NC=true
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_validate_norm_stats.json"
 INPUT_NORM_PATH=""
 
-SAMPLE_INDICES="0:10:1"
-VIZ_SAMPLES="0,1,2"
-SAVE_SPECTRA_SAMPLES="0"
+SAMPLE_INDICES="0:8496:120"
+VIZ_SAMPLES="0:355:75"
+SAVE_SPECTRA_SAMPLES=""
 
 # Parse CLI args
 while [[ $# -gt 0 ]]; do
@@ -38,6 +39,7 @@ while [[ $# -gt 0 ]]; do
     --model-path) MODEL_PATH="$2"; shift 2 ;;
     --config-file) CONFIG_FILE="$2"; shift 2 ;;
     --results-dir) RESULTS_DIR="$2"; shift 2 ;;
+    --postfix) POSTFIX="$2"; shift 2 ;;
     --batch-size) BATCH_SIZE="$2"; shift 2 ;;
     --lead-time) LEAD_TIME="$2"; shift 2 ;;
     --device) DEVICE="$2"; shift 2 ;;
@@ -65,8 +67,9 @@ while [[ $# -gt 0 ]]; do
       echo "Optional options:"
       echo "  --model-path PATH         Trained model .pth"
       echo "  --batch-size N            Default: 1"
-      echo "  --lead-time N             Default: 48"
+      echo "  --lead-time N             Default: 240"
       echo "  --device DEVICE           cuda:0 | cpu"
+      echo "  --postfix NAME            results dir postfix (default: default)"
       echo "  --sample-indices INDICES  'start:end:step' or 'i,j,k'"
       echo "  --viz-samples INDICES     indices for viz"
       echo "  --save-spectra-samples INDICES indices to save spectra"
@@ -82,8 +85,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Required checks
-if [[ -z "$SPECTRUM_DIR" || -z "$WAVE_NC" || -z "$WIND_NC" || -z "$START_DATE" || -z "$END_DATE" || -z "$CONFIG_FILE" || -z "$RESULTS_DIR" ]]; then
+if [[ -z "$SPECTRUM_DIR" || -z "$WAVE_NC" || -z "$WIND_NC" || -z "$START_DATE" || -z "$END_DATE" || -z "$CONFIG_FILE" ]]; then
   echo "Error: missing required arguments"; echo "Use --help"; exit 1
+fi
+
+# Derive results dir if not provided
+if [[ -z "$RESULTS_DIR" ]]; then
+  CFG_BASE=$(basename "$CONFIG_FILE")
+  MODEL_CFG_NAME="${CFG_BASE%.*}"
+  RESULTS_DIR="infer_results/${MODEL_CFG_NAME}${POSTFIX}/inference_window"
 fi
 
 # Build command
