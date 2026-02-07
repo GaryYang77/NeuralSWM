@@ -9,25 +9,26 @@
 set -euo pipefail
 
 # --- User inputs ---
-MODEL_PATH="./saved_models/model_mlpParam_c5_sdnEmb2_NNTend/test_1e-3stot/best_model_180.pth"
-CONFIG_FILE="model_configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
-POSTFIX="testA"
-DEVICE="cuda:0"
+MODEL_PATH="../saved_models/case_c9/best_model.pth"
+CONFIG_FILE="model_configs/model_unetParam_c5.gin"
+POSTFIX="_allRegions"
+INPUT_NORM_PATH=""
+DEVICE="cuda:2"
+OUTPUT_PARAMS=""
 
 # --- Optional settings ---
 YEAR=${YEAR:-2023}
 LEAD_TIME=${LEAD_TIME:-240}
 BATCH_SIZE=${BATCH_SIZE:-1}
-COMPILE=${COMPILE:-false}
+COMPILE=${COMPILE:-true}
 RESCALE_FORCINGS=${RESCALE_FORCINGS:-false}
-SAVE_SAMPLE_NC=${SAVE_SAMPLE_NC:-false}
-SAMPLE_INDICES=${SAMPLE_INDICES:-"0:8496:24"}
-VIZ_SAMPLES=${VIZ_SAMPLES:-"0:355:15"}
+SAVE_SAMPLE_NC=${SAVE_SAMPLE_NC:-true}
+SAMPLE_INDICES=${SAMPLE_INDICES:-"0:8496:120"}
+VIZ_SAMPLES=${VIZ_SAMPLES:-"0:355:75"}
 SAVE_SPECTRA_SAMPLES=${SAVE_SPECTRA_SAMPLES:-""}
 START_DATE=${START_DATE:-"${YEAR}-01-01 00:00:00"}
 END_DATE=${END_DATE:-"${YEAR}-12-31 23:00:00"}
 NORM_STATS_PATH=${NORM_STATS_PATH:-"./data/data_validate_norm_stats.json"}
-INPUT_NORM_PATH=${INPUT_NORM_PATH:-""}
 
 if [[ -z "$MODEL_PATH" || -z "$CONFIG_FILE" ]]; then
   echo "Error: please set MODEL_PATH and CONFIG_FILE (env or inline)."
@@ -36,8 +37,8 @@ if [[ -z "$MODEL_PATH" || -z "$CONFIG_FILE" ]]; then
 fi
 
 # --- Region definitions ---
-WAVE_NC="../DataCollectionAndPreprocess/nc_source_data/global/ERA5_2023_wave_global.nc"
-WIND_NC="../DataCollectionAndPreprocess/nc_source_data/global/ERA5_2023_wind_global.nc"
+WAVE_NC="../WaveDataProcess/data/ERA5_2023_wave_global.nc"
+WIND_NC="../WaveDataProcess/data/ERA5_2023_wind_global.nc"
 
 declare -A REGION_DIRS
 REGION_DIRS[SouthChinaSea]="../WaveDataProcess/data/SouthChinaSea/wave_spectrum_nc_${YEAR}"
@@ -73,6 +74,7 @@ run_region() {
   CMD+=" --lead-time $LEAD_TIME"
   CMD+=" --device $DEVICE"
   CMD+=" --norm-stats-path \"$NORM_STATS_PATH\""
+  if [[ -n "$OUTPUT_PARAMS" ]]; then CMD+=" --output-params \"$OUTPUT_PARAMS\""; fi
   if [[ -n "$INPUT_NORM_PATH" ]]; then CMD+=" --input-norm-path \"$INPUT_NORM_PATH\""; fi
   CMD+=" --sample-indices \"$SAMPLE_INDICES\""
   if [[ -n "$VIZ_SAMPLES" ]]; then CMD+=" --viz-samples \"$VIZ_SAMPLES\""; fi

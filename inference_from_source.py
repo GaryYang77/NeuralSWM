@@ -24,7 +24,7 @@ import json
 from utils.norm_utils import load_input_norm
 
 from neuralwave import NeuralWave
-from utils.utils import calculate_wave_parameters
+from utils.utils import calculate_wave_parameters, calculate_stokes_drift_vector
 from visualization import (create_comprehensive_visualization_from_params, 
                            create_overall_visualizations)
 from dataloader_source import create_infer_dataloader
@@ -88,14 +88,20 @@ def save_results_and_visualize(
     model_path: str,
     save_sample_results: bool = False,
     create_viz_for_samples: Optional[List[int]] = None,
+    output_params: Optional[set[str]] = None,
 ):
     """保存积分参数、聚合指标并触发所有可视化"""
     logger.info("Saving integral parameters and calculating metrics...")
     
     # 合并所有批次的数据
     all_indices = []  # 对应数据集中 sample 的原始索引（与 arrays 第 0 维对齐）
-    all_pred_params = {'swh': [], 'mwd': [], 'mwp': []}
-    all_label_params = {'swh': [], 'mwd': [], 'mwp': []}
+    base_params = ['swh', 'mwd', 'mwp']
+    if params_list:
+        for key in params_list[0]['predictions'].keys():
+            if key not in base_params:
+                base_params.append(key)
+    all_pred_params = {k: [] for k in base_params}
+    all_label_params = {k: [] for k in base_params}
     all_masks = []
     all_actual_times = []
     all_forcings = []
@@ -103,9 +109,11 @@ def save_results_and_visualize(
 
     for batch_params in params_list:
         all_indices.extend(batch_params['indices'])
-        for param in ['swh', 'mwd', 'mwp']:
-            all_pred_params[param].append(batch_params['predictions'][param])
-            all_label_params[param].append(batch_params['labels'][param])
+        for param in base_params:
+            if param in batch_params['predictions']:
+                all_pred_params[param].append(batch_params['predictions'][param])
+            if param in batch_params['labels']:
+                all_label_params[param].append(batch_params['labels'][param])
         all_masks.append(batch_params['mask'])
         all_actual_times.append(batch_params['actual_times'])
         all_forcings.append(batch_params['forcings'])
@@ -113,9 +121,11 @@ def save_results_and_visualize(
         if 'stability' in batch_params:
             all_stability.append(batch_params['stability'])
 
-    for param in ['swh', 'mwd', 'mwp']:
-        all_pred_params[param] = np.concatenate(all_pred_params[param], axis=0)
-        all_label_params[param] = np.concatenate(all_label_params[param], axis=0)
+    for param in base_params:
+        if all_pred_params.get(param):
+            all_pred_params[param] = np.concatenate(all_pred_params[param], axis=0)
+        if all_label_params.get(param):
+            all_label_params[param] = np.concatenate(all_label_params[param], axis=0)
     all_masks = np.concatenate(all_masks, axis=0)
     all_actual_times = np.concatenate(all_actual_times, axis=0)
     all_forcings = np.concatenate(all_forcings, axis=0)  # 合并强迫场数据
@@ -156,16 +166,13 @@ def save_results_and_visualize(
     def _filter_first_axis(arr):
         return arr[sample_valid_mask]
 
-    all_pred_params_filtered = {
-        'swh': _filter_first_axis(all_pred_params['swh']),
-        'mwd': _filter_first_axis(all_pred_params['mwd']),
-        'mwp': _filter_first_axis(all_pred_params['mwp'])
-    }
-    all_label_params_filtered = {
-        'swh': _filter_first_axis(all_label_params['swh']),
-        'mwd': _filter_first_axis(all_label_params['mwd']),
-        'mwp': _filter_first_axis(all_label_params['mwp'])
-    }
+    all_pred_params_filtered = {}
+    all_label_params_filtered = {}
+    for param in base_params:
+        if param in all_pred_params:
+            all_pred_params_filtered[param] = _filter_first_axis(all_pred_params[param])
+        if param in all_label_params:
+            all_label_params_filtered[param] = _filter_first_axis(all_label_params[param])
     all_masks_filtered = _filter_first_axis(all_masks)
     all_actual_times_filtered = _filter_first_axis(all_actual_times)
     # 规范化 actual_time 形状与类型：确保为二维 [sample, time_step]，并转换为 datetime64
@@ -183,9 +190,17 @@ def save_results_and_visualize(
     # 创建 xarray Dataset（仅保存稳定样本，避免 NaN 导致后续问题）
     coords = {'sample': filtered_indices, 'time_step': range(lead_time), 'lon': ds_info['lon'], 'lat': ds_info['lat']}
     data_vars = {}
-    for param in ['swh', 'mwd', 'mwp']:
-        data_vars[f'{param}_pred'] = (('sample', 'time_step', 'lon', 'lat'), all_pred_params_filtered[param])
-        data_vars[f'{param}_true'] = (('sample', 'time_step', 'lon', 'lat'), all_label_params_filtered[param])
+    resolved_output = _resolve_output_params(output_params)
+    if resolved_output is None:
+        params_to_save = list(all_pred_params_filtered.keys())
+    else:
+        params_to_save = [p for p in resolved_output if p in all_pred_params_filtered]
+
+    for param in params_to_save:
+        if param in all_pred_params_filtered:
+            data_vars[f'{param}_pred'] = (('sample', 'time_step', 'lon', 'lat'), all_pred_params_filtered[param])
+        if param in all_label_params_filtered:
+            data_vars[f'{param}_true'] = (('sample', 'time_step', 'lon', 'lat'), all_label_params_filtered[param])
     data_vars['mask'] = (('sample', 'lon', 'lat'), all_masks_filtered.squeeze(-1))
     data_vars['actual_time'] = (('sample', 'time_step'), all_actual_times_filtered)
 
@@ -466,11 +481,13 @@ def run_inference(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     input_norm_path: Optional[str] = None,
+    output_params: Optional[set[str] | str] = None,
 ):
     """迁移后的主入口：统一使用新的 dataloader 进行推理。"""
     if not (spectrum_dir and wave_nc and wind_nc and start_date and end_date):
         raise ValueError("Please provide spectrum_dir, wave_nc, wind_nc, start_date, end_date for new loader inference.")
 
+    output_params_set = _parse_output_params(output_params)
     return run_inference_with_loader(
         spectrum_dir=spectrum_dir,
         wave_nc=wave_nc,
@@ -491,6 +508,7 @@ def run_inference(
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
         input_norm_path=input_norm_path,
+        output_params=output_params_set,
     )
 
 
@@ -514,6 +532,7 @@ def run_inference_with_loader(
     rescale_forcings: bool = True,
     norm_stats_path: str = "./data/data_validate_norm_stats.json",
     input_norm_path: Optional[str] = None,
+    output_params: Optional[set[str]] = None,
 ):
     """使用新的 dataloader_window 进行推理，保持原有逻辑与可视化。"""
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
@@ -569,6 +588,9 @@ def run_inference_with_loader(
             logger.warning(f"Input normalization file not found: {input_norm_path}; proceeding without input_norm")
 
     integral_params_list = []
+    resolved_output = _resolve_output_params(output_params)
+    compute_stokes = (resolved_output is None) or ('stokes_u' in resolved_output) or ('stokes_v' in resolved_output)
+
     pbar = tqdm(infer_loader, desc="Inference Batches")
     for b_idx, batch in enumerate(pbar):
         spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs = batch
@@ -592,12 +614,24 @@ def run_inference_with_loader(
                 input_norm=input_norm,
             )
 
-        pred_params = calculate_wave_parameters(
-            spec_output_rollout.detach().cpu().numpy(), ds_info['freq'], ds_info['theta']
-        )
-        label_params = calculate_wave_parameters(
-            spec_label.detach().cpu().numpy(), ds_info['freq'], ds_info['theta']
-        )
+        spec_output_np = spec_output_rollout.detach().cpu().numpy()
+        spec_label_np = spec_label.detach().cpu().numpy()
+
+        pred_params = calculate_wave_parameters(spec_output_np, ds_info['freq'], ds_info['theta'])
+        label_params = calculate_wave_parameters(spec_label_np, ds_info['freq'], ds_info['theta'])
+
+        if compute_stokes:
+            bathy_np = bathy.detach().cpu().numpy()
+            if bathy_np.ndim == 5:
+                depth_np = bathy_np[..., 0]
+            else:
+                depth_np = bathy_np
+            stokes_pred = calculate_stokes_drift_vector(spec_output_np, ds_info['freq'], ds_info['theta'], depth_np, use_dask=False)
+            stokes_label = calculate_stokes_drift_vector(spec_label_np, ds_info['freq'], ds_info['theta'], depth_np, use_dask=False)
+            pred_params['stokes_u'] = stokes_pred['u_st']
+            pred_params['stokes_v'] = stokes_pred['v_st']
+            label_params['stokes_u'] = stokes_label['u_st']
+            label_params['stokes_v'] = stokes_label['v_st']
 
         # 计算并显示批次RMSE（与 inference.py 一致的格式）
         mask_np = mask.squeeze(1).detach().cpu().numpy()
@@ -668,6 +702,7 @@ def run_inference_with_loader(
         model_path=model_path,
         save_sample_results=save_sample_results,
         create_viz_for_samples=create_viz_for_samples,
+        output_params=output_params,
     )
 
     logger.info("Inference (new dataloader) finished successfully!")
@@ -690,6 +725,7 @@ def parse_args():
     parser.add_argument('--rescale-forcings', action='store_true')
     parser.add_argument('--norm-stats-path', type=str, default="./data/data_validate_norm_stats.json")
     parser.add_argument('--input-norm-path', type=str, default=None)
+    parser.add_argument('--output-params', type=str, default=None, help="Params to save, e.g. 'swh,mwd,stokes' or '{""mwp"", ""mwd"", ""stokes""}'")
     return parser.parse_args()
 
 def parse_sample_indices(indices_str: str, max_samples: int) -> List[int]:
@@ -707,6 +743,43 @@ def parse_sample_indices(indices_str: str, max_samples: int) -> List[int]:
     else:
         # Format: comma-separated list
         return [int(x.strip()) for x in indices_str.split(',')]
+
+def _parse_output_params(output_params: Optional[set[str] | str]) -> Optional[set[str]]:
+    if output_params is None:
+        return None
+    if isinstance(output_params, set):
+        return {str(p).strip().lower() for p in output_params}
+    if isinstance(output_params, (list, tuple)):
+        return {str(p).strip().lower() for p in output_params}
+    s = str(output_params).strip()
+    if not s or s.lower() in ("all", "*"):
+        return None
+    try:
+        import ast
+        if s[0] in "{[()":
+            val = ast.literal_eval(s)
+            if isinstance(val, (set, list, tuple)):
+                return {str(p).strip().lower() for p in val}
+            return {str(val).strip().lower()}
+    except Exception:
+        pass
+    parts = [p.strip() for p in s.replace(';', ',').split(',') if p.strip()]
+    return {p.lower() for p in parts} if parts else None
+
+def _resolve_output_params(output_params: Optional[set[str]]) -> Optional[set[str]]:
+    if output_params is None:
+        return None
+    resolved = set()
+    for p in output_params:
+        if p in {'stokes', 'stokes_drift', 'stokes_drift_vector'}:
+            resolved.update({'stokes_u', 'stokes_v'})
+        elif p in {'u_st', 'stokes_u'}:
+            resolved.add('stokes_u')
+        elif p in {'v_st', 'stokes_v'}:
+            resolved.add('stokes_v')
+        else:
+            resolved.add(p)
+    return resolved
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Neural Wave Inference From Source Data')
@@ -734,6 +807,7 @@ if __name__ == '__main__':
     parser.add_argument('--sample-indices', type=str, default=None, help="Indices format 'start:end:step' or 'i,j,k'")
     parser.add_argument('--viz-samples', type=str, default=None, help='Samples for detailed visualizations')
     parser.add_argument('--save-spectra-samples', type=str, default=None, help='Samples to save full spectra NetCDF')
+    parser.add_argument('--output-params', type=str, default=None, help="Params to save, e.g. 'swh,mwd,stokes' or '{""mwp"", ""mwd"", ""stokes""}'")
 
     args = parser.parse_args()
 
@@ -759,6 +833,7 @@ if __name__ == '__main__':
         rescale_forcings=args.rescale_forcings,
         norm_stats_path=args.norm_stats_path,
         input_norm_path=args.input_norm_path,
+        output_params=args.output_params,
         spectrum_dir=args.spectrum_dir,
         wave_nc=args.wave_nc,
         wind_nc=args.wind_nc,
