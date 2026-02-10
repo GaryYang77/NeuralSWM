@@ -5,13 +5,13 @@
 
 # Default configuration
 DATA_PATH="./data/E2EWaveDataset_validate.nc"
-CONFIG_FILE="./model_configs/model_cnnfusion.gin"
-MODEL_PATH="./saved_models/model_cnnfusion/best_model.pth"
-RESULTS_DIR="./infer_results/model_cnnfusion"
+CONFIG_FILE="./model_configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
+MODEL_PATH="./saved_models/model_mlpParam_c5_sdnEmb2_NNTend/stage_whole/best_model_49.pth"
+RESULTS_DIR="./infer_results/model_mlpParam_c5_sdnEmb2_NNTend_whole_49"
 
 BATCH_SIZE=8
 LEAD_TIME=48
-DEVICE="cuda:1"
+DEVICE="cuda:3"
 COMPILE=True
 
 SAMPLE_INDICES=""
@@ -177,6 +177,10 @@ fi
 
 if [[ ! -z "$SAVE_SPECTRA_SAMPLES" ]]; then
     CMD="$CMD --save-spectra-samples \"$SAVE_SPECTRA_SAMPLES\""
+fi
+
+if [[ "$SAVE_SAMPLE_NC" == true ]]; then
+    CMD="$CMD --save-sample-nc $SAVE_SAMPLE_NC"
 fi
 
 if [[ "$NO_COMPILE" == true ]]; then

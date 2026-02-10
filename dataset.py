@@ -19,12 +19,32 @@ class WaveSequenceDataset(Dataset):
     """
     自定义PyTorch数据集，按需从磁盘上的NetCDF文件懒加载数据。
     """
-    def __init__(self, processed_data_path, indices, lead_time, rescale_forcings=True, norm_stats_path="./data/data_validate_norm_stats.json"):
+    def __init__(self, processed_data_path, indices, lead_time, rescale_forcings=True, 
+                 norm_stats_path="./data/data_validate_norm_stats.json", sparse_mask_path=None):
+        """
+        初始化数据集
+        
+        参数:
+            processed_data_path: 处理后的数据文件路径
+            indices: 数据索引列表
+            lead_time: 预测的时间步长
+            rescale_forcings: 是否对强迫场进行缩放
+            norm_stats_path: 归一化统计信息路径
+            sparse_mask_path: 稀疏mask文件路径（可选）。如果提供，将额外返回sparse_mask用于训练采样控制。
+                            如果为None，则sparse_mask将等同于mask（陆地mask）。
+        """
         super().__init__()
         self.processed_data_path = processed_data_path
         self.indices = indices
         self.lead_time = lead_time
         self.rescale_forcings = rescale_forcings
+        self.sparse_mask_path = sparse_mask_path
+        
+        # 打印sparse mask使用信息
+        if sparse_mask_path is not None:
+            print(f"Dataset will use sparse mask from: {sparse_mask_path}")
+        else:
+            print(f"Dataset will use land mask as sparse mask (no sparsity)")
         
         # 加载归一化统计信息（如果需要反归一化）
         self.norm_factors = None
@@ -75,32 +95,62 @@ class WaveSequenceDataset(Dataset):
             # t1 到 t_leadtime 的谱作为标签
             spec_label = ds['wave_spectrum'].isel(batch=slice(start_idx + 1, start_idx + 1 + self.lead_time)).values
             
-            # 使用t0时刻的mask
+            # 使用t0时刻的mask（陆地/海洋mask）
             mask = ds['mask'].isel(batch=start_idx).values
             
-            # 增加一个假的leadtime维度以保持一致性
-            spec_input = np.expand_dims(spec_input, axis=0) # [1, W, H, D, F]
-            mask = np.expand_dims(mask, axis=0) # [1, W, H, 1]
-            
-            return (
-                torch.from_numpy(spec_input).float(),
-                torch.from_numpy(forcings).float(),
-                torch.from_numpy(bathy).float(),
-                torch.from_numpy(spec_label).float(),
-                torch.from_numpy(mask).bool()
-            )
+        # 读取sparse_mask（如果提供了sparse_mask_path）
+        if self.sparse_mask_path is not None:
+            with xr.open_dataset(self.sparse_mask_path) as sparse_ds:
+                sparse_mask = sparse_ds['sparse_mask'].isel(batch=start_idx).values
+        else:
+            # 如果没有提供sparse_mask_path，使用mask作为sparse_mask
+            sparse_mask = mask.copy()
+        
+        # 增加一个假的leadtime维度以保持一致性
+        spec_input = np.expand_dims(spec_input, axis=0) # [1, W, H, D, F]
+        mask = np.expand_dims(mask, axis=0) # [1, W, H, 1]
+        sparse_mask = np.expand_dims(sparse_mask, axis=0) # [1, W, H, 1]
+        
+        return (
+            torch.from_numpy(spec_input).float(),
+            torch.from_numpy(forcings).float(),
+            torch.from_numpy(bathy).float(),
+            torch.from_numpy(spec_label).float(),
+            torch.from_numpy(mask).bool(),
+            torch.from_numpy(sparse_mask).bool()  # 新增：返回sparse_mask
+        )
 
 class WaveSequenceMemmapDataset(Dataset):
     """
     使用内存映射(memory mapping)从.npy文件高效读取数据。
     首先需要利用nc2npy.py将nc文件转换成.npy格式。
     """
-    def __init__(self, npy_data_dir, indices, lead_time, rescale_forcings=True, norm_stats_path="data_validate_norm_stats.json"):
+    def __init__(self, npy_data_dir, indices, lead_time, rescale_forcings=True, 
+                 norm_stats_path="data_validate_norm_stats.json", sparse_mask_path=None):
+        """
+        初始化数据集
+        
+        参数:
+            npy_data_dir: npy数据文件目录
+            indices: 数据索引列表
+            lead_time: 预测的时间步长
+            rescale_forcings: 是否对强迫场进行缩放
+            norm_stats_path: 归一化统计信息路径
+            sparse_mask_path: 稀疏mask文件路径（可选）。如果提供，将额外返回sparse_mask用于训练采样控制。
+                            如果为None，则sparse_mask将等同于mask（陆地mask）。
+        """
         super().__init__()
         self.npy_data_dir = npy_data_dir
         self.indices = indices
         self.lead_time = lead_time
         self.rescale_forcings = rescale_forcings
+        self.sparse_mask_path = sparse_mask_path
+        
+        # 打印sparse mask使用信息
+        if sparse_mask_path is not None:
+            print(f"Dataset will use sparse mask from: {sparse_mask_path}")
+        else:
+            print(f"Dataset will use land mask as sparse mask (no sparsity)")
         
         # 加载归一化统计信息（如果需要反归一化）
         self.norm_factors = None
@@ -139,7 +189,17 @@ class WaveSequenceMemmapDataset(Dataset):
         forcings = self.forcings_data[start_idx : start_idx + self.lead_time]
         bathy = self.bathy_data[start_idx : start_idx + self.lead_time]
         spec_label = self.spec_data[start_idx + 1 : start_idx + 1 + self.lead_time]
+        
+        # 使用原始mask（陆地/海洋mask）
         mask = self.mask_data[start_idx]
+        
+        # 读取sparse_mask（如果提供了sparse_mask_path）
+        if self.sparse_mask_path is not None:
+            with xr.open_dataset(self.sparse_mask_path) as sparse_ds:
+                sparse_mask = sparse_ds['sparse_mask'].isel(batch=start_idx).values
+        else:
+            # 如果没有提供sparse_mask_path，使用mask作为sparse_mask
+            sparse_mask = mask.copy()
 
         # 如果需要反归一化强迫场数据
         if not self.rescale_forcings:
@@ -148,6 +208,7 @@ class WaveSequenceMemmapDataset(Dataset):
         # 增加一个假的leadtime维度以保持一致性
         spec_input = np.expand_dims(spec_input, axis=0)
         mask = np.expand_dims(mask, axis=0)
+        sparse_mask = np.expand_dims(sparse_mask, axis=0)
         
         # 将 numpy 数组转换为 torch 张量。
         # 注意：这里会发生一次内存拷贝，从 numpy 数组 (可能在 OS 缓存中) 拷贝到 PyTorch 张量。
@@ -157,7 +218,8 @@ class WaveSequenceMemmapDataset(Dataset):
             torch.from_numpy(forcings.copy()).float(),
             torch.from_numpy(bathy.copy()).float(),
             torch.from_numpy(spec_label.copy()).float(),
-            torch.from_numpy(mask.copy()).bool()
+            torch.from_numpy(mask.copy()).bool(),
+            torch.from_numpy(sparse_mask.copy()).bool()  # 新增：返回sparse_mask
         )
 
 if __name__ == "__main__":
@@ -169,7 +231,7 @@ if __name__ == "__main__":
 
     # 设置设备
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    PROCESSED_DATA_FILE = "tiny_data/E2EWaveDataset_tiny.nc" 
+    PROCESSED_DATA_FILE = "./legacy/test_data/E2EWaveDataset.nc" 
 
     print(f"--- Loading Data From: {PROCESSED_DATA_FILE} ---")
 
@@ -191,7 +253,8 @@ if __name__ == "__main__":
         train_dataset = WaveSequenceDataset(
             processed_data_path=PROCESSED_DATA_FILE,
             indices=train_indices,
-            lead_time=LEAD_TIME
+            lead_time=LEAD_TIME,
+            sparse_mask_path="./sparse_masks/sparse_mask_density100_seed42.nc"  # 示例稀疏mask路径
         )
         
         print(f"Created training dataset with {len(train_dataset)} samples.")
@@ -208,7 +271,7 @@ if __name__ == "__main__":
 
         print("\n--- Verifying DataLoader Output ---")
         # 从DataLoader获取一个批次的数据
-        spec_input, forcings, bathy, spec_label, mask = next(iter(train_loader))
+        spec_input, forcings, bathy, spec_label, mask, sparse_mask = next(iter(train_loader))
 
         # 打印形状以进行验证
         print("Batch loaded successfully!")
@@ -217,6 +280,7 @@ if __name__ == "__main__":
         print(f"Bathymetry Shape:     {bathy.shape}")
         print(f"Label Spectrum Shape: {spec_label.shape}")
         print(f"Mask Shape:           {mask.shape}")
+        print(f"Sparse Mask Shape:    {sparse_mask.shape}")
 
     except FileNotFoundError:
         print(f"Error: Processed data file not found at '{PROCESSED_DATA_FILE}'")

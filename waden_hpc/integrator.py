@@ -177,12 +177,16 @@ class ModelAdvance(nn.Module):
             update_th = torch.where(should_integrate_th[i], 0.5 * dt_th * th_tend, torch.zeros_like(th_tend))
             spectra_after_th1 = spectra.clone()
             spectra_after_th1[:, 1:-1, 1:-1, :, :] += update_th
+            min_val = spectra_after_th1[land_mask.expand_as(spectra_after_th1)].min()
+            # assert min_val > -(1e-5), f"Negative spectra after theta tendency! Min value: {min_val}"
             spectra = torch.clamp(spectra_after_th1, min=0.0)
 
             k_tend = self.k_tendency(spectra, dt=dt_k, metadata=physics_metadata, depth=depth, DdDx=DdDx, DdDy=DdDy)
             update_k = torch.where(should_integrate_k[i], 0.5 * dt_k * k_tend, torch.zeros_like(k_tend))
             spectra_after_k1 = spectra.clone()
             spectra_after_k1[:, 1:-1, 1:-1, :, :] += update_k
+            min_val = spectra_after_k1[land_mask.expand_as(spectra_after_k1)].min()
+            # assert min_val > -1e-5, f"Negative spectra after k tendency! Min value: {min_val}"
             spectra = torch.clamp(spectra_after_k1, min=0.0)
             
             # --- Spatial integration (修正版) ---
@@ -224,12 +228,16 @@ class ModelAdvance(nn.Module):
             update_th = torch.where(should_integrate_th[i], 0.5 * dt_th * th_tend, torch.zeros_like(th_tend))
             spectra_after_th2 = spectra.clone()
             spectra_after_th2[:, 1:-1, 1:-1, :, :] += update_th
+            min_val = spectra_after_th2[land_mask.expand_as(spectra_after_th2)].min()
+            # assert min_val > -1e-5, f"Negative spectra after theta tendency! Min value: {min_val}"
             spectra = torch.clamp(spectra_after_th2, min=0.0)
 
             k_tend = self.k_tendency(spectra, dt=dt_k, metadata=physics_metadata, depth=depth, DdDx=DdDx, DdDy=DdDy)
             update_k = torch.where(should_integrate_k[i], 0.5 * dt_k * k_tend, torch.zeros_like(k_tend))
             spectra_after_k2 = spectra.clone()
             spectra_after_k2[:, 1:-1, 1:-1, :, :] += update_k
+            min_val = spectra_after_k2[land_mask.expand_as(spectra_after_k2)].min()
+            # assert min_val > -1e-5, f"Negative spectra after k tendency! Min value: {min_val}"
             spectra = torch.clamp(spectra_after_k2, min=0.0)
             
             # --- Source term integration ---

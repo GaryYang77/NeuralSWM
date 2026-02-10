@@ -16,6 +16,7 @@ import gin
 from datetime import datetime
 from torch.profiler import profile, record_function, ProfilerActivity
 import argparse
+import random  # added
 
 from HPC import Prefetcher, Profiler
 from utils.logger import create_logger
@@ -23,10 +24,69 @@ from neuralwave import NeuralWave
 from dataset import WaveSequenceDataset, WaveSequenceMemmapDataset
 from visualization import create_training_summary_report
 
+# Global reproducibility helpers (added)
+def set_global_seed(seed: int, deterministic: bool = False):
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
+    # For deterministic cuBLAS (must be set before certain CUDA ops)
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    if deterministic:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        # Warn-only avoids hard errors if an op lacks a deterministic impl
+        torch.use_deterministic_algorithms(True, warn_only=True)
+
+def _seed_worker(worker_id: int):
+    worker_seed = torch.initial_seed() % 2**32
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
 
 logger = create_logger()
+
+# =========================
+# Freeze/unfreeze helpers
+# =========================
+def _set_module_trainable(module: nn.Module, requires_grad: bool, set_eval: bool | None = None):
+    for p in module.parameters(recurse=True):
+        p.requires_grad = requires_grad
+    if set_eval is None:
+        set_eval = not requires_grad
+    module.eval() if set_eval else module.train()
+
+def set_trainable_by_class(
+    model: nn.Module,
+    class_names: list[str],
+    requires_grad: bool,
+    attr: str | None = None,
+    set_eval: bool | None = None,
+) -> tuple[int, int]:
+    """
+    按类名批量设置 requires_grad；如果提供 attr，则仅对该子模块生效。
+    返回 (受影响的参数数量, 命中的模块数量)。
+    """
+    affected_params = 0
+    hit_modules = 0
+    class_set = set(class_names)
+    for m in model.modules():
+        if m.__class__.__name__ in class_set:
+            target = m
+            if attr is not None:
+                if hasattr(m, attr) and isinstance(getattr(m, attr), nn.Module):
+                    target = getattr(m, attr)
+                else:
+                    logger.warning(f"Module {m.__class__.__name__} has no submodule attr '{attr}', skip its attr freeze.")
+                    continue
+            _set_module_trainable(target, requires_grad, set_eval)
+            affected_params += sum(p.numel() for p in target.parameters())
+            hit_modules += 1
+    return affected_params, hit_modules
+
 def create_dataloaders(processed_data_path, lead_time, batch_size, train_split_ratio, num_workers, 
-                       rescale_forcings=True, norm_stats_path="./data/data_validate_norm_stats.json"):
+                       rescale_forcings=True, norm_stats_path="./data/data_validate_norm_stats.json", sparse_mask_path=None,
+                       seed: int | None = None):  # added seed
     logger.info("Creating DataLoaders with Lazy Loading")
     with xr.open_dataset(processed_data_path) as ds:
         total_samples = ds.dims['batch']
@@ -40,22 +100,29 @@ def create_dataloaders(processed_data_path, lead_time, batch_size, train_split_r
     logger.info(f"Train set size: {len(train_indices)}, Validation set size: {len(val_indices)}")
     
     train_dataset = WaveSequenceDataset(processed_data_path, train_indices, lead_time,
-                                        rescale_forcings=rescale_forcings, norm_stats_path=norm_stats_path)
+                                        rescale_forcings=rescale_forcings, norm_stats_path=norm_stats_path, sparse_mask_path=sparse_mask_path)
     val_dataset = WaveSequenceDataset(processed_data_path, val_indices, lead_time,
-                                       rescale_forcings=rescale_forcings, norm_stats_path=norm_stats_path)
+                                       rescale_forcings=rescale_forcings, norm_stats_path=norm_stats_path, sparse_mask_path=sparse_mask_path)
+
+    # deterministic shuffling and worker seeds (added)
+    generator = torch.Generator(device="cpu")
+    if seed is not None:
+        generator.manual_seed(seed)
 
     train_loader = DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True, 
-        num_workers=num_workers, pin_memory=True # pin_memory=True 是 Prefetcher 高效工作的前提
+        num_workers=num_workers, pin_memory=True,
+        worker_init_fn=_seed_worker, generator=generator
     )
     val_loader = DataLoader(
         val_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=True
+        num_workers=num_workers, pin_memory=True,
+        worker_init_fn=_seed_worker, generator=generator
     )
     logger.info("DataLoaders created successfully!")
     return train_loader, val_loader
 
-def create_npy_dataloaders(processed_data_path, lead_time, batch_size, train_split_ratio, num_workers):
+def create_npy_dataloaders(processed_data_path, lead_time, batch_size, train_split_ratio, num_workers, seed: int | None = None):  # added seed
     logger.info("Creating DataLoaders with Memory-Mapped (.npy) Dataset")
     spec_shape = np.load(os.path.join(processed_data_path, 'wave_spectrum.npy'), mmap_mode='r').shape
     total_samples = spec_shape[0]
@@ -71,13 +138,20 @@ def create_npy_dataloaders(processed_data_path, lead_time, batch_size, train_spl
     train_dataset = WaveSequenceMemmapDataset(processed_data_path, train_indices, lead_time)
     val_dataset = WaveSequenceMemmapDataset(processed_data_path, val_indices, lead_time)
     
+    # deterministic shuffling and worker seeds (added)
+    generator = torch.Generator(device="cpu")
+    if seed is not None:
+        generator.manual_seed(seed)
+
     train_loader = DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True, 
-        num_workers=num_workers, pin_memory=True # pin_memory=True 是 Prefetcher 高效工作的前提
+        num_workers=num_workers, pin_memory=True,
+        worker_init_fn=_seed_worker, generator=generator
     )
     val_loader = DataLoader(
         val_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=True
+        num_workers=num_workers, pin_memory=True,
+        worker_init_fn=_seed_worker, generator=generator
     )
     logger.info("DataLoaders created successfully!")
     return train_loader, val_loader
@@ -86,7 +160,8 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
     logger.info("Starting Model Training with Performance Profiling")
     model.to(device)
     loss_func = nn.MSELoss(reduction='none')
-    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=1e-5)
+    # optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=1e-5)
+    optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5, betas=(0.9, 0.99))
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=20, gamma=0.5)
 
     best_val_loss = float('inf')
@@ -103,7 +178,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         prefetcher = Prefetcher(train_loader, device)
         pbar = tqdm(prefetcher, desc=f"Epoch {epoch+1}/{epochs} [Train]", total=len(train_loader))
         
-        for i, (spec_ini, forcings, bathy, spec_label, mask) in enumerate(pbar):
+        for i, (spec_ini, forcings, bathy, spec_label, mask, sparse_mask) in enumerate(pbar):
             with profiler.profile("1. Data Loading"):
                 spec_ini[torch.isnan(spec_ini)] = 0.0
                 spec_label[torch.isnan(spec_label)] = 0.0
@@ -135,7 +210,9 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     spec_output_rollout[:, step] = spec_next
 
             with profiler.profile("3. Loss Calculation"):
-                loss_mask = mask.unsqueeze(-1).expand_as(spec_label)
+                # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
+                # 他们的true都是海洋点，false都是陆地点。
+                loss_mask = sparse_mask.unsqueeze(-1).expand_as(spec_label)
                 loss = loss_func(torch.masked_select(spec_output_rollout, loss_mask), torch.masked_select(spec_label, loss_mask))
                 loss = loss.mean()
             
@@ -160,7 +237,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         with torch.no_grad():
             # 为了性能，验证集也可以用 Prefetcher
             val_prefetcher = Prefetcher(val_loader, device)
-            for spec_ini_v, forcings_v, bathy_v, spec_label_v, mask_v in val_prefetcher:
+            for spec_ini_v, forcings_v, bathy_v, spec_label_v, mask_v, sparse_mask_v in val_prefetcher:
                 spec_ini_v[torch.isnan(spec_ini_v)] = 0.0
                 spec_label_v[torch.isnan(spec_label_v)] = 0.0
                 spec_ini_v = spec_ini_v.squeeze(1)
@@ -185,7 +262,9 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         boundary_condition=boundary_condition_v
                     )
                     spec_output_rollout_v[:, step] = spec_next_v
-                loss_mask_v = mask_v.unsqueeze(-1).expand_as(spec_label_v)
+                # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
+                # 他们的true都是海洋点，false都是陆地点。
+                loss_mask_v = sparse_mask_v.unsqueeze(-1).expand_as(spec_label_v)
                 loss_v = loss_func(torch.masked_select(spec_output_rollout_v, loss_mask_v), torch.masked_select(spec_label_v, loss_mask_v))
                 loss_v = loss_v.mean()
                 val_loss_sum += loss_v.item()
@@ -264,12 +343,27 @@ def parse_args():
                        help='Use raw normalized forcing values')
     parser.add_argument('--norm-stats-path', type=str, default="./data/data_train_norm_stats.json",
                        help='Path to normalization statistics JSON file')
+    parser.add_argument('--sparse-mask-path', type=str, default=None,
+                       help='Path to sparse mask file (.nc) for training')
+    # Reproducibility (added)
+    parser.add_argument('--seed', type=int, default=42,
+                        help='Global random seed for reproducibility')
+    parser.add_argument('--deterministic', action='store_true',
+                        help='Enable deterministic algorithms (may impact performance)')
+    parser.add_argument('--checkpoint', type=str, default=None,
+                    help='Checkpoint of pretrained network if Continue Training is needed.')
+    parser.add_argument('--freeze-classes', type=str, default="",
+                        help='Comma-separated class names to freeze (e.g., NeuralThetaTendency,NeuralKTendency,MLPParameterization). Empty = no freeze')
+    parser.add_argument('--freeze-attr', type=str, default=None,
+                        help="Optional submodule attribute name to freeze within matched classes (e.g., 'network'). If omitted, freeze the whole matched module")
     
     return parser.parse_args()
 
 if __name__ == '__main__':
     args = parse_args()
-    
+    # Set seeds before any randomness (added)
+    set_global_seed(args.seed, deterministic=args.deterministic)
+
     # Set up save directory
     if args.save_dir is None:
         config_name = os.path.splitext(os.path.basename(args.config_file))[0]
@@ -280,6 +374,7 @@ if __name__ == '__main__':
     logger = create_logger()
     logger.info(f"Using device: {device}")
     logger.info(f"Training configuration: {vars(args)}")
+    logger.info(f"Seeding with seed={args.seed}, deterministic={args.deterministic}")  # added
     
     logger.info(f"Loading gin config from {args.config_file}")
     gin.clear_config()
@@ -294,7 +389,7 @@ if __name__ == '__main__':
         train_loader, val_loader = create_npy_dataloaders(
             processed_data_path=args.npy_data_dir, lead_time=args.lead_time,
             batch_size=args.batch_size, train_split_ratio=args.train_split_ratio,
-            num_workers=args.num_workers
+            num_workers=args.num_workers, seed=args.seed  # added
         )
         # Load dimensions from npy files
         spec_shape = np.load(os.path.join(args.npy_data_dir, 'wave_spectrum.npy'), mmap_mode='r').shape
@@ -307,7 +402,10 @@ if __name__ == '__main__':
         train_loader, val_loader = create_dataloaders(
             processed_data_path=args.data_path, lead_time=args.lead_time,
             batch_size=args.batch_size, train_split_ratio=args.train_split_ratio,
-            num_workers=args.num_workers, rescale_forcings=args.rescale_forcings, norm_stats_path=args.norm_stats_path
+            num_workers=args.num_workers, rescale_forcings=args.rescale_forcings,
+            norm_stats_path=args.norm_stats_path,
+            sparse_mask_path=args.sparse_mask_path,
+            seed=args.seed  # added
         )
         logger.info("Loading dataset dimensions...")
         with xr.open_dataset(args.data_path) as ds:
@@ -326,8 +424,27 @@ if __name__ == '__main__':
         freq=torch.tensor(freq, dtype=torch.float32, device=device)
     )
     model = torch.compile(model.to(device))  
+    
+    if args.checkpoint is not None:
+        state_dict = torch.load(args.checkpoint, map_location=device)
+        model.load_state_dict(state_dict)
+        logger.info(f"Loaded checkpoint from {args.checkpoint} to continue training.")
     logger.info("Wave environment parameters set successfully")
     
+    if args.freeze_classes:
+        # parse list
+        classes = [c.strip() for c in args.freeze_classes.split(',') if c.strip()]
+        if classes:
+            n_params, n_mods = set_trainable_by_class(
+                model=model,
+                class_names=classes,
+                requires_grad=False,
+                attr=args.freeze_attr,
+                set_eval=True,
+            )
+            logger.info(f"[Freeze] Frozen {n_params} params in {n_mods} modules. Classes={classes}, attr={args.freeze_attr}")
+        else:
+            logger.info("[Freeze] freeze-classes provided but empty after parsing; skip freezing.")
     train_model(
         train_loader=train_loader, val_loader=val_loader, model=model,
         lead_time=args.lead_time, epochs=args.epochs, lr=args.learning_rate,

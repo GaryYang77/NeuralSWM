@@ -93,13 +93,17 @@ class ModelArchitecture(nn.Module):
         self.metadata['Nk'] = len(freq)
         self.metadata['DTH'] = torch.tensor(2 * torch.pi / self.metadata['Ntheta'], dtype=torch.float32)  # If the theta distributed uniformly.
         freqc = torch.nn.functional.pad(freq, (0, 1), value=0)
-        freqc[..., -1] = 0.5  # Pad the last frequency with 0.5, a parameter still to be tuned.
+        freqc[..., -1] = 1  # Pad the last frequency with 1, a parameter still to be tuned.
         self.metadata['DFreq'] = torch.diff(freqc, dim=-1)
 
         lonc = torch.cat((self.metadata['lon'][:, -2:-1], self.metadata['lon'], self.metadata['lon'][:, 0:1]), dim=1)
         latc = torch.cat((self.metadata['lat'][:, :, -2:-1], self.metadata['lat'], self.metadata['lat'][:, :, 0:1]), dim=2)
         self.metadata['Dlon'] = torch.abs(0.5 * (torch.diff(lonc[:, 1:], dim=1) + torch.diff(lonc[:, :-1], dim=1)))
         self.metadata['Dlat'] = torch.abs(0.5 * (torch.diff(latc[:, :, 1:], dim=2) + torch.diff(latc[:, :, :-1], dim=2)))
+        self.metadata['Dlon'][:, 0] = self.metadata['Dlon'][:, 1]
+        self.metadata['Dlon'][:, -1] = self.metadata['Dlon'][:, -2]
+        self.metadata['Dlat'][:, :, 0] = self.metadata['Dlat'][:, :, 1]
+        self.metadata['Dlat'][:, :, -1] = self.metadata['Dlat'][:, :, -2]
         
         self.metadata['sinTheta'] = torch.round(torch.sin(self.metadata['theta']) * 1e+5) * 1e-5
         self.metadata['cosTheta'] = torch.round(torch.cos(self.metadata['theta']) * 1e+5) * 1e-5

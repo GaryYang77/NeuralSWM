@@ -5,8 +5,8 @@
 
 # Default configuration
 DATA_PATH="./data/E2EWaveDataset_train.nc"
-CONFIG_FILE="./model_configs/model_cnnfusion.gin"
-SAVE_DIR="./saved_models/model_cnnfusion"  # Auto-generated if empty
+CONFIG_FILE="./model_configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
+SAVE_DIR="./saved_models/model_mlpParam_c5_sdnEmb2_NNTend/stage_whole"  # Auto-generated if empty
 
 DEVICE="cuda:1"
 USE_NPY=false
@@ -21,6 +21,16 @@ TRAIN_SPLIT_RATIO=0.9
 NUM_WORKERS=8
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_train_norm_stats.json"
+SPARSE_MASK_PATH=""
+CHECKPOINT=""
+
+# Freeze options
+FREEZE_CLASSES=""   # e.g. NeuralThetaTendency,NeuralKTendency
+FREEZE_ATTR="mlp"  # optional; set empty to freeze whole module
+
+# Reproducibility
+SEED=42
+DETERMINISTIC=false
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
@@ -85,6 +95,30 @@ while [[ $# -gt 0 ]]; do
             NORM_STATS_PATH="$2"
             shift 2
             ;;
+        --sparse-mask-path)
+            SPARSE_MASK_PATH="$2"
+            shift 2
+            ;;
+        --checkpoint)
+            CHECKPOINT="$2"
+            shift 2
+            ;;
+        --freeze-classes) 
+            FREEZE_CLASSES="$2"
+            shift 2 
+            ;;
+        --freeze-attr) 
+            FREEZE_ATTR="$2"
+            shift 2 
+            ;;
+        --seed) 
+            SEED="$2"
+            shift 2
+            ;;
+        --deterministic)
+            DETERMINISTIC=true
+            shift
+            ;;
         -h|--help)
             echo "Neural Wave Model Training Script"
             echo "Usage: $0 [options]"
@@ -105,6 +139,12 @@ while [[ $# -gt 0 ]]; do
             echo "  --use-npy                  Use memory-mapped .npy dataset"
             echo "  --rescale-forcings         Use raw normalized forcing values"
             echo "  --norm-stats-path PATH     Path to normalization statistics JSON file"
+            echo "  --sparse-mask-path PATH    Path to sparse mask .nc file (optional)"
+            echo "  --checkpoint PATH          Path to checkpoint .pth to resume training"
+            echo "  --freeze-classes LIST      Comma-separated class names to freeze"
+            echo "  --freeze-attr NAME         Submodule attribute within class to freeze (default: network)"
+            echo "  --seed N                   Global random seed (default: 42)"
+            echo "  --deterministic            Enable deterministic algorithms"
             echo "  -h, --help                 Show this help message"
             exit 0
             ;;
@@ -130,6 +170,15 @@ CMD="$CMD --train-split-ratio $TRAIN_SPLIT_RATIO"
 CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --device $DEVICE"
 CMD="$CMD --norm-stats-path \"$NORM_STATS_PATH\""
+CMD="$CMD --seed $SEED"
+
+if [[ -n "$SPARSE_MASK_PATH" ]]; then
+    CMD="$CMD --sparse-mask-path \"$SPARSE_MASK_PATH\""
+fi
+
+if [[ -n "$CHECKPOINT" ]]; then
+    CMD="$CMD --checkpoint \"$CHECKPOINT\""
+fi
 
 if [[ ! -z "$SAVE_DIR" ]]; then
     CMD="$CMD --save-dir \"$SAVE_DIR\""
@@ -143,6 +192,18 @@ if [[ "$RESCALE_FORCINGS" == true ]]; then
     CMD="$CMD --rescale-forcings"
 fi
 
+if [[ "$DETERMINISTIC" == true ]]; then
+    CMD="$CMD --deterministic"
+fi
+
+# Freeze flags
+if [[ -n "$FREEZE_CLASSES" ]]; then
+    CMD="$CMD --freeze-classes \"$FREEZE_CLASSES\""
+fi
+if [[ -n "$FREEZE_ATTR" ]]; then
+    CMD="$CMD --freeze-attr \"$FREEZE_ATTR\""
+fi
+
 # Print configuration
 echo "=========================================="
 echo "Neural Wave Model Training Configuration"
@@ -154,6 +215,8 @@ echo "Save Dir: $SAVE_DIR"
 echo "Lead Time: $LEAD_TIME"
 echo "Batch Size: $BATCH_SIZE"
 echo "Epochs: $EPOCHS"
+echo "Freeze Classes: ${FREEZE_CLASSES:-<none>}"
+echo "Freeze Attr: ${FREEZE_ATTR:-<none>}"
 echo "Learning Rate: $LEARNING_RATE"
 echo "Patience: $PATIENCE"
 echo "Train Split: $TRAIN_SPLIT_RATIO"
@@ -162,6 +225,10 @@ echo "Device: $DEVICE"
 echo "Use NPY: $USE_NPY"
 echo "Rescale Forcings: $RESCALE_FORCINGS"
 echo "Norm Stats Path: $NORM_STATS_PATH"
+echo "Sparse Mask Path: ${SPARSE_MASK_PATH:-<none>}"
+echo "Checkpoint: ${CHECKPOINT:-<none>}"
+echo "Seed: $SEED"
+echo "Deterministic: $DETERMINISTIC"
 echo "=========================================="
 echo "Command: $CMD"
 echo "=========================================="
