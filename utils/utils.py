@@ -186,7 +186,57 @@ def calculate_stokes_drift_vector(
         u = np.sum(spectra * weight_full * cos_term, axis=(-2, -1))
         v = np.sum(spectra * weight_full * sin_term, axis=(-2, -1))
         return {'u_st': u, 'v_st': v}
+
+def calculate_stokes_drift_vector_e2e(
+    spectra: np.ndarray,
+    freq: np.ndarray,
+    theta: np.ndarray,
+    depth: np.ndarray,
+    g: float = 9.81,
+    use_dask: bool = True,
+) -> Dict[str, np.ndarray]:
+    """
+    计算表层Stokes漂移矢量 (u, v)
+    u = ∫∫ W(f, D) F(f,θ) cosθ df dθ
+    v = ∫∫ W(f, D) F(f,θ) sinθ df dθ
+    W(f, D) = [2 g k / (ω tanh(2 k D))] k
+    """
+    dtheta = np.abs(theta[1] - theta[0]) * np.pi / 180.0
+    df = np.diff(freq, prepend=freq[0:1])
+    theta_rad = theta * np.pi / 180.0
+    omega = 2 * np.pi * freq
+
+    if use_dask and spectra.size > 1e6:
+        spectra_da = da.from_array(spectra, chunks='auto')
+        df_da = da.from_array(df, chunks='auto')
+        dtheta_da = da.from_array(np.array(dtheta), chunks='auto')
+        theta_da = da.from_array(theta_rad, chunks='auto')
+        omega_da = da.from_array(omega, chunks='auto')
+        depth_da = da.from_array(np.asarray(depth), chunks='auto')
+
+        k_da = _wavenumber_from_omega_da(omega_da, depth_da, g=g)
+        weight_da = (2 * g * k_da / (omega_da * da.tanh(2 * k_da * depth_da[..., None]) + 1e-16)) * k_da
+        weight_full = weight_da * df_da.reshape((1,) * (weight_da.ndim - 1) + df_da.shape) * dtheta_da
+
+        cos_term = da.cos(theta_da)[..., None]
+        sin_term = da.sin(theta_da)[..., None]
+        u = da.sum(spectra_da * weight_full * cos_term, axis=(-2, -1))
+        v = da.sum(spectra_da * weight_full * sin_term, axis=(-2, -1))
+        return {'u_st': u.compute(), 'v_st': v.compute()}
+    else:
+        k = _wavenumber_from_omega_np(omega, depth, g=g)
+        weight = (2 * g * k / (omega.reshape((1,) * (k.ndim - 1) + omega.shape) * np.tanh(2 * k * np.asarray(depth)[..., None]) + 1e-16)) * k
+        df_b = df.reshape((1,) * (weight.ndim - 1) + df.shape)
+        weight_full = weight * df_b * dtheta
+
+        weight_full = weight_full[:,:,:,None,:]
+        cos_term = np.cos(theta_rad)[None, None, None, :, None]
+        sin_term = np.sin(theta_rad)[None, None, None, :, None]
+        u = np.sum(spectra * weight_full * cos_term, axis=(-2, -1))
+        v = np.sum(spectra * weight_full * sin_term, axis=(-2, -1))
+        return {'u_st': u, 'v_st': v}
     
+
 def _calculate_overall_metrics_from_params(self, pred_params: Dict, label_params: Dict, masks: np.ndarray) -> Dict:
     """
     从已加载的积分参数计算整体指标

@@ -918,3 +918,411 @@ class MultiRegionWaveSequenceDataset(Dataset):
             region_id,
             sample[6],  # time_strs
         )
+
+
+# ===========================================================================
+# StepWiseDataProvider — 逐时间步数据供给器（用于 E2E 流式推理）
+# ===========================================================================
+
+class StepWiseDataProvider:
+    """为 E2E 逐时间步推理提供单步数据。
+
+    复用 WaveInferDataset 中已验证的空间对齐、谱文件读取和 ERA5 强迫场
+    处理逻辑，但不继承 torch Dataset——仅暴露两个高层方法：
+      * load_initial_spectrum(timestamp) → Tensor [1, W, H, D, F]
+      * load_step_data(timestamp)        → dict  (forcings / bathy / spec_label / mask)
+
+    Parameters
+    ----------
+    spectrum_root_dir : str
+        谱数据根目录（GRIB 月度结构 或 NC 日/小时结构）。
+    wave_nc_path : str
+        ERA5 Wave NC (0.5 deg) 路径。
+    wind_nc_path : str
+        ERA5 Wind NC (0.25 deg) 路径。
+    rescale_forcings : bool
+        是否对风场做归一化。
+    norm_stats_path : str | None
+        归一化统计文件路径。
+    """
+
+    def __init__(
+        self,
+        spectrum_root_dir: str,
+        wave_nc_path: str,
+        wind_nc_path: str,
+        rescale_forcings: bool = False,
+        norm_stats_path: str | None = None,
+    ):
+        self.spectrum_root_dir = spectrum_root_dir
+        self.rescale_forcings = rescale_forcings
+
+        # Lazy-open ERA5 sources
+        self.ds_wave = xr.open_dataset(wave_nc_path)
+        self.ds_wind = xr.open_dataset(wind_nc_path)
+
+        # Build spectrum dir map (auto-detect GRIB / NC)
+        self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
+
+        # Normalization
+        self.norm_factors = None
+        if self.rescale_forcings and norm_stats_path:
+            with open(norm_stats_path, 'r') as f:
+                self.norm_factors = json.load(f)
+
+        # Spatial alignment (sets self.spec_lon, self.spec_lat, slices, etc.)
+        self._align_spatial_grids()
+
+        # Determine ERA5 time coordinate name once
+        self._time_var = 'time' if 'time' in self.ds_wave.coords else 'valid_time'
+
+    # ------------------------------------------------------------------
+    # 以下私有方法直接复用 WaveInferDataset 中的同名逻辑
+    # ------------------------------------------------------------------
+
+    def _detect_and_build_spec_map(self):
+        root = self.spectrum_root_dir
+        base = os.path.basename(os.path.normpath(root))
+        if base.startswith('wave_spectrum_nc_'):
+            return 'nc', {}, [root]
+        try:
+            day_dirs = [d for d in os.listdir(root)
+                        if os.path.isdir(os.path.join(root, d)) and len(d) == 8 and d.isdigit()]
+            for d in day_dirs:
+                p = os.path.join(root, d)
+                if any(fn.endswith('.nc') for fn in os.listdir(p)):
+                    return 'nc', {}, [root]
+        except Exception:
+            pass
+        nc_year_dirs = []
+        try:
+            for name in os.listdir(root):
+                if name.startswith('wave_spectrum_nc_') and os.path.isdir(os.path.join(root, name)):
+                    nc_year_dirs.append(os.path.join(root, name))
+        except Exception:
+            pass
+        if nc_year_dirs:
+            return 'nc', {}, sorted(nc_year_dirs)
+        dir_map = {}
+        found_grib_dir = False
+        for r, dirs, files in os.walk(root):
+            grib_files = [f for f in files if f.endswith('.grib')]
+            if grib_files:
+                for f in grib_files:
+                    parts = f.split('_')
+                    if len(parts) >= 5:
+                        try:
+                            y = int(parts[3]); m = int(parts[4])
+                            key = f"{y}-{m:02d}"
+                            dir_map[key] = r
+                            found_grib_dir = True
+                        except Exception:
+                            continue
+                if found_grib_dir:
+                    break
+            for d in dirs:
+                if d.startswith('wave_spectrum_') and not d.startswith('wave_spectrum_nc_'):
+                    try:
+                        ps = d.split('_')
+                        y = int(ps[-2]); m = int(ps[-1])
+                        key = f"{y}-{m:02d}"
+                        dir_map[key] = os.path.join(r, d)
+                        found_grib_dir = True
+                    except Exception:
+                        continue
+            if found_grib_dir:
+                break
+        return 'grib', dir_map, []
+
+    def _align_spatial_grids(self):
+        raw_lat = self.ds_wave['latitude'].values
+        raw_lon = self.ds_wave['longitude'].values
+
+        if self.spec_mode == 'grib':
+            sample_file = None
+            for key in sorted(self.grib_dir_map.keys()):
+                files = [f for f in os.listdir(self.grib_dir_map[key]) if f.endswith('.grib')]
+                if files:
+                    sample_file = os.path.join(self.grib_dir_map[key], files[0])
+                    break
+            if not sample_file:
+                raise FileNotFoundError("No GRIB files found.")
+            with xr.open_dataset(sample_file, engine='cfgrib',
+                                 backend_kwargs={'filter_by_keys': {'stepType': 'instant'}}) as ds_spec:
+                if 'longitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'longitude': 'lon'})
+                if 'latitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'latitude': 'lat'})
+                s_lon = ds_spec['lon'].values
+                s_lat = ds_spec['lat'].values
+                self.target_spec_shape = (len(s_lon), len(s_lat))
+        else:
+            sample_file = None
+            for ydir in sorted(self.nc_year_dirs):
+                day_dirs = sorted([d for d in os.listdir(ydir) if os.path.isdir(os.path.join(ydir, d))])
+                for d in day_dirs:
+                    files = sorted([f for f in os.listdir(os.path.join(ydir, d)) if f.endswith('.nc')])
+                    if files:
+                        sample_file = os.path.join(ydir, d, files[0])
+                        break
+                if sample_file:
+                    break
+            if not sample_file:
+                raise FileNotFoundError("No NC spectrum files found.")
+            with xr.open_dataset(sample_file) as ds_spec:
+                if 'longitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'longitude': 'lon'})
+                if 'latitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'latitude': 'lat'})
+                s_lon = ds_spec['lon'].values
+                s_lat = ds_spec['lat'].values
+                self.target_spec_shape = (len(s_lon), len(s_lat))
+
+        self.spec_lon = s_lon
+        self.spec_lat = s_lat
+
+        # Longitude convention check
+        spec_lon_vals = s_lon
+        forc_lon_vals = raw_lon
+        target_is_360 = np.nanmax(spec_lon_vals) > 180.0
+        forc_is_360 = np.nanmax(forc_lon_vals) > 180.0
+        # (Convention conversion masked — see WaveInferDataset)
+
+        # Intersection
+        lon_min = max(np.nanmin(raw_lon), np.nanmin(s_lon))
+        lon_max = min(np.nanmax(raw_lon), np.nanmax(s_lon))
+        lat_min = max(np.nanmin(raw_lat), np.nanmin(s_lat))
+        lat_max = min(np.nanmax(raw_lat), np.nanmax(s_lat))
+        if not (lon_min < lon_max and lat_min < lat_max):
+            raise ValueError("Spatial grids do not overlap!")
+
+        # Slices
+        self.s_lon_slice = self._make_slice(s_lon, lon_min, lon_max)
+        self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
+        self.w_lon_slice = self._make_slice(raw_lon, lon_min, lon_max)
+        self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
+        self.u_lon_slice = self._make_slice(self.ds_wind['longitude'].values, lon_min, lon_max)
+        self.u_lat_slice = self._make_slice(self.ds_wind['latitude'].values, lat_min, lat_max)
+
+    def _make_slice(self, coords, vmin, vmax):
+        if coords.size >= 2 and coords[1] < coords[0]:
+            return slice(vmax, vmin)
+        return slice(vmin, vmax)
+
+    def _get_spec_path(self, timestamp):
+        if self.spec_mode == 'grib':
+            key = timestamp.strftime('%Y-%m')
+            if key not in self.grib_dir_map:
+                return None
+            day_str = str(timestamp.day)
+            filename = f"era5_wave_spectra_{timestamp.year}_{timestamp.month:02d}_{day_str}.grib"
+            return os.path.join(self.grib_dir_map[key], filename)
+        else:
+            year_dir = self._get_nc_year_root(timestamp.year)
+            day_dir = os.path.join(year_dir, timestamp.strftime('%Y%m%d'))
+            filename = f"wave_spectrum_{timestamp.strftime('%Y_%m_%d')}_{timestamp.strftime('%H')}.nc"
+            path = os.path.join(day_dir, filename)
+            return path if os.path.exists(path) else None
+
+    def _get_nc_year_root(self, year):
+        if not self.nc_year_dirs:
+            return self.spectrum_root_dir
+        if len(self.nc_year_dirs) == 1:
+            return self.nc_year_dirs[0]
+        target = f"wave_spectrum_nc_{year}"
+        for ydir in self.nc_year_dirs:
+            if os.path.basename(os.path.normpath(ydir)) == target:
+                return ydir
+        return self.nc_year_dirs[0]
+
+    def _normalize_var(self, data, var_name):
+        if not self.norm_factors:
+            return data
+        stats = self.norm_factors[var_name]
+        return (data - stats['norm_mean']) / (stats['norm_std'] + 1e-6)
+
+    # ------------------------------------------------------------------
+    # 读取单帧谱
+    # ------------------------------------------------------------------
+
+    def _read_single_spectrum(self, timestamp) -> np.ndarray:
+        """读取单个时间戳的谱文件，返回 [W, H, D, F] numpy array。
+
+        逻辑与 WaveInferDataset.__getitem__ 中读取单帧完全一致。
+        """
+        path = self._get_spec_path(timestamp)
+        frame_val = None
+        if path and os.path.exists(path):
+            try:
+                if self.spec_mode == 'grib':
+                    with xr.open_dataset(path, engine='cfgrib',
+                                         backend_kwargs={'filter_by_keys': {'stepType': 'instant'}}) as ds:
+                        if 'longitude' in ds.coords:
+                            ds = ds.rename({'longitude': 'lon'})
+                        if 'latitude' in ds.coords:
+                            ds = ds.rename({'latitude': 'lat'})
+                        ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
+                        slice_data = ds_crop.sel(time=timestamp, method='nearest')
+                        frame_val = 10 ** slice_data['d2fd'].values
+                else:
+                    with xr.open_dataset(path) as ds:
+                        if 'longitude' in ds.coords:
+                            ds = ds.rename({'longitude': 'lon'})
+                        if 'latitude' in ds.coords:
+                            ds = ds.rename({'latitude': 'lat'})
+                        ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
+                        frame_val = 10 ** ds_crop['d2fd'].values
+            except Exception:
+                pass
+        if frame_val is None:
+            raise RuntimeError(f"Missing spectrum data for {timestamp}")
+        # frame_val shape from GRIB/NC: [F, D, Lat, Lon] or similar
+        # Transpose to [Lon, Lat, D, F] — same as WaveInferDataset
+        # spec_seq transpose: (0,4,3,1,2) on [T,...] → here single frame without T dim
+        # Original stacking gives [F, D, Lat, Lon], transpose(0,4,3,1,2) on [1,F,D,Lat,Lon]
+        # → [1, Lon, Lat, D, F][0] → [Lon, Lat, D, F]
+        frame_arr = np.array(frame_val)
+        # Add a fake T dim, apply same transpose, then remove T
+        frame_arr = frame_arr[np.newaxis]          # [1, F, D, Lat, Lon]
+        frame_arr = frame_arr.transpose(0, 4, 3, 1, 2)  # [1, Lon, Lat, D, F]
+        return frame_arr[0]                         # [Lon, Lat, D, F]
+
+    # ------------------------------------------------------------------
+    # 读取单步强迫场 + mask
+    # ------------------------------------------------------------------
+
+    def _read_single_step_forcings(self, timestamp):
+        """读取单个时间步的 ERA5 强迫场（bathymetry + wind），返回字典。
+
+        Returns
+        -------
+        dict with keys:
+            forcings : np.ndarray [W, H, 3]
+            bathy    : np.ndarray [W, H]
+            mask     : np.ndarray [W, H]  (bool, True=ocean)
+        """
+        ts = pd.Timestamp(timestamp)
+
+        # Wave (0.5 deg) — bathymetry
+        wave_subset = self.ds_wave['wmb'].sel(
+            **{self._time_var: ts},
+            longitude=self.w_lon_slice,
+            latitude=self.w_lat_slice,
+            # method='nearest',
+        )
+        bathy_raw = wave_subset.values  # [Lat, Lon]
+
+        # Wind (0.25 deg)
+        u_raw = self.ds_wind['u10'].sel(
+            **{self._time_var: ts},
+            longitude=self.u_lon_slice,
+            latitude=self.u_lat_slice,
+            # method='nearest',
+        ).values  # [Lat, Lon]
+        v_raw = self.ds_wind['v10'].sel(
+            **{self._time_var: ts},
+            longitude=self.u_lon_slice,
+            latitude=self.u_lat_slice,
+            # method='nearest',
+        ).values
+
+        # Downsample wind 0.25→0.5 deg
+        u_down = u_raw[::2, ::2]
+        v_down = v_raw[::2, ::2]
+        lat_dim, lon_dim = bathy_raw.shape
+        u_down = u_down[:lat_dim, :lon_dim]
+        v_down = v_down[:lat_dim, :lon_dim]
+
+        # Transpose [Lat, Lon] → [Lon, Lat]
+        bathy_trans = bathy_raw.T
+        u_trans = u_down.T
+        v_trans = v_down.T
+
+        # Mask & NaN fill
+        mask_invalid = np.isnan(bathy_trans) | np.isnan(u_trans)
+        bathy_final = bathy_trans.copy(); bathy_final[mask_invalid] = 0
+        u_final = u_trans.copy();         u_final[mask_invalid] = 0
+        v_final = v_trans.copy();         v_final[mask_invalid] = 0
+        mask_out = (~mask_invalid).astype(bool)  # True = ocean
+
+        # Resize to spectrum grid if shapes differ
+        if bathy_final.shape != self.target_spec_shape:
+            import scipy.ndimage
+            tw, th = self.target_spec_shape
+            zoom_f = (tw / bathy_final.shape[0], th / bathy_final.shape[1])
+            bathy_final = scipy.ndimage.zoom(bathy_final, zoom_f, order=0)
+            u_final = scipy.ndimage.zoom(u_final, zoom_f, order=0)
+            v_final = scipy.ndimage.zoom(v_final, zoom_f, order=0)
+            mask_out = scipy.ndimage.zoom(mask_out.astype(float), zoom_f, order=0).astype(bool)
+
+        # Optional wind normalization
+        if self.rescale_forcings:
+            u_final = self._normalize_var(u_final, 'u_wind')
+            v_final = self._normalize_var(v_final, 'v_wind')
+
+        forcings = np.stack([bathy_final, u_final, v_final], axis=-1)  # [W, H, 3]
+        return {
+            'forcings': forcings,
+            'bathy': bathy_final,
+            'mask': mask_out,
+        }
+
+    # ==================================================================
+    # Public API
+    # ==================================================================
+
+    def load_initial_spectrum(self, timestamp) -> torch.Tensor:
+        """从谱文件读取初始场。
+
+        Parameters
+        ----------
+        timestamp : datetime-like
+            初始时间戳（必须能在谱目录中找到对应文件）。
+
+        Returns
+        -------
+        torch.Tensor  shape [1, W, H, D, F]  (float32, CPU)
+        """
+        ts = pd.Timestamp(timestamp)
+        spec = self._read_single_spectrum(ts)              # [W, H, D, F]
+        spec = np.nan_to_num(spec, nan=0.0)
+        return torch.from_numpy(spec).float().unsqueeze(0)  # [1, W, H, D, F]
+
+    def load_step_data(self, timestamp) -> dict:
+        """为单个推理时间步加载全部所需数据。
+
+        Parameters
+        ----------
+        timestamp : datetime-like
+            当前推理步对应的目标时间点。
+
+        Returns
+        -------
+        dict with keys:
+            spec_label : torch.Tensor [1, 1, W, H, D, F]   (用于边界条件 & label 对比)
+            forcings   : torch.Tensor [1, 1, W, H, 3]
+            bathy      : torch.Tensor [1, 1, W, H]
+            mask       : torch.Tensor [1, 1, W, H, 1]       (bool)
+        """
+        ts = pd.Timestamp(timestamp)
+
+        # 1. 读取该时间点的 spectrum（作为 boundary / label）
+        spec = self._read_single_spectrum(ts)       # [W, H, D, F]
+        spec = np.nan_to_num(spec, nan=0.0)
+
+        # 2. 读取 ERA5 强迫场
+        era5 = self._read_single_step_forcings(ts)  # dict
+
+        # 3. 组装为带 batch=1, time=1 维度的 Tensor
+        spec_label = torch.from_numpy(spec).float().unsqueeze(0).unsqueeze(0)  # [1,1,W,H,D,F]
+        forcings = torch.from_numpy(era5['forcings']).float().unsqueeze(0).unsqueeze(0)  # [1,1,W,H,3]
+        bathy = torch.from_numpy(era5['bathy']).float().unsqueeze(0).unsqueeze(0)        # [1,1,W,H]
+        mask = torch.from_numpy(era5['mask']).bool()
+        mask = mask.unsqueeze(0).unsqueeze(0).unsqueeze(-1)  # [1,1,W,H,1]
+
+        return {
+            'spec_label': spec_label,
+            'forcings': forcings,
+            'bathy': bathy,
+            'mask': mask,
+        }
