@@ -1,18 +1,23 @@
 #!/bin/bash
 
 # ============================================================================
-# NeuralWave End-to-End (E2E) Streaming Inference Script
+# NeuralWave End-to-End (E2E) Streaming Inference Script — Threaded Pipeline
 #
 # 逐时间步流式推理：以 START_DATE（或 checkpoint）为起点逐小时自回归推进到
 # END_DATE，每步仅保留 spec_next，按 CHECKPOINT_TIME 保存谱快照，按
 # IWP_SAVE_INTERVAL 保存积分参数。
 #
-# Usage: bash scripts/run_infer_e2e.sh [options]
+# 多线程优化：
+#   1. Prefetch Thread   – 后台预取下一步 NC 数据
+#   2. PostProc Pool     – 异步 RMSE/IWP 计算 + 文件保存
+#   3. Backpressure      – Semaphore 背压控制内存
+#
+# Usage: bash scripts/run_infer_e2e_thread.sh [options]
 # ============================================================================
 
 # ---- Defaults (adjust to your environment) ----
-# SPECTRUM_DIR="../WaveDataProcess/data/Global_clipped2/wave_spectrum_nc_2023"
-SPECTRUM_DIR="../WaveDataProcess/data/SouthChinaSea/wave_spectrum_nc_2023"
+SPECTRUM_DIR="../WaveDataProcess/data/Global_clipped2/wave_spectrum_nc_2023"
+# SPECTRUM_DIR="../WaveDataProcess/data/SouthChinaSea/wave_spectrum_nc_2023"
 WAVE_NC="../WaveDataProcess/data/ERA5_2023_wave_global.nc"
 WIND_NC="../WaveDataProcess/data/ERA5_2023_wind_global.nc"
 START_DATE='2023-01-01 00:00:00'
@@ -20,21 +25,27 @@ END_DATE='2023-01-31 23:00:00'
 
 MODEL_PATH="../saved_models/case_c9_allRegions/best_model.pth"
 CONFIG_FILE="./model_configs/model_unetParam_c5_sampling.gin"
-RESULTS_DIR=""
-POSTFIX="_e2e_test"
+RESULTS_DIR="../infer_results/model_unetParam_c5_e2e_global_periodic"
+#POSTFIX="_e2e_global"
 
-DEVICE="cuda:2"
+DEVICE="cuda:4"
 COMPILE=true
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_validate_norm_stats.json"
 INPUT_NORM_PATH=""
 
 # E2E specific
-CHECKPOINT_TIME=""          # comma-separated, e.g. "2023-01-31 00:00:00,2023-02-28 00:00:00"
-CHECKPOINT_INI_STATE=""     # path to DWS_yyyymmdd_hh.nc to resume
+CHECKPOINT_TIME="2023-01-31 00:00:00"          # comma-separated, e.g. "2023-01-31 00:00:00,2023-02-28 00:00:00"
+#CHECKPOINT_INI_STATE="../infer_results/model_unetParam_c5_e2e/e2e_inference/checkpoint_spectra/DWS_20230131_00.nc"     # path to DWS_yyyymmdd_hh.nc to resume
 IWP_SAVE_INTERVAL=1        # save IWP every N steps (1 = every hour)
-SAVE_IWP_LABEL=false        # also save label IWP
+SAVE_IWP_LABEL=true        # also save label IWP
 OUTPUT_PARAMS=""            # e.g. "swh,mwd,mwp,stokes"
+
+# Threading pipeline
+NUM_WORKERS=2               # post-processing thread pool workers
+MAX_OUTSTANDING=4           # max queued post-processing tasks (backpressure)
+NO_PREFETCH=false           # disable data prefetch thread
+NO_ASYNC=false              # disable async post-processing
 
 # ---- Parse CLI args ----
 while [[ $# -gt 0 ]]; do
@@ -58,6 +69,10 @@ while [[ $# -gt 0 ]]; do
     --iwp-save-interval) IWP_SAVE_INTERVAL="$2"; shift 2 ;;
     --save-iwp-label) SAVE_IWP_LABEL=true; shift ;;
     --output-params) OUTPUT_PARAMS="$2"; shift 2 ;;
+    --num-workers) NUM_WORKERS="$2"; shift 2 ;;
+    --max-outstanding) MAX_OUTSTANDING="$2"; shift 2 ;;
+    --no-prefetch) NO_PREFETCH=true; shift ;;
+    --no-async) NO_ASYNC=true; shift ;;
     -h|--help)
       echo "NeuralWave E2E Streaming Inference"
       echo "Usage: $0 [options]"
@@ -86,6 +101,12 @@ while [[ $# -gt 0 ]]; do
       echo "  --iwp-save-interval N      Save IWP every N steps (default: 1)"
       echo "  --save-iwp-label           Also save label IWP for comparison"
       echo "  --output-params PARAMS     Params to save, e.g. 'swh,mwd,mwp,stokes'"
+      echo ""
+      echo "Threading pipeline options:"
+      echo "  --num-workers N            Post-processing thread pool workers (default: 2)"
+      echo "  --max-outstanding N        Max queued post-processing tasks (default: 4)"
+      echo "  --no-prefetch              Disable data prefetch thread"
+      echo "  --no-async                 Disable async post-processing (serial fallback)"
       exit 0
       ;;
     *) echo "Unknown option: $1"; exit 1 ;;
@@ -105,7 +126,7 @@ if [[ -z "$RESULTS_DIR" ]]; then
 fi
 
 # ---- Build command ----
-CMD="python inference_E2E.py"
+CMD="python inference_E2E_thread.py"
 CMD="$CMD --spectrum-dir \"$SPECTRUM_DIR\""
 CMD="$CMD --wave-nc \"$WAVE_NC\""
 CMD="$CMD --wind-nc \"$WIND_NC\""
@@ -127,6 +148,12 @@ if [[ -n "$CHECKPOINT_INI_STATE" ]]; then CMD="$CMD --checkpoint-ini-state \"$CH
 CMD="$CMD --iwp-save-interval $IWP_SAVE_INTERVAL"
 if [[ "$SAVE_IWP_LABEL" == true ]]; then CMD="$CMD --save-iwp-label"; fi
 if [[ -n "$OUTPUT_PARAMS" ]]; then CMD="$CMD --output-params \"$OUTPUT_PARAMS\""; fi
+
+# Threading pipeline
+CMD="$CMD --num-workers $NUM_WORKERS"
+CMD="$CMD --max-outstanding $MAX_OUTSTANDING"
+if [[ "$NO_PREFETCH" == true ]]; then CMD="$CMD --no-prefetch"; fi
+if [[ "$NO_ASYNC" == true ]]; then CMD="$CMD --no-async"; fi
 
 # ---- Print config ----
 echo "=========================================="
@@ -151,6 +178,11 @@ echo "Checkpoint Ini State: $CHECKPOINT_INI_STATE"
 echo "IWP Save Interval:    $IWP_SAVE_INTERVAL"
 echo "Save IWP Label:       $SAVE_IWP_LABEL"
 echo "Output Params:        $OUTPUT_PARAMS"
+echo "------------------------------------------"
+echo "Num Workers:          $NUM_WORKERS"
+echo "Max Outstanding:      $MAX_OUTSTANDING"
+echo "No Prefetch:          $NO_PREFETCH"
+echo "No Async:             $NO_ASYNC"
 echo "=========================================="
 echo "Command: $CMD"
 echo "=========================================="
