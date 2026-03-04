@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-End-to-End (E2E) Streaming Inference for NeuralWave — **Threaded Pipeline**
+End-to-End (E2E) Streaming Inference for NeuralWave
 
 逐时间步流式推理：以 START_DATE（或 checkpoint）为起点逐小时自回归推进到 END_DATE，
 每步仅保留 spec_next，按 CHECKPOINT_TIME 保存谱快照，按 IWP_SAVE_INTERVAL 保存积分参数，
 内存从 O(L × W × H × D × F) 降至 O(W × H × D × F)。
 
-**多线程优化 (相比 inference_E2E.py)**
+**多线程优化**
   1. StepDataPrefetcher   – 后台线程预取下一步的 NC 数据（I/O 与 GPU 推理重叠）
   2. AsyncPostProcessor   – 线程池异步执行 RMSE/IWP 计算 + 文件保存（CPU 后处理与 GPU 推理重叠）
   3. Semaphore 背压控制   – 防止 GPU 产出速度远快于后处理导致内存膨胀
@@ -95,7 +95,7 @@ def setup_directories(results_dir: str):
 
 
 # ============================================================================
-# Model loading (kept from original)
+# Model loading
 # ============================================================================
 
 def load_model(
@@ -139,7 +139,7 @@ def load_model(
 
 
 # ============================================================================
-# RMSE helpers (kept from original)
+# RMSE helpers
 # ============================================================================
 
 def _rmse_masked(pred: np.ndarray, label: np.ndarray, mask: np.ndarray):
@@ -169,7 +169,7 @@ def _circular_rmse_deg_masked(pred_deg: np.ndarray, label_deg: np.ndarray, mask:
 
 
 # ============================================================================
-# Output params helpers (kept from original)
+# Output params helpers
 # ============================================================================
 
 def _parse_output_params(output_params: Optional[Set[str] | str]) -> Optional[Set[str]]:

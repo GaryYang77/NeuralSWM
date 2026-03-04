@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ============================================================================
-# NeuralWave End-to-End (E2E) Streaming Inference Script — Threaded Pipeline
+# NeuralWave End-to-End (E2E) Streaming Inference Script
 #
 # 逐时间步流式推理：以 START_DATE（或 checkpoint）为起点逐小时自回归推进到
 # END_DATE，每步仅保留 spec_next，按 CHECKPOINT_TIME 保存谱快照，按
