@@ -37,7 +37,7 @@ import warnings
 
 from utils.norm_utils import load_input_norm
 from neuralwave import NeuralWave
-from utils.utils import calculate_wave_parameters, calculate_stokes_drift_vector_e2e
+from utils.utils import calculate_wave_parameters, calculate_stokes_drift_vector_e2e, _wavenumber_from_omega_np
 from dataset_source import StepWiseDataProvider
 
 torch.cuda.empty_cache()
@@ -69,9 +69,11 @@ class _SuppressIndexWarning(logging.Filter):
 
 logging.getLogger().addFilter(_SuppressIndexWarning())
 
-# 全局锁：串行化所有 HDF5/NetCDF I/O，防止多线程并发访问导致 segfault
-# （HDF5 库默认非线程安全，除非编译时开启 --enable-threadsafe）
-_nc_io_lock = threading.Lock()
+# 读写分离锁：GRIB 解码不依赖 HDF5，无需加锁
+# _nc_read_lock  — 保护 ERA5 预开 NC handle 的 .sel() 读操作（短暂持锁）
+# _nc_write_lock — 保护 checkpoint NC 写操作（频率低，一般一个月一次）
+_nc_read_lock = threading.Lock()
+_nc_write_lock = threading.Lock()
 
 
 # ============================================================================
@@ -325,11 +327,89 @@ def _save_iwp_nc(
     return path
 
 
+def _save_iwp_npy(
+    params: Dict[str, np.ndarray],
+    mask_2d: np.ndarray,
+    timestamp: pd.Timestamp,
+    ds_info: Dict,
+    save_dir: str,
+    output_params_resolved: Optional[Set[str]],
+):
+    """保存一步的积分参数到 IWP_yyyymmdd_hh.npz（无需 HDF5 锁）。"""
+    save_dict: Dict[str, Any] = {}
+    if output_params_resolved is None:
+        params_to_save = list(params.keys())
+    else:
+        params_to_save = [p for p in output_params_resolved if p in params]
+    for p in params_to_save:
+        save_dict[p] = params[p]
+    save_dict['mask'] = mask_2d.astype(np.uint8)
+    save_dict['lon'] = ds_info['lon']
+    save_dict['lat'] = ds_info['lat']
+    save_dict['timestamp'] = str(timestamp)
+
+    filename = f"IWP_{timestamp.strftime('%Y%m%d_%H')}.npz"
+    path = os.path.join(save_dir, filename)
+    np.savez(path, **save_dict)
+    return path
+
+
+def _precompute_stokes_weights(
+    freq: np.ndarray,
+    theta: np.ndarray,
+    depth_1wh: np.ndarray,
+    g: float = 9.81,
+) -> Dict[str, np.ndarray]:
+    """预计算 Stokes drift 所需的权重矩阵（一次性 Newton 迭代），避免每步重复计算。
+
+    Parameters
+    ----------
+    freq   : [F]
+    theta  : [D] degrees
+    depth_1wh : [1, W, H]  静态水深
+
+    Returns
+    -------
+    dict with 'weight_full' [1,W,H,1,F], 'cos_term' [1,1,1,D,1], 'sin_term' [1,1,1,D,1]
+    """
+    dtheta = np.abs(theta[1] - theta[0]) * np.pi / 180.0
+    df = np.diff(freq, prepend=freq[0:1])
+    theta_rad = theta * np.pi / 180.0
+    omega = 2 * np.pi * freq
+
+    # Newton 迭代求波数 k — 仅此一次
+    k = _wavenumber_from_omega_np(omega, depth_1wh, g=g)  # [1, W, H, F]
+
+    omega_r = omega.reshape((1,) * (k.ndim - 1) + omega.shape)          # [1,1,1,F]
+    depth_exp = np.asarray(depth_1wh)[..., None]                         # [1,W,H,1]
+    weight = (2 * g * k / (omega_r * np.tanh(2 * k * depth_exp) + 1e-16)) * k  # [1,W,H,F]
+
+    df_b = df.reshape((1,) * (weight.ndim - 1) + df.shape)               # [1,1,1,F]
+    weight_full = weight * df_b * dtheta                                  # [1,W,H,F]
+    weight_full = weight_full[:, :, :, None, :]                           # [1,W,H,1,F]
+
+    cos_term = np.cos(theta_rad)[None, None, None, :, None]              # [1,1,1,D,1]
+    sin_term = np.sin(theta_rad)[None, None, None, :, None]              # [1,1,1,D,1]
+
+    return {'weight_full': weight_full, 'cos_term': cos_term, 'sin_term': sin_term}
+
+
+def _fast_stokes_drift(
+    spectra_np: np.ndarray,
+    stokes_cache: Dict[str, np.ndarray],
+) -> Dict[str, np.ndarray]:
+    """使用预计算权重的快速 Stokes drift。spectra: [1, W, H, D, F]"""
+    u = np.sum(spectra_np * stokes_cache['weight_full'] * stokes_cache['cos_term'], axis=(-2, -1))
+    v = np.sum(spectra_np * stokes_cache['weight_full'] * stokes_cache['sin_term'], axis=(-2, -1))
+    return {'u_st': u, 'v_st': v}
+
+
 def _compute_iwp_single_step(
     spec: torch.Tensor,
     bathy: np.ndarray,
     ds_info: Dict,
     output_params_resolved: Optional[Set[str]],
+    stokes_cache: Optional[Dict[str, np.ndarray]] = None,
 ) -> Dict[str, np.ndarray]:
     """对单步 spec [1, W, H, D, F] 计算积分参数，返回 {name: [W, H]}。"""
     spec_np = spec.detach().cpu().numpy()
@@ -345,10 +425,13 @@ def _compute_iwp_single_step(
                      ('stokes_u' in output_params_resolved) or \
                      ('stokes_v' in output_params_resolved)
     if compute_stokes:
-        depth_np = bathy[np.newaxis]  # [1, W, H]
-        stokes = calculate_stokes_drift_vector_e2e(
-            spec_np, ds_info['freq'], ds_info['theta'], depth_np, use_dask=False,
-        )
+        if stokes_cache is not None:
+            stokes = _fast_stokes_drift(spec_np, stokes_cache)
+        else:
+            depth_np = bathy[np.newaxis]  # [1, W, H]
+            stokes = calculate_stokes_drift_vector_e2e(
+                spec_np, ds_info['freq'], ds_info['theta'], depth_np, use_dask=False,
+            )
         result['stokes_u'] = np.squeeze(stokes['u_st'], axis=0)
         result['stokes_v'] = np.squeeze(stokes['v_st'], axis=0)
 
@@ -375,7 +458,7 @@ class StepDataPrefetcher:
     def __init__(self, provider: StepWiseDataProvider, target_times: list):
         self._provider = provider
         self._times = list(target_times)
-        self._queue: queue.Queue = queue.Queue(maxsize=1)
+        self._queue: queue.Queue = queue.Queue(maxsize=2)
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._error: Optional[Exception] = None
@@ -386,14 +469,37 @@ class StepDataPrefetcher:
         self._thread.start()
 
     def _run(self):
-        """后台循环：依次加载每步数据放入队列。"""
+        """后台循环：依次加载每步数据放入队列。
+
+        I/O 拆分策略：
+          - GRIB/cfgrib 谱文件解码：不依赖 HDF5，**无锁**
+          - ERA5 NC handle .sel()：用 _nc_read_lock **短暂加锁**
+        """
         try:
             for ts in self._times:
                 if self._stop_event.is_set():
                     break
-                # 用 _nc_io_lock 保护 HDF5 读操作，防止与写线程并发导致 segfault
-                with _nc_io_lock:
-                    data = self._provider.load_step_data(ts)
+                # 1) GRIB 谱文件 — 无锁（cfgrib/eccodes 独立于 HDF5）
+                spec = self._provider._read_single_spectrum(ts)
+                spec = np.nan_to_num(spec, nan=0.0)
+
+                # 2) ERA5 强迫场 — 短暂读锁（保护预开 NC handle 的 .sel()）
+                with _nc_read_lock:
+                    era5 = self._provider._read_single_step_forcings(ts)
+
+                # 3) 组装 Tensor（与 load_step_data 一致）
+                spec_label = torch.from_numpy(spec).float().unsqueeze(0).unsqueeze(0)
+                forcings = torch.from_numpy(era5['forcings']).float().unsqueeze(0).unsqueeze(0)
+                bathy = torch.from_numpy(era5['bathy']).float().unsqueeze(0).unsqueeze(0)
+                mask = torch.from_numpy(era5['mask']).bool()
+                mask = mask.unsqueeze(0).unsqueeze(0).unsqueeze(-1)
+
+                data = {
+                    'spec_label': spec_label,
+                    'forcings': forcings,
+                    'bathy': bathy,
+                    'mask': mask,
+                }
                 self._queue.put(data)
         except Exception as e:
             self._error = e
@@ -441,10 +547,14 @@ class AsyncPostProcessor:
     def __init__(self, max_workers: int = 2, max_outstanding: int = 4):
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="PostProc")
         self._semaphore = threading.Semaphore(max_outstanding)
+        self._max_outstanding = max_outstanding
         self._futures: list[Future] = []
         self._results_queue: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
         self._first_error: Optional[BaseException] = None
+        self._submitted = 0
+        self._completed = 0
+        self._running = 0
 
     def submit(self, fn, *args, **kwargs):
         """提交一个后处理任务。受 semaphore 背压控制。"""
@@ -452,7 +562,12 @@ class AsyncPostProcessor:
         self._check_error()
         self._semaphore.acquire()  # 背压：若积压满则阻塞
 
+        with self._lock:
+            self._submitted += 1
+
         def _wrapped():
+            with self._lock:
+                self._running += 1
             try:
                 result = fn(*args, **kwargs)
                 self._results_queue.put(result)
@@ -464,6 +579,9 @@ class AsyncPostProcessor:
                         self._first_error = e
                 raise
             finally:
+                with self._lock:
+                    self._running -= 1
+                    self._completed += 1
                 self._semaphore.release()
 
         fut = self._pool.submit(_wrapped)
@@ -487,6 +605,30 @@ class AsyncPostProcessor:
         except queue.Empty:
             pass
         return latest
+
+    def collect_all(self) -> list[Dict]:
+        """非阻塞收集所有已完成结果。"""
+        results = []
+        try:
+            while True:
+                results.append(self._results_queue.get_nowait())
+        except queue.Empty:
+            pass
+        return results
+
+    def get_snapshot(self) -> Dict[str, int]:
+        """返回线程池拥挤度快照。"""
+        with self._lock:
+            submitted = self._submitted
+            completed = self._completed
+            running = self._running
+        return {
+            'submitted': submitted,
+            'completed': completed,
+            'running': running,
+            'outstanding': submitted - completed,
+            'max_outstanding': self._max_outstanding,
+        }
 
     def drain(self):
         """等待所有已提交任务完成，并传播异常。"""
@@ -519,19 +661,29 @@ def _postprocess_one_step(
     save_iwp_label: bool,
     save_checkpoint: bool,
     spec_pred_cpu_for_ckpt: Optional[np.ndarray],
+    save_as: str = 'nc',
+    stokes_cache: Optional[Dict[str, np.ndarray]] = None,
 ) -> Dict[str, Any]:
     """单步后处理（在后处理线程池中执行）。
 
     完成以下工作：
       1. calculate_wave_parameters → RMSE
       2. 按条件保存 IWP（prediction + optional label）
-      3. 按条件保存 checkpoint spectrum
+      3. 按条件保存 checkpoint spectrum（始终 NC 格式）
       4. 返回 RMSE 指标字典
+
+    Parameters (新增)
+    ----------
+    save_as : str
+        IWP 保存格式：'nc' 或 'npy'。'npy' 时无需 HDF5 锁。
+    stokes_cache : dict or None
+        由 _precompute_stokes_weights 预计算的权重，跳过 Newton 迭代。
 
     Returns
     -------
-    dict : {step, time, swh_rmse, mwd_rmse, mwp_rmse, has_nan}
+    dict : {step, time, swh_rmse, mwd_rmse, mwp_rmse, has_nan, post_time}
     """
+    t0 = time.perf_counter()
     freq = ds_info['freq']
     theta = ds_info['theta']
 
@@ -551,9 +703,9 @@ def _postprocess_one_step(
                     f"SWH_RMSE={swh_rmse:.3f}m  MWD_RMSE={mwd_rmse:.2f}°  MWP_RMSE={mwp_rmse:.3f}s"
                     f"{' [NaN!]' if has_nan else ''}")
 
-    # --- Checkpoint spectrum save（用 _nc_io_lock 保护 NC 写操作）---
+    # --- Checkpoint spectrum save（始终 NC，用 _nc_write_lock 保护）---
     if save_checkpoint and spec_pred_cpu_for_ckpt is not None:
-        with _nc_io_lock:
+        with _nc_write_lock:
             _save_checkpoint_spectrum(spec_pred_cpu_for_ckpt, current_time, ds_info, results_dir)
 
     # --- IWP save ---
@@ -569,31 +721,51 @@ def _postprocess_one_step(
                          ('stokes_u' in resolved_output) or \
                          ('stokes_v' in resolved_output)
         if compute_stokes:
-            depth_np = bathy_np[np.newaxis]
-            stokes = calculate_stokes_drift_vector_e2e(
-                spec_pred_np, freq, theta, depth_np, use_dask=False,
-            )
+            if stokes_cache is not None:
+                stokes = _fast_stokes_drift(spec_pred_np, stokes_cache)
+            else:
+                depth_np = bathy_np[np.newaxis]
+                stokes = calculate_stokes_drift_vector_e2e(
+                    spec_pred_np, freq, theta, depth_np, use_dask=False,
+                )
             pred_iwp['stokes_u'] = np.squeeze(stokes['u_st'], axis=0)
             pred_iwp['stokes_v'] = np.squeeze(stokes['v_st'], axis=0)
 
-        with _nc_io_lock:
-            _save_iwp_nc(
+        _save_fn = _save_iwp_npy if save_as == 'npy' else _save_iwp_nc
+        if save_as == 'npy':
+            # npy 不依赖 HDF5，无需锁
+            _save_fn(
                 pred_iwp, mask_2d_np, current_time, ds_info,
                 os.path.join(results_dir, "integral_parameters", "prediction"),
                 resolved_output,
             )
+        else:
+            with _nc_write_lock:
+                _save_fn(
+                    pred_iwp, mask_2d_np, current_time, ds_info,
+                    os.path.join(results_dir, "integral_parameters", "prediction"),
+                    resolved_output,
+                )
 
         # Label IWP (optional)
         if save_iwp_label:
             label_iwp = _compute_iwp_single_step(
-                torch.from_numpy(spec_label_np).float(), bathy_np, ds_info, resolved_output,
+                torch.from_numpy(spec_label_np).float(), bathy_np, ds_info,
+                resolved_output, stokes_cache=stokes_cache,
             )
-            with _nc_io_lock:
-                _save_iwp_nc(
+            if save_as == 'npy':
+                _save_fn(
                     label_iwp, mask_2d_np, current_time, ds_info,
                     os.path.join(results_dir, "integral_parameters", "label"),
                     resolved_output,
                 )
+            else:
+                with _nc_write_lock:
+                    _save_fn(
+                        label_iwp, mask_2d_np, current_time, ds_info,
+                        os.path.join(results_dir, "integral_parameters", "label"),
+                        resolved_output,
+                    )
 
     return {
         'step': step,
@@ -602,6 +774,7 @@ def _postprocess_one_step(
         'mwd_rmse': mwd_rmse,
         'mwp_rmse': mwp_rmse,
         'has_nan': has_nan,
+        'post_time': time.perf_counter() - t0,
     }
 
 
@@ -633,6 +806,8 @@ def run_e2e_inference(
     max_outstanding: int = 4,
     enable_prefetch: bool = True,
     enable_async: bool = True,
+    eval_mode: bool = False,
+    save_as: str = 'nc',
 ):
     """E2E 逐时间步流式推理主函数（多线程流水线版本）。
 
@@ -655,7 +830,15 @@ def run_e2e_inference(
         是否启用数据预取线程（False 则回退为主线程同步加载）
     enable_async : bool
         是否启用异步后处理（False 则回退为串行后处理）
+    eval_mode : bool
+        是否开启性能评估监控（实时输出 pre/gpu/post 耗时与线程拥挤度）
+    save_as : str
+        IWP 保存格式：'nc' 或 'npy'。'npy' 时无需 HDF5 锁，写入速度显著提升。
     """
+    # 校验 save_as
+    save_as = save_as.strip().lower()
+    if save_as not in ('nc', 'npy'):
+        raise ValueError(f"--save-as must be 'nc' or 'npy', got '{save_as}'")
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
     logger.info(f"Using device: {device}")
 
@@ -701,6 +884,22 @@ def run_e2e_inference(
 
     # 5. 解析 output_params
     resolved_output = _resolve_output_params(output_params)
+    logger.info(f"IWP save format: {save_as}")
+
+    # 5.5 预计算 Stokes drift 权重（水深为静态场，仅计算一次即可避免每步 Newton 迭代）
+    stokes_cache: Optional[Dict[str, np.ndarray]] = None
+    try:
+        with _nc_read_lock:
+            init_era5 = provider._read_single_step_forcings(effective_start)
+        init_bathy = init_era5['bathy']  # [W, H]
+        logger.info(f"Pre-computing Stokes drift weights (bathy shape={init_bathy.shape})...")
+        stokes_cache = _precompute_stokes_weights(
+            ds_info['freq'], ds_info['theta'], init_bathy[np.newaxis], g=9.81,
+        )
+        logger.info("Stokes drift weights cached (Newton iteration done once).")
+    except Exception as e:
+        logger.warning(f"Failed to precompute Stokes weights, will fallback to per-step Newton: {e}")
+        stokes_cache = None
 
     # 6. 构建时间轴
     effective_start = pd.Timestamp(start_date)
@@ -741,7 +940,7 @@ def run_e2e_inference(
     if enable_prefetch:
         prefetcher = StepDataPrefetcher(provider, target_times)
         prefetcher.start()
-        logger.info(f"Prefetch thread started (queue_size=1)")
+        logger.info(f"Prefetch thread started (queue_size=2)")
 
     # ---- 初始化 AsyncPostProcessor ----
     postprocessor: Optional[AsyncPostProcessor] = None
@@ -754,21 +953,38 @@ def run_e2e_inference(
 
     t_loop_start = time.perf_counter()
 
+    # ---- Eval monitor accumulators ----
+    pre_total = 0.0
+    infer_total = 0.0
+    post_total = 0.0
+    pre_count = 0
+    infer_count = 0
+    post_count = 0
+
     try:
         pbar = tqdm(range(total_steps), desc="E2E Inference", unit="step")
         for step in pbar:
             current_time = target_times[step]
 
             # ---- A. 获取数据（预取 or 同步）----
+            t_pre_start = time.perf_counter()
             if prefetcher is not None:
                 step_data = prefetcher.get()
             else:
-                # 同步加载（无预取时仍需加锁以防与异步后处理的 NC 写冲突）
-                if enable_async:
-                    with _nc_io_lock:
-                        step_data = provider.load_step_data(current_time)
-                else:
-                    step_data = provider.load_step_data(current_time)
+                # 同步加载：拆分 GRIB(无锁) + ERA5(读锁)
+                spec_sync = provider._read_single_spectrum(current_time)
+                spec_sync = np.nan_to_num(spec_sync, nan=0.0)
+                with _nc_read_lock:
+                    era5_sync = provider._read_single_step_forcings(current_time)
+                step_data = {
+                    'spec_label': torch.from_numpy(spec_sync).float().unsqueeze(0).unsqueeze(0),
+                    'forcings': torch.from_numpy(era5_sync['forcings']).float().unsqueeze(0).unsqueeze(0),
+                    'bathy': torch.from_numpy(era5_sync['bathy']).float().unsqueeze(0).unsqueeze(0),
+                    'mask': torch.from_numpy(era5_sync['mask']).bool().unsqueeze(0).unsqueeze(0).unsqueeze(-1),
+                }
+            pre_dt = time.perf_counter() - t_pre_start
+            pre_total += pre_dt
+            pre_count += 1
 
             forcings = step_data['forcings']      # [1, 1, W, H, 3]
             bathy = step_data['bathy']            # [1, 1, W, H]
@@ -776,6 +992,7 @@ def run_e2e_inference(
             mask_full = step_data['mask']         # [1, 1, W, H, 1]
 
             # ---- B. GPU 推理 ----
+            t_infer_start = time.perf_counter()
             with torch.no_grad():
                 environments = {
                     'depth': bathy[:, 0].squeeze(-1).to(device),
@@ -808,6 +1025,9 @@ def run_e2e_inference(
                 logger.warning(f"Step {step} ({current_time}): NaN detected in spec_next!")
 
             spec_next_cpu = spec_next.detach().cpu()
+            infer_dt = time.perf_counter() - t_infer_start
+            infer_total += infer_dt
+            infer_count += 1
 
             # ---- D. 准备后处理所需的 numpy 数据（全在主线程，避免线程安全问题）----
             spec_pred_np = spec_next_cpu.numpy().copy()    # [1, W, H, D, F] — copy 确保独立
@@ -840,30 +1060,84 @@ def run_e2e_inference(
                 save_iwp_label=save_iwp_label,
                 save_checkpoint=save_checkpoint,
                 spec_pred_cpu_for_ckpt=spec_ckpt_np,
+                save_as=save_as,
+                stokes_cache=stokes_cache,
             )
 
             if postprocessor is not None:
                 # 异步提交（受背压控制；内部会检查之前任务是否出错）
                 postprocessor.submit(_postprocess_one_step, **postproc_kwargs)
 
-                # 非阻塞收集 tqdm 指标（显示最近一个已完成步的 RMSE）
-                metrics = postprocessor.try_collect()
+                # 非阻塞收集所有已完成结果
+                completed_metrics = postprocessor.collect_all()
+                metrics = completed_metrics[-1] if completed_metrics else None
+                for m in completed_metrics:
+                    if 'post_time' in m and m['post_time'] is not None:
+                        post_total += float(m['post_time'])
+                        post_count += 1
+
+                postfix = {}
                 if metrics is not None:
-                    pbar.set_postfix(
+                    postfix.update(
                         time=str(metrics['time']),
                         swh=f"{metrics['swh_rmse']:.3f}m",
                         mwd=f"{metrics['mwd_rmse']:.2f}°",
                         mwp=f"{metrics['mwp_rmse']:.3f}s",
                     )
+
+                if eval_mode:
+                    snapshot = postprocessor.get_snapshot()
+                    avg_pre_s = (pre_total / max(pre_count, 1))
+                    avg_infer_s = (infer_total / max(infer_count, 1))
+                    avg_post_s = (post_total / max(post_count, 1)) if post_count > 0 else np.nan
+                    postfix.update(
+                        pre_s=f"{avg_pre_s:.2f}",
+                        infer_s=f"{avg_infer_s:.2f}",
+                        post_s=(f"{avg_post_s:.2f}" if post_count > 0 else "NA"),
+                        q=f"{snapshot['outstanding']}/{snapshot['max_outstanding']}",
+                        run=f"{snapshot['running']}/{num_workers}",
+                    )
+
+                    if step % 50 == 0 or step == total_steps - 1:
+                        logger.info(
+                            "[EVAL] step=%d/%d avg(s): pre=%.2f infer=%.2f post=%s | postproc outstanding=%d/%d running=%d/%d",
+                            step,
+                            total_steps,
+                            avg_pre_s,
+                            avg_infer_s,
+                            f"{avg_post_s:.2f}" if post_count > 0 else "NA",
+                            snapshot['outstanding'],
+                            snapshot['max_outstanding'],
+                            snapshot['running'],
+                            num_workers,
+                        )
+
+                if postfix:
+                    pbar.set_postfix(**postfix)
             else:
                 # 串行回退
                 result = _postprocess_one_step(**postproc_kwargs)
-                pbar.set_postfix(
+                post_total += float(result.get('post_time', 0.0))
+                post_count += 1
+
+                postfix = dict(
                     time=str(result['time']),
                     swh=f"{result['swh_rmse']:.3f}m",
                     mwd=f"{result['mwd_rmse']:.2f}°",
                     mwp=f"{result['mwp_rmse']:.3f}s",
                 )
+                if eval_mode:
+                    avg_pre_s = (pre_total / max(pre_count, 1))
+                    avg_infer_s = (infer_total / max(infer_count, 1))
+                    avg_post_s = (post_total / max(post_count, 1))
+                    postfix.update(
+                        pre_s=f"{avg_pre_s:.2f}",
+                        infer_s=f"{avg_infer_s:.2f}",
+                        post_s=f"{avg_post_s:.2f}",
+                        q="0/0",
+                        run="0/0",
+                    )
+                pbar.set_postfix(**postfix)
 
             # ---- F. 释放中间张量，仅保留 spec_next (GPU) ----
             del step_data, forcings, bathy, spec_label, mask_full, mask
@@ -874,6 +1148,12 @@ def run_e2e_inference(
         if postprocessor is not None:
             logger.info("Draining post-processing queue...")
             postprocessor.drain()
+            # 收集 drain 期间完成的结果，补全 post 统计
+            completed_metrics = postprocessor.collect_all()
+            for m in completed_metrics:
+                if 'post_time' in m and m['post_time'] is not None:
+                    post_total += float(m['post_time'])
+                    post_count += 1
 
     finally:
         # ---- Graceful cleanup ----
@@ -892,6 +1172,17 @@ def run_e2e_inference(
     logger.info(f"  Wall time : {elapsed:.1f}s ({elapsed / total_steps:.3f}s/step)")
     logger.info(f"  Pipeline  : prefetch={'ON' if enable_prefetch else 'OFF'}, "
                 f"async={'ON' if enable_async else 'OFF'}, workers={num_workers}")
+    if eval_mode:
+        avg_pre_ms = (pre_total / max(pre_count, 1))
+        avg_infer_ms = (infer_total / max(infer_count, 1))
+        avg_post_ms = (post_total / max(post_count, 1)) if post_count > 0 else float('nan')
+        logger.info("  [EVAL] Stage mean per-step time (s):")
+        logger.info(f"    pre       : {avg_pre_ms:.3f}  (n={pre_count})")
+        logger.info(f"    gpu_infer : {avg_infer_ms:.3f}  (n={infer_count})")
+        if post_count > 0:
+            logger.info(f"    post      : {avg_post_ms:.3f}  (n={post_count})")
+        else:
+            logger.info("    post      : N/A (no completed post step)")
     logger.info(f"  Results dir: {results_dir}")
     logger.info("=" * 60)
 
@@ -986,6 +1277,10 @@ Examples:
                         help='Disable data prefetch thread (fallback to sync loading)')
     parser.add_argument('--no-async', action='store_true',
                         help='Disable async post-processing (fallback to serial mode)')
+    parser.add_argument('--eval', action='store_true',
+                        help='Enable runtime eval monitor for pre/gpu/post timing and thread congestion')
+    parser.add_argument('--save-as', type=str, default='nc', choices=['nc', 'npy'],
+                        help="IWP save format: 'nc' (default) or 'npy' (lock-free, faster)")
 
     args = parser.parse_args()
 
@@ -1018,9 +1313,10 @@ Examples:
         norm_stats_path=args.norm_stats_path,
         input_norm_path=args.input_norm_path,
         output_params=output_params_set,
-        # 多线程参数
         num_workers=args.num_workers,
         max_outstanding=args.max_outstanding,
         enable_prefetch=not args.no_prefetch,
         enable_async=not args.no_async,
+        eval_mode=args.eval,
+        save_as=args.save_as,
     )

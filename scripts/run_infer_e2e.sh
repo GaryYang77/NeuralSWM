@@ -42,10 +42,12 @@ SAVE_IWP_LABEL=true        # also save label IWP
 OUTPUT_PARAMS=""            # e.g. "swh,mwd,mwp,stokes"
 
 # Threading pipeline
-NUM_WORKERS=2               # post-processing thread pool workers
-MAX_OUTSTANDING=4           # max queued post-processing tasks (backpressure)
+NUM_WORKERS=4               # post-processing thread pool workers
+MAX_OUTSTANDING=8           # max queued post-processing tasks (backpressure)
 NO_PREFETCH=false           # disable data prefetch thread
 NO_ASYNC=false              # disable async post-processing
+EVAL=false                  # enable runtime timing/congestion monitor
+SAVE_AS="npy"               # IWP save format: 'nc' or 'npy' (npy = lock-free, faster)
 
 # ---- Parse CLI args ----
 while [[ $# -gt 0 ]]; do
@@ -73,6 +75,8 @@ while [[ $# -gt 0 ]]; do
     --max-outstanding) MAX_OUTSTANDING="$2"; shift 2 ;;
     --no-prefetch) NO_PREFETCH=true; shift ;;
     --no-async) NO_ASYNC=true; shift ;;
+    --eval) EVAL=true; shift ;;
+    --save-as) SAVE_AS="$2"; shift 2 ;;
     -h|--help)
       echo "NeuralWave E2E Streaming Inference"
       echo "Usage: $0 [options]"
@@ -107,6 +111,8 @@ while [[ $# -gt 0 ]]; do
       echo "  --max-outstanding N        Max queued post-processing tasks (default: 4)"
       echo "  --no-prefetch              Disable data prefetch thread"
       echo "  --no-async                 Disable async post-processing (serial fallback)"
+      echo "  --eval                     Enable runtime timing/congestion monitor"
+      echo "  --save-as FORMAT           IWP save format: 'nc' or 'npy' (default: npy)"
       exit 0
       ;;
     *) echo "Unknown option: $1"; exit 1 ;;
@@ -154,6 +160,8 @@ CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --max-outstanding $MAX_OUTSTANDING"
 if [[ "$NO_PREFETCH" == true ]]; then CMD="$CMD --no-prefetch"; fi
 if [[ "$NO_ASYNC" == true ]]; then CMD="$CMD --no-async"; fi
+if [[ "$EVAL" == true ]]; then CMD="$CMD --eval"; fi
+if [[ -n "$SAVE_AS" ]]; then CMD="$CMD --save-as $SAVE_AS"; fi
 
 # ---- Print config ----
 echo "=========================================="
@@ -183,6 +191,8 @@ echo "Num Workers:          $NUM_WORKERS"
 echo "Max Outstanding:      $MAX_OUTSTANDING"
 echo "No Prefetch:          $NO_PREFETCH"
 echo "No Async:             $NO_ASYNC"
+echo "Eval Monitor:         $EVAL"
+echo "Save As:              $SAVE_AS"
 echo "=========================================="
 echo "Command: $CMD"
 echo "=========================================="
