@@ -62,8 +62,8 @@ def set_trainable_by_class(
     set_eval: bool | None = None,
 ) -> tuple[int, int]:
     """
-    按类名批量设置 requires_grad；如果提供 attr，则仅对该子模块生效。
-    返回 (受影响的参数数量, 命中的模块数量)。
+    Batch set requires_grad by class name; if attr is provided, only applies to that submodule.
+    Returns (number of affected parameters, number of hit modules).
     """
     affected_params = 0
     hit_modules = 0
@@ -230,8 +230,9 @@ def train_model(
                 # weighted_sq_error = (diff ** 2) * weights
                 # loss_ = torch.masked_select(weighted_sq_error, loss_mask).mean()
 
-                # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
-                # 他们的true都是海洋点，false都是陆地点。
+                # Distinguish between sparse_mask and mask: mask is for land and boundary conditions,
+                # sparse_mask is for loss calculation, but mask is a subset of sparse_mask.
+                # Both have True for ocean points and False for land points.
                 loss = loss_func(torch.masked_select(spec_output_rollout, loss_mask), torch.masked_select(spec_label, loss_mask)).mean()
             
             train_loss_sum += loss.item()
@@ -252,12 +253,12 @@ def train_model(
 
         epoch_train_loss = train_loss_sum / len(train_loader)
 
-        # --- 验证部分 (保持不变，它不在 profiler 的监控范围内) ---
+        # --- Validation (unchanged, outside profiler scope) ---
         for m in region_models.values():
             m.eval()
         val_loss_sum = 0
         with torch.no_grad():
-            # 为了性能，验证集也可以用 Prefetcher
+            # For performance, validation set can also use Prefetcher
             val_prefetcher = Prefetcher(val_loader, device)
             for batch_v in val_prefetcher:
                 if len(batch_v) == 7:
@@ -299,8 +300,9 @@ def train_model(
                         boundary_condition=boundary_condition_v
                     )
                     spec_output_rollout_v[:, step] = spec_next_v
-                # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
-                # 他们的true都是海洋点，false都是陆地点。
+                # Distinguish between sparse_mask and mask: mask is for land and boundary conditions,
+                # sparse_mask is for loss calculation, but mask is a subset of sparse_mask.
+                # Both have True for ocean points and False for land points.
                 loss_mask_v = sparse_mask_v.unsqueeze(-1)
                 # 验证集不打算进行归一化
                 # if norm_mean is not None and norm_std is not None:
@@ -622,16 +624,16 @@ if __name__ == '__main__':
         param = shared_param
         default_shell = region_models[default_region_name]
         if param is None or not hasattr(param, "compute_input_norm"):
-            logger.info("当前参数化不支持输入归一化，跳过 input_norm")
+            logger.info("Current parameterization does not support input normalization, skipping input_norm")
         else:
             if os.path.exists(norm_path):
                 input_norm = load_input_norm(norm_path, device)
-                logger.info(f"加载已有输入归一化参数: {norm_path}, mode={input_norm.get('mode', 'scale')}")
+                logger.info(f"Loaded existing input normalization params: {norm_path}, mode={input_norm.get('mode', 'scale')}")
             else:
-                logger.info(f"未找到归一化参数，将基于缓存数据计算并保存到: {norm_path}")
+                logger.info(f"Normalization params not found, will compute and save to: {norm_path}")
                 stats = param.compute_input_norm(train_loader, default_shell, device)
                 if stats is NotImplemented:
-                    logger.info("当前参数化未实现 compute_input_norm，跳过输入归一化")
+                    logger.info("Current parameterization does not implement compute_input_norm, skipping input normalization")
                 else:
                     if len(stats) == 3:
                         min_vals, scale, mode = stats
@@ -642,7 +644,7 @@ if __name__ == '__main__':
                     input_norm = {"mode": mode, "scale": scale.to(device), "min": min_vals.to(device)}
                     if features is not None:
                         input_norm["features"] = features
-                    logger.info(f"已计算并保存输入归一化参数: mode={mode}, features={features}")
+                    logger.info(f"Computed and saved input normalization params: mode={mode}, features={features}")
 
     def _assert_parameterization_shared(shared_param_obj, models_dict):
         shared_ids = {id(p) for p in shared_param_obj.parameters()}

@@ -29,23 +29,20 @@ from visualization import (create_comprehensive_visualization_from_params,
                            create_overall_visualizations)
 from dataloader_source import create_infer_dataloader
 
-torch.cuda.empty_cache()                     # 释放缓存
-torch.cuda.reset_peak_memory_stats()         # 重置统计
+torch.cuda.empty_cache()
+torch.cuda.reset_peak_memory_stats()
 
-# 忽略非关键警告
 import warnings
 warnings.filterwarnings("ignore")
 
-# 配置日志记录器
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# 为配备 Tensor Cores 的 GPU 开启 TF32 加速，以获得更好的性能
+# Enable TF32 on GPUs with Tensor Cores for better performance
 torch.set_float32_matmul_precision('high')
 torch.compiler.cudagraph_mark_step_begin()
 
-# 屏蔽 cfgrib/eccodes 的无关 WARNING 
-# 提升相关库的日志级别，减少不必要的 WARNING
+# Suppress irrelevant cfgrib/eccodes warnings
 logging.getLogger("cfgrib").setLevel(logging.ERROR)
 logging.getLogger("eccodes").setLevel(logging.ERROR)
 logging.getLogger("ecCodes").setLevel(logging.ERROR)
@@ -53,22 +50,22 @@ logging.getLogger("ecCodes").setLevel(logging.ERROR)
 class _SuppressIndexWarning(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         msg = str(record.getMessage())
-        # 丢弃包含该提示的日志记录
+        # Discard log records containing this specific message
         if "Ignoring index file" in msg and "incompatible with GRIB file" in msg:
             return False
         return True
 
-# 将过滤器加到根 logger，这样所有 handler 都应用
+# Add filter to root logger so all handlers apply
 logging.getLogger().addFilter(_SuppressIndexWarning())
 
 def setup_directories(results_dir: str):
-    """创建所有必要的输出目录"""
+    """Create all required output directories."""
     logger.info(f"Setting up results directory at: {results_dir}")
     for subdir in ["integral_parameters", "sample_spectra", "visualizations", "metrics", "logs"]:
         os.makedirs(os.path.join(results_dir, subdir), exist_ok=True)
 
 def load_dataset_info(data_path: str) -> Dict:
-    """从数据文件中加载维度、坐标等元数据"""
+    """Load dimensions, coordinates and other metadata from the data file."""
     logger.info(f"Loading dataset info from: {data_path}")
     with xr.open_dataset(data_path) as ds:
         info = {
@@ -90,11 +87,11 @@ def save_results_and_visualize(
     create_viz_for_samples: Optional[List[int]] = None,
     output_params: Optional[set[str]] = None,
 ):
-    """保存积分参数、聚合指标并触发所有可视化"""
+    """Save integral parameters, aggregate metrics and trigger all visualizations."""
     logger.info("Saving integral parameters and calculating metrics...")
     
-    # 合并所有批次的数据
-    all_indices = []  # 对应数据集中 sample 的原始索引（与 arrays 第 0 维对齐）
+    # Merge data across all batches
+    all_indices = []  # Original sample indices in the dataset (aligned with arrays axis 0)
     base_params = ['swh', 'mwd', 'mwp']
     if params_list:
         for key in params_list[0]['predictions'].keys():
@@ -105,7 +102,7 @@ def save_results_and_visualize(
     all_masks = []
     all_actual_times = []
     all_forcings = []
-    all_stability = []  # [num_samples_in_all_batches, lead_time]，1=稳定，0=出现NaN
+    all_stability = []  # [num_samples_in_all_batches, lead_time], 1=stable, 0=NaN
 
     for batch_params in params_list:
         all_indices.extend(batch_params['indices'])
@@ -117,7 +114,6 @@ def save_results_and_visualize(
         all_masks.append(batch_params['mask'])
         all_actual_times.append(batch_params['actual_times'])
         all_forcings.append(batch_params['forcings'])
-        # 新增：收集稳定性矩阵
         if 'stability' in batch_params:
             all_stability.append(batch_params['stability'])
 
@@ -128,23 +124,22 @@ def save_results_and_visualize(
             all_label_params[param] = np.concatenate(all_label_params[param], axis=0)
     all_masks = np.concatenate(all_masks, axis=0)
     all_actual_times = np.concatenate(all_actual_times, axis=0)
-    all_forcings = np.concatenate(all_forcings, axis=0)  # 合并强迫场数据
+    all_forcings = np.concatenate(all_forcings, axis=0)
     if len(all_stability) > 0:
         all_stability = np.concatenate(all_stability, axis=0).astype(np.uint8)
     else:
-        # 若意外缺失，则假定全部稳定（向后兼容）
+        # If missing, assume all stable (backward compatibility)
         all_stability = np.ones((len(all_indices), lead_time), dtype=np.uint8)
 
-    # 统计与保存稳定性矩阵
-    total_samples = len(all_indices)
+    total_samples= len(all_indices)
     stable_steps_per_sample = all_stability.sum(axis=1)  # [N]
-    sample_valid_mask = (stable_steps_per_sample == lead_time)  # 全部 step 稳定才保留
+    sample_valid_mask = (stable_steps_per_sample == lead_time)  # only keep samples stable at all steps
     num_unstable = int((~sample_valid_mask).sum())
     avg_stable_steps = float(stable_steps_per_sample.mean())
 
     logger.info(f"Numerical stability summary: {num_unstable}/{total_samples} samples had NaNs; average stable steps = {avg_stable_steps:.2f}")
 
-    # 保存 0/1 稳定性矩阵到 NetCDF，sample 维度使用数据集原始索引
+    # Save 0/1 stability matrix to NetCDF, using original dataset indices for the sample dimension
     try:
         stab_coords = {'sample': all_indices, 'time_step': range(lead_time)}
         stab_ds = xr.Dataset({'stability': (('sample', 'time_step'), all_stability.astype(np.uint8))}, coords=stab_coords)
@@ -157,7 +152,7 @@ def save_results_and_visualize(
     except Exception as e:
         logger.warning(f"Failed to save stability matrix: {e}")
 
-    # 基于稳定性矩阵过滤 sample，后续计算/可视化仅使用稳定样本
+    # Filter samples by stability; subsequent metrics/visualizations use only stable samples
     if num_unstable > 0:
         logger.info(f"Filtering out {num_unstable} unstable samples before metrics/visualizations")
     valid_positions = np.nonzero(sample_valid_mask)[0].tolist()
@@ -175,7 +170,7 @@ def save_results_and_visualize(
             all_label_params_filtered[param] = _filter_first_axis(all_label_params[param])
     all_masks_filtered = _filter_first_axis(all_masks)
     all_actual_times_filtered = _filter_first_axis(all_actual_times)
-    # 规范化 actual_time 形状与类型：确保为二维 [sample, time_step]，并转换为 datetime64
+    # Normalize actual_time shape and type: ensure 2D [sample, time_step] and convert to datetime64
     all_actual_times_filtered = np.asarray(all_actual_times_filtered)
     if all_actual_times_filtered.ndim > 2:
         all_actual_times_filtered = np.squeeze(all_actual_times_filtered)
@@ -187,7 +182,7 @@ def save_results_and_visualize(
         pass
     all_forcings_filtered = _filter_first_axis(all_forcings)
 
-    # 创建 xarray Dataset（仅保存稳定样本，避免 NaN 导致后续问题）
+    # Create xarray Dataset (only stable samples, to avoid NaN issues downstream)
     coords = {'sample': filtered_indices, 'time_step': range(lead_time), 'lon': ds_info['lon'], 'lat': ds_info['lat']}
     data_vars = {}
     resolved_output = _resolve_output_params(output_params)
@@ -204,7 +199,6 @@ def save_results_and_visualize(
     data_vars['mask'] = (('sample', 'lon', 'lat'), all_masks_filtered.squeeze(-1))
     data_vars['actual_time'] = (('sample', 'time_step'), all_actual_times_filtered)
 
-    # 保存 NetCDF 文件
     if save_sample_results:
         ds = xr.Dataset(data_vars, coords=coords)
         ds.attrs['description'] = 'Wave integral parameters from neural wave model inference'
@@ -214,10 +208,10 @@ def save_results_and_visualize(
         ds.to_netcdf(output_path)
         logger.info(f"Integral parameters saved to {output_path}")
 
-    # 整体性能图表的可视化
+    # Overall performance visualizations
     create_overall_visualizations(all_pred_params_filtered, all_label_params_filtered, all_masks_filtered, results_dir, lead_time, logger)
 
-    # 为指定的 interesting_samples 创建详细的逐帧对比图
+    # Create detailed per-frame comparison plots for specified samples
     if create_viz_for_samples:
         logger.info(f"Creating detailed visualizations for specific samples (pre-filter positions): {create_viz_for_samples}")
         viz_dir = os.path.join(results_dir, "visualizations")
@@ -250,7 +244,7 @@ def save_results_and_visualize(
 
                 sample_times = all_actual_times_filtered[ds_idx]
                 
-                # 直接使用已经收集好的强迫场数据
+                # Use the already collected forcing data
                 # sample_forcings = all_forcings[ds_idx:ds_idx+1]  # [1, L, W, H, C]
 
                 create_comprehensive_visualization_from_params(
@@ -258,7 +252,7 @@ def save_results_and_visualize(
                     label_params_dict=all_label_params_filtered,
                     masks=np.broadcast_to(all_masks_filtered.squeeze(-1)[:,None,:,:], all_pred_params_filtered['swh'].shape),
                     target_var=var, 
-                    sample_idx=ds_idx, # 函数需要的是在数组中的索引
+                    sample_idx=ds_idx, # index within the array
                     save_dir=sample_var_dir,
                     lon=ds_info['lon'], 
                     lat=ds_info['lat'],
@@ -279,21 +273,20 @@ def save_sample_spectra(
     results_dir: str
 ):
     """
-    保存单个样本的完整谱数据到NetCDF文件
+    Save full spectral data for a single sample to a NetCDF file.
     
     Args:
-        sample_idx: 样本索引
-        predictions: 预测的波浪谱 [lead_time, lon, lat, direction, frequency]
-        spec_label: 真实的波浪谱 [lead_time, lon, lat, direction, frequency]
-        forcings: 强迫场数据 [lead_time, lon, lat, forcing_type]
-        bathy: 水深数据 [lead_time, lon, lat]
-        mask: 掩码数据 [lon, lat]
-        actual_times: 实际时间序列 [lead_time]
-        ds_info: 数据集信息字典
-        results_dir: 结果保存目录
+        sample_idx: Sample index.
+        predictions: Predicted wave spectra [lead_time, lon, lat, direction, frequency].
+        spec_label: Ground truth wave spectra [lead_time, lon, lat, direction, frequency].
+        forcings: Forcing field data [lead_time, lon, lat, forcing_type].
+        bathy: Bathymetry data [lead_time, lon, lat].
+        mask: Mask data [lon, lat].
+        actual_times: Actual time series [lead_time].
+        ds_info: Dataset info dictionary.
+        results_dir: Output directory.
     """
-    # 创建样本数据集
-    # 确保 actual_times 为一维 [L]
+    # Ensure actual_times is 1D [L]
     actual_times_1d = np.asarray(actual_times)
     actual_times_1d = np.squeeze(actual_times_1d)
     if actual_times_1d.ndim != 1:
@@ -321,14 +314,13 @@ def save_sample_spectra(
     sample_ds.attrs['description'] = f'Detailed wave spectra for sample {sample_idx}'
     sample_ds.attrs['created'] = datetime.now().isoformat()
     
-    # 保存
-    output_path = os.path.join(results_dir, "sample_spectra", f"sample_{sample_idx:06d}.nc")
+    output_path= os.path.join(results_dir, "sample_spectra", f"sample_{sample_idx:06d}.nc")
     sample_ds.to_netcdf(output_path)
     
     logger.info(f"Sample {sample_idx} spectra saved to {output_path}")
 
 def _denormalize_forcings(forcings, norm_factors):
-    """反归一化强迫场数据"""
+    """Denormalize forcing field data."""
     if norm_factors is None:
         return forcings
     
@@ -378,7 +370,7 @@ def _circular_rmse_deg_masked(pred_deg: np.ndarray, label_deg: np.ndarray, mask:
 # --- end added helpers ---
 
 def load_model(model_path: Optional[str], config_file: str, ds_info: Dict, device: torch.device, compile_model: bool = True) -> nn.Module:
-    """加载模型、设置波浪环境并可选编译。"""
+    """Load model, set wave environment, and optionally compile."""
     logger.info(f"Loading gin config from {config_file}")
     gin.clear_config()
     gin.parse_config_file(config_file)
@@ -418,14 +410,14 @@ def run_model_inference(
     device: torch.device = torch.device("cpu"),
     input_norm: Optional[Dict[str, torch.Tensor]] = None,
 ) -> torch.Tensor:
-    """对单个批次执行自回归推理（与 inference.py 保持一致）。"""
+    """Run autoregressive inference on a single batch (consistent with inference.py)."""
     spec_ini = batch_data['spec_ini']
     forcings = batch_data['forcings']
     bathy = batch_data['bathy']
     spec_label = batch_data['spec_label']
     mask_full = batch_data['mask']
 
-    # 初始谱应为 [B, W, H, D, F]；若为 [B, 1, W, H, D, F] 则去掉时间维
+    # spec_ini should be [B, W, H, D, F]; if [B, 1, W, H, D, F], squeeze the time dim
     if spec_ini.ndim == 6 and spec_ini.shape[1] == 1:
         spec_next = spec_ini[:, 0]
     else:
@@ -483,7 +475,7 @@ def run_inference(
     input_norm_path: Optional[str] = None,
     output_params: Optional[set[str] | str] = None,
 ):
-    """迁移后的主入口：统一使用新的 dataloader 进行推理。"""
+    """Main entry point: unified inference using the new dataloader."""
     if not (spectrum_dir and wave_nc and wind_nc and start_date and end_date):
         raise ValueError("Please provide spectrum_dir, wave_nc, wind_nc, start_date, end_date for new loader inference.")
 
@@ -534,7 +526,7 @@ def run_inference_with_loader(
     input_norm_path: Optional[str] = None,
     output_params: Optional[set[str]] = None,
 ):
-    """使用新的 dataloader_window 进行推理，保持原有逻辑与可视化。"""
+    """Run inference using the new dataloader, preserving original logic and visualizations."""
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
     logger.info(f"Using device: {device}")
 
@@ -559,7 +551,7 @@ def run_inference_with_loader(
         sparse_mask_path=None,
     )
 
-    # 构造 ds_info（优先使用数据集暴露的 GRIB lon/lat）
+    # Build ds_info (prefer GRIB lon/lat exposed by the dataset)
     first_batch = next(iter(infer_loader))
     spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs = first_batch
     ds_obj = getattr(infer_loader, 'dataset', None)
@@ -633,7 +625,7 @@ def run_inference_with_loader(
             label_params['stokes_u'] = stokes_label['u_st']
             label_params['stokes_v'] = stokes_label['v_st']
 
-        # 计算并显示批次RMSE（与 inference.py 一致的格式）
+        # Compute and display per-batch RMSE (consistent with inference.py format)
         mask_np = mask.squeeze(1).detach().cpu().numpy()
         if mask_np.ndim == 4:
             mask_2d = np.squeeze(mask_np, axis=-1)
@@ -647,20 +639,20 @@ def run_inference_with_loader(
 
         pbar.set_postfix(start_time=str(batch_time_strs[0]), swh_rmse=f"{swh_rmse:.3f}m", mwd_rmse=f"{mwd_rmse:.2f}°", mwp_rmse=f"{mwp_rmse:.3f}s")
 
-        # 记录本批次的原始样本索引（非连续），用于后续对齐
+        # Record this batch's original sample indices (non-contiguous) for later alignment
         start = b_idx * batch_size
         end = start + spec_input.shape[0]
         batch_indices = sample_indices[start:end]
 
-        # actual_times 应该是 [B, L]，因此对单批的时间序列进行按样本复制
+        # actual_times should be [B, L], so replicate the time series per sample in the batch
         bt = np.array(batch_time_strs)
         actual_times_b = np.tile(bt[None, :], (len(batch_indices), 1))
 
-        # 统计该 batch 每个 sample 在各 step 的稳定性（1=稳定，0=出现NaN）
+        # Track per-sample, per-step stability (1=stable, 0=NaN detected)
         nan_present = np.isnan(spec_output_rollout.detach().cpu().numpy()).any(axis=tuple(range(2, spec_output_rollout.ndim)))
         stability_flags = (~nan_present).astype(np.uint8)  # [B, L]
 
-        # 按请求保存稳定样本的完整谱数据（与 inference.py 行为一致）
+        # Save full spectral data for stable samples as requested (consistent with inference.py)
         if save_spectra_samples:
             predictions_np = spec_output_rollout.detach().cpu().numpy()   # [B, L, W, H, D, F]
             spec_label_np = spec_label.detach().cpu().numpy()

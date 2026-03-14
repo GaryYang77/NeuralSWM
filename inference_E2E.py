@@ -2,14 +2,15 @@
 """
 End-to-End (E2E) Streaming Inference for NeuralWave
 
-逐时间步流式推理：以 START_DATE（或 checkpoint）为起点逐小时自回归推进到 END_DATE，
-每步仅保留 spec_next，按 CHECKPOINT_TIME 保存谱快照，按 IWP_SAVE_INTERVAL 保存积分参数，
-内存从 O(L × W × H × D × F) 降至 O(W × H × D × F)。
+Step-by-step streaming inference: starting from START_DATE (or checkpoint), auto-regressively
+advancing hour by hour to END_DATE. Each step retains only spec_next. Checkpoint spectra are
+saved at CHECKPOINT_TIME intervals and integral parameters at IWP_SAVE_INTERVAL intervals.
+Memory usage is reduced from O(L × W × H × D × F) to O(W × H × D × F).
 
-**多线程优化**
-  1. StepDataPrefetcher   – 后台线程预取下一步的 NC 数据（I/O 与 GPU 推理重叠）
-  2. AsyncPostProcessor   – 线程池异步执行 RMSE/IWP 计算 + 文件保存（CPU 后处理与 GPU 推理重叠）
-  3. Semaphore 背压控制   – 防止 GPU 产出速度远快于后处理导致内存膨胀
+**Multi-threaded optimization**
+  1. StepDataPrefetcher   – background thread prefetches next step's NC data (I/O overlaps GPU inference)
+  2. AsyncPostProcessor   – thread pool for async RMSE/IWP computation + file saving (CPU post-processing overlaps GPU inference)
+  3. Semaphore backpressure – prevents memory bloat when GPU produces faster than post-processing consumes
 
 @author: Yang
 """
@@ -45,15 +46,14 @@ torch.cuda.reset_peak_memory_stats()
 
 warnings.filterwarnings("ignore")
 
-# 配置日志记录器
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# TF32 加速
+# TF32 acceleration
 torch.set_float32_matmul_precision('high')
 torch.compiler.cudagraph_mark_step_begin()
 
-# 屏蔽 cfgrib/eccodes 无关 WARNING
+# Suppress irrelevant cfgrib/eccodes warnings
 logging.getLogger("cfgrib").setLevel(logging.ERROR)
 logging.getLogger("eccodes").setLevel(logging.ERROR)
 logging.getLogger("ecCodes").setLevel(logging.ERROR)
@@ -69,9 +69,9 @@ class _SuppressIndexWarning(logging.Filter):
 
 logging.getLogger().addFilter(_SuppressIndexWarning())
 
-# 读写分离锁：GRIB 解码不依赖 HDF5，无需加锁
-# _nc_read_lock  — 保护 ERA5 预开 NC handle 的 .sel() 读操作（短暂持锁）
-# _nc_write_lock — 保护 checkpoint NC 写操作（频率低，一般一个月一次）
+# Read/write lock separation: GRIB decoding does not depend on HDF5, no lock needed.
+# _nc_read_lock  — protects .sel() reads on pre-opened ERA5 NC handles (held briefly)
+# _nc_write_lock — protects checkpoint NC writes (infrequent, typically once per month)
 _nc_read_lock = threading.Lock()
 _nc_write_lock = threading.Lock()
 
@@ -81,7 +81,7 @@ _nc_write_lock = threading.Lock()
 # ============================================================================
 
 def setup_directories(results_dir: str):
-    """创建所有必要的输出目录"""
+    """Create all required output directories."""
     logger.info(f"Setting up results directory at: {results_dir}")
     subdirs = [
         "checkpoint_spectra",
@@ -105,7 +105,7 @@ def load_model(
     device: torch.device,
     compile_model: bool = True,
 ) -> nn.Module:
-    """加载模型、设置波浪环境并可选编译。"""
+    """Load model, set wave environment, and optionally compile."""
     logger.info(f"Loading gin config from {config_file}")
     gin.clear_config()
     gin.parse_config_file(config_file)
@@ -221,12 +221,12 @@ def _save_checkpoint_spectrum(
     ds_info: Dict,
     results_dir: str,
 ):
-    """保存 spec_next 到 {results_dir}/checkpoint_spectra/DWS_yyyymmdd_hh.nc
+    """Save spec_next to {results_dir}/checkpoint_spectra/DWS_yyyymmdd_hh.nc
 
     Parameters
     ----------
     spec_data : torch.Tensor | np.ndarray
-        可接受 GPU/CPU Tensor 或 numpy array，兼容同步/异步调用。
+        Accepts GPU/CPU Tensor or numpy array, compatible with sync/async calls.
     """
     if isinstance(spec_data, torch.Tensor):
         spec_np = spec_data.detach().cpu().numpy()
@@ -257,7 +257,7 @@ def _save_checkpoint_spectrum(
 
 
 def _load_checkpoint_spectrum(checkpoint_path: str, device: torch.device):
-    """从 checkpoint NC 文件恢复 spec_next 和对应的时间戳。
+    """Restore spec_next and its timestamp from a checkpoint NC file.
 
     Returns
     -------
@@ -267,14 +267,14 @@ def _load_checkpoint_spectrum(checkpoint_path: str, device: torch.device):
     ds = xr.open_dataset(checkpoint_path)
     spec_np = ds['spectrum'].values  # [W, H, D, F]
 
-    # 从文件属性或文件名解析时间戳
+    # Parse timestamp from file attributes or filename
     timestamp = None
     if 'timestamp' in ds.attrs:
         timestamp = pd.Timestamp(ds.attrs['timestamp'])
     ds.close()
 
     if timestamp is None:
-        # 从文件名 DWS_yyyymmdd_hh.nc 解析
+        # Parse from filename DWS_yyyymmdd_hh.nc
         basename = os.path.basename(checkpoint_path)
         match = re.match(r'DWS_(\d{8})_(\d{2})\.nc', basename)
         if match:
@@ -300,10 +300,10 @@ def _save_iwp_nc(
     save_dir: str,
     output_params_resolved: Optional[Set[str]],
 ):
-    """保存一步的积分参数到 IWP_yyyymmdd_hh.nc。
+    """Save single-step integral wave parameters to IWP_yyyymmdd_hh.nc.
 
     params: dict with keys like 'swh', 'mwd', 'mwp', 'stokes_u', 'stokes_v'
-            每个 value shape [W, H]
+            each value has shape [W, H]
     """
     coords = {'lon': ds_info['lon'], 'lat': ds_info['lat']}
     data_vars = {}
@@ -335,7 +335,7 @@ def _save_iwp_npy(
     save_dir: str,
     output_params_resolved: Optional[Set[str]],
 ):
-    """保存一步的积分参数到 IWP_yyyymmdd_hh.npz（无需 HDF5 锁）。"""
+    """Save single-step integral wave parameters to IWP_yyyymmdd_hh.npz (no HDF5 lock needed)."""
     save_dict: Dict[str, Any] = {}
     if output_params_resolved is None:
         params_to_save = list(params.keys())
@@ -360,13 +360,13 @@ def _precompute_stokes_weights(
     depth_1wh: np.ndarray,
     g: float = 9.81,
 ) -> Dict[str, np.ndarray]:
-    """预计算 Stokes drift 所需的权重矩阵（一次性 Newton 迭代），避免每步重复计算。
+    """Precompute Stokes drift weight matrices (one-time Newton iteration) to avoid per-step recomputation.
 
     Parameters
     ----------
     freq   : [F]
     theta  : [D] degrees
-    depth_1wh : [1, W, H]  静态水深
+    depth_1wh : [1, W, H]  static bathymetry
 
     Returns
     -------
@@ -377,7 +377,7 @@ def _precompute_stokes_weights(
     theta_rad = theta * np.pi / 180.0
     omega = 2 * np.pi * freq
 
-    # Newton 迭代求波数 k — 仅此一次
+    # Newton iteration for wavenumber k — done only once
     k = _wavenumber_from_omega_np(omega, depth_1wh, g=g)  # [1, W, H, F]
 
     omega_r = omega.reshape((1,) * (k.ndim - 1) + omega.shape)          # [1,1,1,F]
@@ -398,7 +398,7 @@ def _fast_stokes_drift(
     spectra_np: np.ndarray,
     stokes_cache: Dict[str, np.ndarray],
 ) -> Dict[str, np.ndarray]:
-    """使用预计算权重的快速 Stokes drift。spectra: [1, W, H, D, F]"""
+    """Fast Stokes drift using precomputed weights. spectra: [1, W, H, D, F]"""
     u = np.sum(spectra_np * stokes_cache['weight_full'] * stokes_cache['cos_term'], axis=(-2, -1))
     v = np.sum(spectra_np * stokes_cache['weight_full'] * stokes_cache['sin_term'], axis=(-2, -1))
     return {'u_st': u, 'v_st': v}
@@ -411,7 +411,7 @@ def _compute_iwp_single_step(
     output_params_resolved: Optional[Set[str]],
     stokes_cache: Optional[Dict[str, np.ndarray]] = None,
 ) -> Dict[str, np.ndarray]:
-    """对单步 spec [1, W, H, D, F] 计算积分参数，返回 {name: [W, H]}。"""
+    """Compute integral wave parameters for a single step spec [1, W, H, D, F], returning {name: [W, H]}."""
     spec_np = spec.detach().cpu().numpy()
     # calculate_wave_parameters expects [..., D, F] — works with [1, W, H, D, F]
     raw_params = calculate_wave_parameters(spec_np, ds_info['freq'], ds_info['theta'], use_dask=False)
@@ -443,14 +443,14 @@ def _compute_iwp_single_step(
 # ============================================================================
 
 class StepDataPrefetcher:
-    """后台线程预取下一步的 NC 数据，使 I/O 与 GPU 推理重叠。
+    """Background thread that prefetches next step's NC data, overlapping I/O with GPU inference.
 
-    用法::
+    Usage::
 
         prefetcher = StepDataPrefetcher(provider, target_times)
         prefetcher.start()
         for step in range(len(target_times)):
-            step_data = prefetcher.get()   # 阻塞至数据就绪
+            step_data = prefetcher.get()   # blocks until data is ready
             ...  # GPU inference
         prefetcher.close()
     """
@@ -464,30 +464,30 @@ class StepDataPrefetcher:
         self._error: Optional[Exception] = None
 
     def start(self):
-        """启动预取线程。"""
+        """Start the prefetch thread."""
         self._thread = threading.Thread(target=self._run, daemon=True, name="Prefetcher")
         self._thread.start()
 
     def _run(self):
-        """后台循环：依次加载每步数据放入队列。
+        """Background loop: load each step's data sequentially into the queue.
 
-        I/O 拆分策略：
-          - GRIB/cfgrib 谱文件解码：不依赖 HDF5，**无锁**
-          - ERA5 NC handle .sel()：用 _nc_read_lock **短暂加锁**
+        I/O split strategy:
+          - GRIB/cfgrib spectrum decoding: independent of HDF5, **no lock**
+          - ERA5 NC handle .sel(): uses _nc_read_lock **briefly**
         """
         try:
             for ts in self._times:
                 if self._stop_event.is_set():
                     break
-                # 1) GRIB 谱文件 — 无锁（cfgrib/eccodes 独立于 HDF5）
+                # 1) GRIB spectrum — no lock (cfgrib/eccodes independent of HDF5)
                 spec = self._provider._read_single_spectrum(ts)
                 spec = np.nan_to_num(spec, nan=0.0)
 
-                # 2) ERA5 强迫场 — 短暂读锁（保护预开 NC handle 的 .sel()）
+                # 2) ERA5 forcings — brief read lock (protects pre-opened NC handle .sel())
                 with _nc_read_lock:
                     era5 = self._provider._read_single_step_forcings(ts)
 
-                # 3) 组装 Tensor（与 load_step_data 一致）
+                # 3) Assemble Tensors (consistent with load_step_data)
                 spec_label = torch.from_numpy(spec).float().unsqueeze(0).unsqueeze(0)
                 forcings = torch.from_numpy(era5['forcings']).float().unsqueeze(0).unsqueeze(0)
                 bathy = torch.from_numpy(era5['bathy']).float().unsqueeze(0).unsqueeze(0)
@@ -504,20 +504,20 @@ class StepDataPrefetcher:
         except Exception as e:
             self._error = e
             logger.error(f"Prefetcher thread error: {e}", exc_info=True)
-            # 放入 sentinel 以解除主线程阻塞
+            # Put sentinel to unblock main thread
             self._queue.put(None)
 
     def get(self) -> Dict:
-        """获取下一步预取数据（阻塞直到就绪）。"""
+        """Get next prefetched data (blocks until ready)."""
         data = self._queue.get()
         if data is None and self._error is not None:
             raise self._error
         return data
 
     def close(self):
-        """安全终止预取线程。"""
+        """Safely terminate the prefetch thread."""
         self._stop_event.set()
-        # 清空队列以解除可能的 put() 阻塞
+        # Drain the queue to unblock any pending put()
         try:
             while not self._queue.empty():
                 self._queue.get_nowait()
@@ -528,19 +528,20 @@ class StepDataPrefetcher:
 
 
 class AsyncPostProcessor:
-    """线程池异步后处理管理器：RMSE 计算 + IWP 计算 + 文件 I/O。
+    """Thread pool async post-processing manager: RMSE computation + IWP calculation + file I/O.
 
-    通过 Semaphore 实现背压：当积压任务达到 max_outstanding 时
-    submit() 会阻塞主线程，防止 GPU 推理速度远快于后处理导致内存膨胀。
+    Uses Semaphore for backpressure: when outstanding tasks reach max_outstanding,
+    submit() blocks the main thread, preventing memory bloat when GPU inference
+    outpaces post-processing.
 
-    用法::
+    Usage::
 
         pp = AsyncPostProcessor(max_workers=2, max_outstanding=4)
         ...
-        pp.submit(fn, *args)          # 非阻塞（或受背压阻塞）
-        metrics = pp.try_collect()    # 非阻塞获取已完成结果
+        pp.submit(fn, *args)          # non-blocking (or blocked by backpressure)
+        metrics = pp.try_collect()    # non-blocking, get latest completed result
         ...
-        pp.drain()                    # 等待所有任务完成
+        pp.drain()                    # wait for all tasks to complete
         pp.shutdown()
     """
 
@@ -557,10 +558,10 @@ class AsyncPostProcessor:
         self._running = 0
 
     def submit(self, fn, *args, **kwargs):
-        """提交一个后处理任务。受 semaphore 背压控制。"""
-        # 先检查是否已有后处理任务出错，若有则立即向主线程抛出
+        """Submit a post-processing task. Subject to semaphore backpressure."""
+        # Check if any previous task has failed; if so, raise immediately
         self._check_error()
-        self._semaphore.acquire()  # 背压：若积压满则阻塞
+        self._semaphore.acquire()  # backpressure: blocks if queue is full
 
         with self._lock:
             self._submitted += 1
@@ -589,7 +590,7 @@ class AsyncPostProcessor:
             self._futures.append(fut)
 
     def _check_error(self):
-        """若任一后处理任务已失败，向调用者抛出异常。"""
+        """Raise an exception if any post-processing task has failed."""
         with self._lock:
             if self._first_error is not None:
                 raise RuntimeError(
@@ -597,7 +598,7 @@ class AsyncPostProcessor:
                 ) from self._first_error
 
     def try_collect(self) -> Optional[Dict]:
-        """非阻塞获取最近一个已完成的后处理结果（用于 tqdm 显示）。"""
+        """Non-blocking: get the latest completed post-processing result (for tqdm display)."""
         latest = None
         try:
             while True:
@@ -607,7 +608,7 @@ class AsyncPostProcessor:
         return latest
 
     def collect_all(self) -> list[Dict]:
-        """非阻塞收集所有已完成结果。"""
+        """Non-blocking: collect all completed results."""
         results = []
         try:
             while True:
@@ -617,7 +618,7 @@ class AsyncPostProcessor:
         return results
 
     def get_snapshot(self) -> Dict[str, int]:
-        """返回线程池拥挤度快照。"""
+        """Return a snapshot of thread pool congestion."""
         with self._lock:
             submitted = self._submitted
             completed = self._completed
@@ -631,16 +632,16 @@ class AsyncPostProcessor:
         }
 
     def drain(self):
-        """等待所有已提交任务完成，并传播异常。"""
+        """Wait for all submitted tasks to complete and propagate exceptions."""
         with self._lock:
             futs = list(self._futures)
         for f in futs:
-            f.result()  # 若后处理出错，此处抛出
-        # 最终检查一次
+            f.result()  # raises if post-processing errored
+        # Final check
         self._check_error()
 
     def shutdown(self):
-        """关闭线程池。"""
+        """Shut down the thread pool."""
         self._pool.shutdown(wait=True)
 
 
@@ -664,20 +665,20 @@ def _postprocess_one_step(
     save_as: str = 'nc',
     stokes_cache: Optional[Dict[str, np.ndarray]] = None,
 ) -> Dict[str, Any]:
-    """单步后处理（在后处理线程池中执行）。
+    """Single-step post-processing (executed in post-processing thread pool).
 
-    完成以下工作：
+    Performs the following:
       1. calculate_wave_parameters → RMSE
-      2. 按条件保存 IWP（prediction + optional label）
-      3. 按条件保存 checkpoint spectrum（始终 NC 格式）
-      4. 返回 RMSE 指标字典
+      2. Conditionally save IWP (prediction + optional label)
+      3. Conditionally save checkpoint spectrum (always NC format)
+      4. Return RMSE metrics dict
 
-    Parameters (新增)
+    Parameters (additional)
     ----------
     save_as : str
-        IWP 保存格式：'nc' 或 'npy'。'npy' 时无需 HDF5 锁。
+        IWP save format: 'nc' or 'npy'. 'npy' mode requires no HDF5 lock.
     stokes_cache : dict or None
-        由 _precompute_stokes_weights 预计算的权重，跳过 Newton 迭代。
+        Precomputed weights from _precompute_stokes_weights, skipping Newton iteration.
 
     Returns
     -------
@@ -697,13 +698,13 @@ def _postprocess_one_step(
     mwp_rmse, _, _ = _rmse_masked(pred_params['mwp'], label_params['mwp'], mask_exp)
     mwd_rmse, _, _ = _circular_rmse_deg_masked(pred_params['mwd'], label_params['mwd'], mask_exp)
 
-    # --- 日志（每 100 步或最后一步）---
+    # --- Log (every 100 steps or last step) ---
     if step % 100 == 0 or step == total_steps - 1:
         logger.info(f"Step {step}/{total_steps} | {current_time} | "
                     f"SWH_RMSE={swh_rmse:.3f}m  MWD_RMSE={mwd_rmse:.2f}°  MWP_RMSE={mwp_rmse:.3f}s"
                     f"{' [NaN!]' if has_nan else ''}")
 
-    # --- Checkpoint spectrum save（始终 NC，用 _nc_write_lock 保护）---
+    # --- Checkpoint spectrum save (always NC, protected by _nc_write_lock) ---
     if save_checkpoint and spec_pred_cpu_for_ckpt is not None:
         with _nc_write_lock:
             _save_checkpoint_spectrum(spec_pred_cpu_for_ckpt, current_time, ds_info, results_dir)
@@ -712,7 +713,7 @@ def _postprocess_one_step(
     should_save_iwp = (iwp_save_interval > 0 and
                        (step % iwp_save_interval == 0 or step == total_steps - 1))
     if should_save_iwp and bathy_np is not None:
-        # 复用已计算的 pred_params（swh, mwd, mwp），并按需补算 Stokes drift
+        # Reuse already computed pred_params (swh, mwd, mwp) and compute Stokes drift as needed
         pred_iwp: Dict[str, np.ndarray] = {}
         for k, v in pred_params.items():
             pred_iwp[k] = np.squeeze(v, axis=0) if v.ndim > 2 else v
@@ -733,7 +734,7 @@ def _postprocess_one_step(
 
         _save_fn = _save_iwp_npy if save_as == 'npy' else _save_iwp_nc
         if save_as == 'npy':
-            # npy 不依赖 HDF5，无需锁
+            # npy does not depend on HDF5, no lock needed
             _save_fn(
                 pred_iwp, mask_2d_np, current_time, ds_info,
                 os.path.join(results_dir, "integral_parameters", "prediction"),
@@ -801,7 +802,7 @@ def run_e2e_inference(
     norm_stats_path: str = "./data/data_validate_norm_stats.json",
     input_norm_path: Optional[str] = None,
     output_params: Optional[Set[str]] = None,
-    # ---- 多线程流水线新增参数 ----
+    # ---- Multi-threaded pipeline parameters ----
     num_workers: int = 2,
     max_outstanding: int = 4,
     enable_prefetch: bool = True,
@@ -809,43 +810,44 @@ def run_e2e_inference(
     eval_mode: bool = False,
     save_as: str = 'nc',
 ):
-    """E2E 逐时间步流式推理主函数（多线程流水线版本）。
+    """E2E step-by-step streaming inference main function (multi-threaded pipeline).
 
-    从 start_date 到 end_date 逐小时自回归推理，每步仅保留 spec_next，
-    按 checkpoint_times 保存谱快照，按 iwp_save_interval 保存积分参数。
+    Auto-regressively infers from start_date to end_date hour by hour, retaining only spec_next
+    per step. Checkpoint spectra are saved at checkpoint_times, and integral parameters are saved
+    at iwp_save_interval.
 
-    多线程架构::
+    Multi-threaded architecture::
 
         Prefetch Thread  : [Load_0][Load_1]          [Load_2]          ...
         Main Thread (GPU):        [Infer_0][d2h]     [Infer_1][d2h]   ...
         PostProc Pool    :                  [RMSE+IWP+Save_0] [RMSE+IWP+Save_1] ...
 
-    Parameters (新增)
+    Additional Parameters
     ----------
     num_workers : int
-        后处理线程池 worker 数量（默认 2）
+        Number of post-processing thread pool workers (default: 2)
     max_outstanding : int
-        最大排队后处理任务数，用于背压控制（默认 4）
+        Max queued post-processing tasks for backpressure control (default: 4)
     enable_prefetch : bool
-        是否启用数据预取线程（False 则回退为主线程同步加载）
+        Enable data prefetch thread (False falls back to synchronous loading on main thread)
     enable_async : bool
-        是否启用异步后处理（False 则回退为串行后处理）
+        Enable async post-processing (False falls back to serial post-processing)
     eval_mode : bool
-        是否开启性能评估监控（实时输出 pre/gpu/post 耗时与线程拥挤度）
+        Enable performance monitoring (real-time pre/gpu/post timing and thread congestion output)
     save_as : str
-        IWP 保存格式：'nc' 或 'npy'。'npy' 时无需 HDF5 锁，写入速度显著提升。
+        IWP save format: 'nc' or 'npy'. 'npy' requires no HDF5 lock and is significantly faster.
     """
-    # 校验 save_as
+    # Validate save_as
     save_as = save_as.strip().lower()
     if save_as not in ('nc', 'npy'):
         raise ValueError(f"--save-as must be 'nc' or 'npy', got '{save_as}'")
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
     logger.info(f"Using device: {device}")
 
-    # 1. 创建输出目录
+    # 1. Create output directories
     setup_directories(results_dir)
 
-    # 2. 添加文件日志 handler，持久化到 {results_dir}/logs/
+    # 2. Add file log handler, persisted to {results_dir}/logs/
     log_file = os.path.join(results_dir, "logs", f"e2e_inference_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
     file_handler = logging.FileHandler(log_file, encoding='utf-8')
     file_handler.setLevel(logging.INFO)
@@ -853,7 +855,7 @@ def run_e2e_inference(
     logging.getLogger().addHandler(file_handler)
     logger.info(f"Log file: {log_file}")
 
-    # 3. 实例化 StepWiseDataProvider
+    # 3. Initialize StepWiseDataProvider
     logger.info("Initializing StepWiseDataProvider...")
     provider = StepWiseDataProvider(
         spectrum_root_dir=spectrum_dir,
@@ -871,7 +873,7 @@ def run_e2e_inference(
     logger.info(f"Grid: lon={len(ds_info['lon'])}, lat={len(ds_info['lat'])}, "
                 f"theta={len(ds_info['theta'])}, freq={len(ds_info['freq'])}")
 
-    # 4. 加载模型
+    # 4. Load model
     model = load_model(model_path, config_file, ds_info, device, compile_model=compile_model)
 
     input_norm = None
@@ -882,11 +884,11 @@ def run_e2e_inference(
         else:
             logger.warning(f"Input normalization file not found: {input_norm_path}")
 
-    # 5. 解析 output_params
+    # 5. Resolve output_params
     resolved_output = _resolve_output_params(output_params)
     logger.info(f"IWP save format: {save_as}")
 
-    # 5.5 预计算 Stokes drift 权重（水深为静态场，仅计算一次即可避免每步 Newton 迭代）
+    # 5.5 Precompute Stokes drift weights (bathymetry is static; compute once to avoid per-step Newton iteration)
     stokes_cache: Optional[Dict[str, np.ndarray]] = None
     try:
         with _nc_read_lock:
@@ -901,11 +903,11 @@ def run_e2e_inference(
         logger.warning(f"Failed to precompute Stokes weights, will fallback to per-step Newton: {e}")
         stokes_cache = None
 
-    # 6. 构建时间轴
+    # 6. Build time axis
     effective_start = pd.Timestamp(start_date)
     effective_end = pd.Timestamp(end_date)
 
-    # 7. 获取初始场
+    # 7. Get initial field
     if checkpoint_ini_state:
         spec_next, ckpt_ts = _load_checkpoint_spectrum(checkpoint_ini_state, device)
         effective_start = ckpt_ts
@@ -924,25 +926,25 @@ def run_e2e_inference(
         file_handler.close()
         return
 
-    # 8. 解析 checkpoint times → set of pd.Timestamp
+    # 8. Parse checkpoint times → set of pd.Timestamp
     ckpt_set: set = set()
     if checkpoint_times:
         for t in checkpoint_times:
             ckpt_set.add(pd.Timestamp(t.strip()))
         logger.info(f"Checkpoint times ({len(ckpt_set)}): {sorted(ckpt_set)}")
 
-    # 9. 主推理循环（多线程流水线）
+    # 9. Main inference loop (multi-threaded pipeline)
     spec_next = spec_next.to(device)
-    target_times = time_steps[1:]  # 去掉初始时间
+    target_times = time_steps[1:]  # exclude initial time
 
-    # ---- 初始化 Prefetcher ----
+    # ---- Initialize Prefetcher ----
     prefetcher: Optional[StepDataPrefetcher] = None
     if enable_prefetch:
         prefetcher = StepDataPrefetcher(provider, target_times)
         prefetcher.start()
         logger.info(f"Prefetch thread started (queue_size=2)")
 
-    # ---- 初始化 AsyncPostProcessor ----
+    # ---- Initialize AsyncPostProcessor ----
     postprocessor: Optional[AsyncPostProcessor] = None
     if enable_async:
         postprocessor = AsyncPostProcessor(max_workers=num_workers, max_outstanding=max_outstanding)
@@ -966,12 +968,12 @@ def run_e2e_inference(
         for step in pbar:
             current_time = target_times[step]
 
-            # ---- A. 获取数据（预取 or 同步）----
+            # ---- A. Get data (prefetch or sync) ----
             t_pre_start = time.perf_counter()
             if prefetcher is not None:
                 step_data = prefetcher.get()
             else:
-                # 同步加载：拆分 GRIB(无锁) + ERA5(读锁)
+                # Sync loading: split GRIB (no lock) + ERA5 (read lock)
                 spec_sync = provider._read_single_spectrum(current_time)
                 spec_sync = np.nan_to_num(spec_sync, nan=0.0)
                 with _nc_read_lock:
@@ -991,7 +993,7 @@ def run_e2e_inference(
             spec_label = step_data['spec_label']  # [1, 1, W, H, D, F]
             mask_full = step_data['mask']         # [1, 1, W, H, 1]
 
-            # ---- B. GPU 推理 ----
+            # ---- B. GPU inference ----
             t_infer_start = time.perf_counter()
             with torch.no_grad():
                 environments = {
@@ -1019,7 +1021,7 @@ def run_e2e_inference(
                     boundary_condition=boundary_condition.to(device),
                 )
 
-            # ---- C. NaN 检查 + 快速 D2H 拷贝 ----
+            # ---- C. NaN check + fast D2H copy ----
             has_nan = torch.isnan(spec_next).any().item()
             if has_nan:
                 logger.warning(f"Step {step} ({current_time}): NaN detected in spec_next!")
@@ -1029,21 +1031,21 @@ def run_e2e_inference(
             infer_total += infer_dt
             infer_count += 1
 
-            # ---- D. 准备后处理所需的 numpy 数据（全在主线程，避免线程安全问题）----
-            spec_pred_np = spec_next_cpu.numpy().copy()    # [1, W, H, D, F] — copy 确保独立
+            # ---- D. Prepare numpy data for post-processing (all on main thread for thread safety) ----
+            spec_pred_np = spec_next_cpu.numpy().copy()    # [1, W, H, D, F] — copy for independence
             spec_label_np = spec_label[:, 0].numpy().copy()  # [1, W, H, D, F]
             mask_2d_np = mask_full.squeeze(-1).squeeze(1).squeeze(0).numpy().copy()  # [W, H]
 
-            # bathy 仅在需要保存 IWP 时提取
+            # bathy is only extracted when IWP needs to be saved
             should_save_iwp = (iwp_save_interval > 0 and
                                (step % iwp_save_interval == 0 or step == total_steps - 1))
             bathy_np = bathy[:, 0].squeeze(0).numpy().copy() if should_save_iwp else None
 
-            # checkpoint 谱数据（numpy，避免后处理线程持有 GPU tensor）
+            # Checkpoint spectrum data (numpy, to avoid post-processing thread holding GPU tensor)
             save_checkpoint = (current_time in ckpt_set)
             spec_ckpt_np = spec_pred_np if save_checkpoint else None
 
-            # ---- E. 提交后处理（异步 or 同步）----
+            # ---- E. Submit post-processing (async or sync) ----
             postproc_kwargs = dict(
                 spec_pred_np=spec_pred_np,
                 spec_label_np=spec_label_np,
@@ -1065,10 +1067,10 @@ def run_e2e_inference(
             )
 
             if postprocessor is not None:
-                # 异步提交（受背压控制；内部会检查之前任务是否出错）
+                # Async submit (with backpressure; internally checks for previous task errors)
                 postprocessor.submit(_postprocess_one_step, **postproc_kwargs)
 
-                # 非阻塞收集所有已完成结果
+                # Non-blocking: collect all completed results
                 completed_metrics = postprocessor.collect_all()
                 metrics = completed_metrics[-1] if completed_metrics else None
                 for m in completed_metrics:
@@ -1115,7 +1117,7 @@ def run_e2e_inference(
                 if postfix:
                     pbar.set_postfix(**postfix)
             else:
-                # 串行回退
+                # Serial fallback
                 result = _postprocess_one_step(**postproc_kwargs)
                 post_total += float(result.get('post_time', 0.0))
                 post_count += 1
@@ -1139,16 +1141,16 @@ def run_e2e_inference(
                     )
                 pbar.set_postfix(**postfix)
 
-            # ---- F. 释放中间张量，仅保留 spec_next (GPU) ----
+            # ---- F. Release intermediate tensors, keep only spec_next (GPU) ----
             del step_data, forcings, bathy, spec_label, mask_full, mask
             del boundary_condition, environments
             torch.cuda.empty_cache()
 
-        # ---- 循环结束，等待所有后处理完成 ----
+        # ---- Loop finished, wait for all post-processing to complete ----
         if postprocessor is not None:
             logger.info("Draining post-processing queue...")
             postprocessor.drain()
-            # 收集 drain 期间完成的结果，补全 post 统计
+            # Collect results completed during drain to finalize post stats
             completed_metrics = postprocessor.collect_all()
             for m in completed_metrics:
                 if 'post_time' in m and m['post_time'] is not None:
@@ -1186,7 +1188,7 @@ def run_e2e_inference(
     logger.info(f"  Results dir: {results_dir}")
     logger.info("=" * 60)
 
-    # 移除文件 handler
+    # Remove file handler
     logging.getLogger().removeHandler(file_handler)
     file_handler.close()
 

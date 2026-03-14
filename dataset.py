@@ -17,21 +17,21 @@ import json
 
 class WaveSequenceDataset(Dataset):
     """
-    自定义PyTorch数据集，按需从磁盘上的NetCDF文件懒加载数据。
+    Custom PyTorch dataset that lazily loads data from NetCDF files on disk as needed.
     """
     def __init__(self, processed_data_path, indices, lead_time, rescale_forcings=True, 
                  norm_stats_path="./data/data_validate_norm_stats.json", sparse_mask_path=None):
         """
-        初始化数据集
-        
-        参数:
-            processed_data_path: 处理后的数据文件路径
-            indices: 数据索引列表
-            lead_time: 预测的时间步长
-            rescale_forcings: 是否对强迫场进行缩放
-            norm_stats_path: 归一化统计信息路径
-            sparse_mask_path: 稀疏mask文件路径（可选）。如果提供，将额外返回sparse_mask用于训练采样控制。
-                            如果为None，则sparse_mask将等同于mask（陆地mask）。
+        Initialize dataset
+
+        Args:
+            processed_data_path: Path to processed data file
+            indices: List of data indices
+            lead_time: Prediction time steps
+            rescale_forcings: Whether to rescale forcings
+            norm_stats_path: Path to normalization statistics
+            sparse_mask_path: Path to sparse mask file (optional). If provided, returns additional sparse_mask for training sampling control.
+                            If None, sparse_mask will be equivalent to mask (land mask).
         """
         super().__init__()
         self.processed_data_path = processed_data_path
@@ -40,13 +40,13 @@ class WaveSequenceDataset(Dataset):
         self.rescale_forcings = rescale_forcings
         self.sparse_mask_path = sparse_mask_path
         
-        # 打印sparse mask使用信息
+        # Print sparse mask usage info
         if sparse_mask_path is not None:
             print(f"Dataset will use sparse mask from: {sparse_mask_path}")
         else:
             print(f"Dataset will use land mask as sparse mask (no sparsity)")
         
-        # 加载归一化统计信息（如果需要反归一化）
+        # Load normalization statistics (for denormalization if needed)
         self.norm_factors = None
         if not rescale_forcings:
             try:
@@ -59,7 +59,7 @@ class WaveSequenceDataset(Dataset):
                 self.norm_factors = None
 
     def _denormalize_forcings(self, forcings):
-        """反归一化强迫场数据"""
+        """Denormalize forcing data"""
         if self.norm_factors is None:
             return forcings
         
@@ -75,12 +75,12 @@ class WaveSequenceDataset(Dataset):
         return len(self.indices)
 
     def __getitem__(self, idx):
-        # 每个worker打开自己的文件句柄
+        # Each worker opens its own file handle
         with xr.open_dataset(self.processed_data_path) as ds:
-            # 获取实际要加载的数据在原始数据集中的起始索引
+            # Get start index of data to load in original dataset
             start_idx = self.indices[idx]
             
-            # --- 按需加载数据序列 ---
+            # --- Load data sequence on demand ---
             # t0 时刻的谱作为输入
             spec_input = ds['wave_spectrum'].isel(batch=start_idx).values
 
@@ -146,13 +146,13 @@ class WaveSequenceMemmapDataset(Dataset):
         self.rescale_forcings = rescale_forcings
         self.sparse_mask_path = sparse_mask_path
         
-        # 打印sparse mask使用信息
+        # Print sparse mask usage info
         if sparse_mask_path is not None:
             print(f"Dataset will use sparse mask from: {sparse_mask_path}")
         else:
             print(f"Dataset will use land mask as sparse mask (no sparsity)")
         
-        # 加载归一化统计信息（如果需要反归一化）
+        # Load normalization statistics (for denormalization if needed)
         self.norm_factors = None
         if not rescale_forcings:
             try:
@@ -165,7 +165,7 @@ class WaveSequenceMemmapDataset(Dataset):
                 self.norm_factors = None
 
     def _denormalize_forcings(self, forcings):
-        """反归一化强迫场数据"""
+        """Denormalize forcing data"""
         if self.norm_factors is None:
             return forcings
         

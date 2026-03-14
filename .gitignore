@@ -201,7 +201,6 @@ checkpoints/
 *.npz
 test_data/
 !test_data/.gitkeep
-data/
 !data/.gitkeep
 
 # Weights & Biases
@@ -288,3 +287,5 @@ metric_compare*
 train_no_args.py
 *test*
 tips/
+docs/
+.claude/

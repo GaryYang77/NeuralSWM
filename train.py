@@ -64,8 +64,8 @@ def set_trainable_by_class(
     set_eval: bool | None = None,
 ) -> tuple[int, int]:
     """
-    按类名批量设置 requires_grad；如果提供 attr，则仅对该子模块生效。
-    返回 (受影响的参数数量, 命中的模块数量)。
+    Batch set requires_grad by class name; if attr is provided, only applies to that submodule.
+    Returns (number of affected parameters, number of hit modules).
     """
     affected_params = 0
     hit_modules = 0
@@ -210,8 +210,9 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     spec_output_rollout[:, step] = spec_next
 
             with profiler.profile("3. Loss Calculation"):
-                # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
-                # 他们的true都是海洋点，false都是陆地点。
+                # Distinguish between sparse_mask and mask: mask is for land and boundary conditions,
+                # sparse_mask is for loss calculation, but mask is a subset of sparse_mask.
+                # Both have True for ocean points and False for land points.
                 loss_mask = sparse_mask.unsqueeze(-1).expand_as(spec_label)
                 loss = loss_func(torch.masked_select(spec_output_rollout, loss_mask), torch.masked_select(spec_label, loss_mask))
                 loss = loss.mean()
@@ -231,11 +232,11 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
 
         epoch_train_loss = train_loss_sum / len(train_loader)
 
-        # --- 验证部分 (保持不变，它不在 profiler 的监控范围内) ---
+        # --- Validation (unchanged, outside profiler scope) ---
         model.eval()
         val_loss_sum = 0
         with torch.no_grad():
-            # 为了性能，验证集也可以用 Prefetcher
+            # For performance, validation set can also use Prefetcher
             val_prefetcher = Prefetcher(val_loader, device)
             for spec_ini_v, forcings_v, bathy_v, spec_label_v, mask_v, sparse_mask_v in val_prefetcher:
                 spec_ini_v[torch.isnan(spec_ini_v)] = 0.0
@@ -262,8 +263,9 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         boundary_condition=boundary_condition_v
                     )
                     spec_output_rollout_v[:, step] = spec_next_v
-                # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
-                # 他们的true都是海洋点，false都是陆地点。
+                # Distinguish between sparse_mask and mask: mask is for land and boundary conditions,
+                # sparse_mask is for loss calculation, but mask is a subset of sparse_mask.
+                # Both have True for ocean points and False for land points.
                 loss_mask_v = sparse_mask_v.unsqueeze(-1).expand_as(spec_label_v)
                 loss_v = loss_func(torch.masked_select(spec_output_rollout_v, loss_mask_v), torch.masked_select(spec_label_v, loss_mask_v))
                 loss_v = loss_v.mean()

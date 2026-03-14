@@ -4,7 +4,7 @@ Created on Wed Jul 24 15:24:47 2025
 
 @author: Yang
 
-基于积分参数的可视化模块：直接使用已计算的SWH、MWD、MWP进行高效可视化
+Visualization module based on integrated parameters: efficiently visualize using pre-computed SWH, MWD, MWP
 """
 
 import os
@@ -24,13 +24,13 @@ import json
 
 def load_normalization_stats(stats_file_path: str = "./data/data_validate_norm_stats.json") -> Dict:
     """
-    加载数据归一化统计信息
-    
+    Load data normalization statistics
+
     Args:
-        stats_file_path: 统计信息文件路径
-        
+        stats_file_path: Path to the statistics file
+
     Returns:
-        norm_stats: 归一化统计信息字典
+        norm_stats: Dictionary containing normalization statistics
     """
     try:
         with open(stats_file_path, 'r') as f:
@@ -43,22 +43,22 @@ def load_normalization_stats(stats_file_path: str = "./data/data_validate_norm_s
         logging.warning(f"Error loading normalization stats: {e}")
         return None
 
-def reverse_rescale_forcing_data(forcing_data: np.ndarray, forcing_type: str, 
+def reverse_rescale_forcing_data(forcing_data: np.ndarray, forcing_type: str,
                                 norm_stats: Dict) -> np.ndarray:
     """
-    将预处理的强迫场数据反处理回原始尺度
-    
-    公式反推：
-    原始数据: rescaled = ((original - norm_mean) / norm_std) * spectrum_std + spectrum_mean
-    反推原始: original = ((rescaled - spectrum_mean) / spectrum_std) * norm_std + norm_mean
-    
+    Reverse process preprocessed forcing data back to original scale
+
+    Formula derivation:
+    Original data: rescaled = ((original - norm_mean) / norm_std) * spectrum_std + spectrum_mean
+    Reverse: original = ((rescaled - spectrum_mean) / spectrum_std) * norm_std + norm_mean
+
     Args:
-        forcing_data: 预处理后的强迫场数据
-        forcing_type: 强迫场类型 ('bathymetry', 'u_wind', 'v_wind')
-        norm_stats: 归一化统计信息
-        
+        forcing_data: Preprocessed forcing data
+        forcing_type: Forcing type ('bathymetry', 'u_wind', 'v_wind')
+        norm_stats: Normalization statistics
+
     Returns:
-        original_data: 反处理后的原始尺度数据
+        original_data: Original scale data after reverse processing
     """
     if norm_stats is None:
         logging.warning("No normalization stats available, returning original data")
@@ -71,7 +71,7 @@ def reverse_rescale_forcing_data(forcing_data: np.ndarray, forcing_type: str,
         forcing_mean = norm_stats[forcing_type]['norm_mean']
         forcing_std = norm_stats[forcing_type]['norm_std']
         
-        # 反向处理公式
+        # Reverse processing formula
         original_data = ((forcing_data - spectrum_mean) / spectrum_std) * forcing_std + forcing_mean
         
         return original_data
@@ -84,37 +84,37 @@ def reverse_rescale_forcing_data(forcing_data: np.ndarray, forcing_type: str,
         return forcing_data
 
 def get_directional_colormap():
-    """获取方向性colormap（用于MWD）"""
+    """Get directional colormap (for MWD)"""
     colors = ['red', 'orange', 'yellow', 'green', 'cyan', 'blue', 'purple', 'magenta', 'red']
     n_bins = 256
     cmap = LinearSegmentedColormap.from_list('directional', colors, N=n_bins)
     return cmap
 
-def calculate_circular_metrics(pred_valid: np.ndarray, label_valid: np.ndarray, 
+def calculate_circular_metrics(pred_valid: np.ndarray, label_valid: np.ndarray,
                                metric_type: str = 'RMSE'):
     """
-    计算环状变量（如MWD）的误差指标，使用向量化角度差法
-    
+    Calculate error metrics for circular variables (e.g., MWD) using vectorized angle difference method
+
     Args:
-        pred_valid: 预测值（度）
-        label_valid: 真实值（度）
-        metric_type: 指标类型 ['RMSE', 'MAE', 'Bias']
-        
+        pred_valid: Predicted values (degrees)
+        label_valid: Ground truth values (degrees)
+        metric_type: Metric type ['RMSE', 'MAE', 'Bias']
+
     Returns:
-        metric_value: 计算的指标值
+        metric_value: Calculated metric value
     """
-    # 转换为弧度
+    # Convert to radians
     pred_rad = np.deg2rad(pred_valid)
     label_rad = np.deg2rad(label_valid)
     
-    # 将角度转换为单位向量
+    # Convert angles to unit vectors
     pred_x, pred_y = np.cos(pred_rad), np.sin(pred_rad)
     label_x, label_y = np.cos(label_rad), np.sin(label_rad)
     
-    # 计算向量点积（余弦值）
+    # Compute vector dot product (cosine value)
     cos_d = np.clip(pred_x * label_x + pred_y * label_y, -1.0, 1.0)
     
-    # 通过反余弦得到角度差（度）
+    # Get angle difference via arccos (degrees)
     delta_deg = np.rad2deg(np.arccos(cos_d))
     
     if metric_type == 'RMSE':
@@ -122,8 +122,8 @@ def calculate_circular_metrics(pred_valid: np.ndarray, label_valid: np.ndarray,
     elif metric_type == 'MAE':
         return np.mean(delta_deg)
     elif metric_type == 'Bias':
-        # 对于环状变量，bias需要特殊处理
-        # 计算向量平均方向的偏差
+        # For circular variables, bias needs special handling
+        # Calculate deviation of mean vector direction
         mean_pred_x, mean_pred_y = np.mean(pred_x), np.mean(pred_y)
         mean_label_x, mean_label_y = np.mean(label_x), np.mean(label_y)
         mean_cos_d = np.clip(mean_pred_x * mean_label_x + mean_pred_y * mean_label_y, -1.0, 1.0)
@@ -131,51 +131,51 @@ def calculate_circular_metrics(pred_valid: np.ndarray, label_valid: np.ndarray,
     else:
         raise ValueError(f"Unknown metric_type: {metric_type}")
 
-def calculate_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.ndarray, 
+def calculate_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.ndarray,
                                         masks: np.ndarray, metric_type='RMSE', target_var='swh'):
     """
-    基于积分参数计算空间分布的评估指标
-    
+    Calculate spatially distributed evaluation metrics based on integrated parameters
+
     Args:
-        pred_params: [B, L, W, H] 预测积分参数
-        label_params: [B, L, W, H] 真实积分参数
-        masks: [B, L, W, H] 掩码
-        metric_type: 指标类型
-        target_var: 目标变量 ['swh', 'mwd', 'mwp']
-        
+        pred_params: [B, L, W, H] Predicted integrated parameters
+        label_params: [B, L, W, H] Ground truth integrated parameters
+        masks: [B, L, W, H] Masks
+        metric_type: Metric type
+        target_var: Target variable ['swh', 'mwd', 'mwp']
+
     Returns:
-        spatial_metrics: [W, H] 空间指标分布
+        spatial_metrics: [W, H] Spatial metric distribution
     """
     B, L, W, H = pred_params.shape
     spatial_metrics = np.full((W, H), np.nan)
     
-    # 判断是否为环状变量
+    # Check if it's a circular variable
     is_circular = (target_var == 'mwd')
     
     for i in range(W):
         for j in range(H):
-            # 提取该空间点的所有时间序列数据
+            # Extract all time series data for this spatial point
             pred_point = pred_params[:, :, i, j].flatten()  # [B*L]
             label_point = label_params[:, :, i, j].flatten()  # [B*L]
             mask_point = masks[:, :, i, j].flatten()  # [B*L]
             
-            # 应用掩码
+            # Apply mask
             pred_valid = pred_point[mask_point]
             label_valid = label_point[mask_point]
             
-            # 移除NaN值
+            # Remove NaN values
             valid_idx = ~(np.isnan(pred_valid) | np.isnan(label_valid))
-            if np.sum(valid_idx) > 1:  # 至少需要2个有效点
+            if np.sum(valid_idx) > 1:  # Need at least 2 valid points
                 pred_clean = pred_valid[valid_idx]
                 label_clean = label_valid[valid_idx]
                 
                 if is_circular and metric_type in ['RMSE', 'MAE']:
-                    # 使用向量化角度差法计算环状变量的误差
+                    # Use vectorized angle difference method for circular variables
                     spatial_metrics[i, j] = calculate_circular_metrics(
                         pred_clean, label_clean, metric_type
                     )
                 else:
-                    # 非环状变量使用标准方法
+                    # Non-circular variables use standard method
                     if metric_type == 'RMSE':
                         spatial_metrics[i, j] = np.sqrt(mean_squared_error(label_clean, pred_clean))
                     elif metric_type == 'MAE':
@@ -195,29 +195,29 @@ def plot_integral_params_comparison_from_params(pred_params: np.ndarray, label_p
                                               L_subfig=6, save_path=None, selected_points=None, 
                                               lon=None, lat=None, times=None):
     """
-    基于已计算的积分参数进行可视化对比
-    
+    Visualize comparison based on pre-computed integrated parameters
+
     Args:
-        pred_params: [B, L, W, H] 预测积分参数
-        label_params: [B, L, W, H] 真实积分参数
-        masks: [B, L, W, H] 掩码
-        target_var: 目标变量 ['swh', 'mwd', 'mwp']
-        sample_idx: 样本索引
-        L_subfig: 子图数量
-        save_path: 保存路径
-        selected_points: 选择的空间点列表 [(i1,j1), (i2,j2), ...]
-        lon: 经度数组 [W]
-        lat: 纬度数组 [H]
-        times: 时间数组
+        pred_params: [B, L, W, H] Predicted integrated parameters
+        label_params: [B, L, W, H] Ground truth integrated parameters
+        masks: [B, L, W, H] Masks
+        target_var: Target variable ['swh', 'mwd', 'mwp']
+        sample_idx: Sample index
+        L_subfig: Number of subplots
+        save_path: Save path
+        selected_points: List of selected spatial points [(i1,j1), (i2,j2), ...]
+        lon: Longitude array [W]
+        lat: Latitude array [H]
+        times: Time array
     """
-    # 提取指定样本的数据
+    # Extract data for specified sample
     pred_sample = pred_params[sample_idx]  # [L, W, H]
     label_sample = label_params[sample_idx]  # [L, W, H]
     mask_sample = masks[sample_idx]  # [L, W, H]
     
     L, W, H = pred_sample.shape
     
-    # 确定要展示的时间步索引
+    # Determine time step indices to display
     if L_subfig >= L:
         selected_indices = list(range(L))
         n_plots = L
@@ -228,11 +228,11 @@ def plot_integral_params_comparison_from_params(pred_params: np.ndarray, label_p
             selected_indices = np.linspace(0, L-1, L_subfig, dtype=int).tolist()
         n_plots = L_subfig
     
-    # 应用掩码
+    # Apply mask
     pred_masked = np.where(mask_sample, pred_sample, np.nan)
     label_masked = np.where(mask_sample, label_sample, np.nan)
     
-    # 设置参数特定的属性
+    # Set parameter-specific attributes
     if target_var == 'swh':
         param_name = 'SWH (m)'
         cmap = 'viridis_r'
@@ -243,34 +243,34 @@ def plot_integral_params_comparison_from_params(pred_params: np.ndarray, label_p
         param_name = 'MWP (s)'
         cmap = 'plasma'
     
-    # 计算数据范围
+    # Calculate data range
     valid_pred = pred_masked[~np.isnan(pred_masked)]
     valid_label = label_masked[~np.isnan(label_masked)]
     
     if len(valid_pred) > 0 and len(valid_label) > 0:
         if target_var == 'mwd':
-            vmin, vmax = 0, 360  # 方向角度固定范围
+            vmin, vmax = 0, 360  # Direction angle fixed range
         else:
             all_valid = np.concatenate([valid_pred, valid_label])
             vmin, vmax = np.percentile(all_valid, [2, 98])
     else:
         vmin, vmax = 0, 1
     
-    # 创建图形
+    # Create figure
     fig, axes = plt.subplots(2, n_plots, figsize=(4*n_plots, 8))
     if n_plots == 1:
         axes = axes.reshape(2, 1)
     
-    # 绘制每个时间步
+    # Plot each time step
     for i, t_idx in enumerate(selected_indices):
         pred_t = pred_masked[t_idx]  # [W, H]
         label_t = label_masked[t_idx]  # [W, H]
         
-        # 预测结果
+        # Prediction result
         im1 = axes[0, i].imshow(np.rot90(pred_t), origin='lower', cmap=cmap, 
                                vmin=vmin, vmax=vmax, aspect='equal')
         
-        # 计算时间标签
+        # Calculate time label
         if times is not None and len(times) > t_idx:
             time_str = pd.to_datetime(times[t_idx]).strftime('%m-%d %H:%M') if hasattr(pd.to_datetime(times[t_idx]), 'strftime') else f"t+{t_idx+1}"
         else:
@@ -278,7 +278,7 @@ def plot_integral_params_comparison_from_params(pred_params: np.ndarray, label_p
         
         axes[0, i].set_title(f'Predicted {param_name}\n{time_str}')
         
-        # 设置坐标轴
+        # Set axis
         if lon is not None and lat is not None:
             lon_ticks = np.linspace(0, W-1, min(6, W))
             lat_ticks = np.linspace(0, H-1, min(6, H))
@@ -295,12 +295,12 @@ def plot_integral_params_comparison_from_params(pred_params: np.ndarray, label_p
             axes[0, i].set_xlabel('Longitude Index')
             axes[0, i].set_ylabel('Latitude Index')
         
-        # 真实结果
+        # Ground truth result
         im2 = axes[1, i].imshow(np.rot90(label_t), origin='lower', cmap=cmap, 
                                vmin=vmin, vmax=vmax, aspect='equal')
         axes[1, i].set_title(f'True {param_name}\n{time_str}')
         
-        # 设置坐标轴
+        # Set axis
         if lon is not None and lat is not None:
             axes[1, i].set_xticks(lon_ticks)
             axes[1, i].set_xticklabels(lon_labels)
@@ -312,7 +312,7 @@ def plot_integral_params_comparison_from_params(pred_params: np.ndarray, label_p
             axes[1, i].set_xlabel('Longitude Index')
             axes[1, i].set_ylabel('Latitude Index')
         
-        # 在真实图上标注选择的点
+        # Mark selected points on ground truth plot
         if selected_points is not None:
             for pt_idx, (pt_i, pt_j) in enumerate(selected_points[:9]):
                 plot_j = pt_i
@@ -324,7 +324,7 @@ def plot_integral_params_comparison_from_params(pred_params: np.ndarray, label_p
                 axes[1, i].text(plot_j, plot_i, letter, ha='center', va='center', 
                                fontsize=10, fontweight='bold', color='white')
         
-        # 添加colorbar
+        # Add colorbar
         if target_var == 'mwd':
             ticks = np.arange(0, 361, 60)
         else:
@@ -348,24 +348,24 @@ def plot_integral_params_comparison_from_params(pred_params: np.ndarray, label_p
     else:
         plt.show()
 
-def plot_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.ndarray, 
-                                    masks: np.ndarray, target_var='swh', save_path=None, 
+def plot_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.ndarray,
+                                    masks: np.ndarray, target_var='swh', save_path=None,
                                     lon=None, lat=None):
     """
-    基于积分参数绘制指标的空间分布
-    
+    Plot spatial distribution of metrics based on integrated parameters
+
     Args:
-        pred_params: [B, L, W, H] 预测积分参数
-        label_params: [B, L, W, H] 真实积分参数
-        masks: [B, L, W, H] 掩码
-        target_var: 目标变量 ['swh', 'mwd', 'mwp']
-        save_path: 保存路径
-        lon: 经度数组 [W]
-        lat: 纬度数组 [H]
+        pred_params: [B, L, W, H] Predicted integrated parameters
+        label_params: [B, L, W, H] Ground truth integrated parameters
+        masks: [B, L, W, H] Masks
+        target_var: Target variable ['swh', 'mwd', 'mwp']
+        save_path: Save path
+        lon: Longitude array [W]
+        lat: Latitude array [H]
     """
     B, L, W, H = pred_params.shape
     
-    # 计算空间指标分布
+    # Calculate spatial metric distribution
     metrics_to_plot = ['RMSE', 'MAE', 'R2', 'Relative_Error']
     spatial_metrics = {}
     
@@ -374,11 +374,11 @@ def plot_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.n
             pred_params, label_params, masks, metric, target_var
         )
     
-    # 创建图形
+    # Create figure
     fig, axes = plt.subplots(2, 2, figsize=(14, 12))
     axes = axes.flatten()
     
-    # 准备经纬度坐标轴设置
+    # Prepare lon/lat axis settings
     if lon is not None and lat is not None:
         lon_ticks = np.linspace(0, W-1, min(6, W))
         lat_ticks = np.linspace(0, H-1, min(6, H))
@@ -388,7 +388,7 @@ def plot_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.n
     for i, metric in enumerate(metrics_to_plot):
         metric_data = spatial_metrics[metric]
         
-        # 设置colormap和范围
+        # Set colormap and range
         if metric == 'R2':
             vmin, vmax = 0, 1
             cmap = 'RdBu_r'
@@ -401,14 +401,14 @@ def plot_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.n
                 vmin, vmax = 0, 1
                 cmap = 'viridis_r'
         
-        # 绘制主要的指标分布
+        # Plot main metric distribution
         im = axes[i].imshow(np.rot90(metric_data), origin='lower', cmap=cmap, 
                            vmin=vmin, vmax=vmax, aspect='equal')
         
         title = f'{metric} - {target_var.upper()}'
         axes[i].set_title(title, fontsize=11)
         
-        # 设置经纬度坐标轴
+        # Set lon/lat axis
         if lon is not None and lat is not None:
             axes[i].set_xticks(lon_ticks)
             axes[i].set_xticklabels(lon_labels)
@@ -420,7 +420,7 @@ def plot_spatial_metrics_from_params(pred_params: np.ndarray, label_params: np.n
             axes[i].set_xlabel('Longitude Index')
             axes[i].set_ylabel('Latitude Index')
         
-        # 添加colorbar
+        # Add colorbar
         cbar = fig.colorbar(im, ax=axes[i], shrink=0.8, aspect=20)
         cbar.set_label(metric)
     
@@ -451,18 +451,18 @@ def plot_time_series_from_params(pred_params: np.ndarray, label_params: np.ndarr
     Returns:
         selected_points: 返回实际选择的点坐标
     """
-    # 提取指定样本的数据
+    # Extract data for specified sample
     pred_sample = pred_params[sample_idx]  # [L, W, H]
     label_sample = label_params[sample_idx]  # [L, W, H]
     mask_sample = masks[sample_idx]  # [L, W, H]
     
     L, W, H = pred_sample.shape
     
-    # 应用掩码
+    # Apply mask
     pred_masked = np.where(mask_sample, pred_sample, np.nan)
     label_masked = np.where(mask_sample, label_sample, np.nan)
     
-    # 如果没有指定点，自动选择9个有效点
+    # If no points specified, automatically select 9 valid points
     if selected_points is None:
         valid_mask = np.all(mask_sample, axis=0)  # [W, H]
         valid_indices = np.where(valid_mask)
@@ -479,11 +479,11 @@ def plot_time_series_from_params(pred_params: np.ndarray, label_params: np.ndarr
                 if (i, j) not in selected_points:
                     selected_points.append((i, j))
     
-    # 创建图形
+    # Create figure
     fig, axes = plt.subplots(3, 3, figsize=(15, 12))
     axes = axes.flatten()
     
-    # 准备时间轴标签
+    # Prepare time axis labels
     if times is not None and len(times) >= L:
         time_labels = [pd.to_datetime(t).strftime('%m-%d %H:%M') if hasattr(pd.to_datetime(t), 'strftime') else f"t+{i+1}" for i, t in enumerate(times[:L])]
         time_steps = np.arange(1, L + 1)
@@ -496,19 +496,19 @@ def plot_time_series_from_params(pred_params: np.ndarray, label_params: np.ndarr
     param_name = {'swh': 'SWH (m)', 'mwd': 'MWD (°)', 'mwp': 'MWP (s)'}[target_var]
     
     for idx, (i, j) in enumerate(selected_points[:9]):
-        # 提取该点的时间序列
+        # Extract time series for this point
         pred_series = pred_masked[:, i, j]
         label_series = label_masked[:, i, j]
         
-        # 绘制时间序列
+        # Plot time series
         axes[idx].plot(time_steps, label_series, 'o-', label='True', linewidth=2, markersize=6)
         axes[idx].plot(time_steps, pred_series, 's-', label='Predicted', linewidth=2, markersize=6)
         
-        # 设置标题，包含字母标识
+        # Set title with letter labels
         letter = chr(ord('a') + idx)
         axes[idx].set_title(f'Point {letter.upper()} ({i}, {j})')
         
-        # 设置x轴
+        # Set x-axis
         if use_time_labels:
             axes[idx].set_xlabel('Time')
             axes[idx].set_xticks(time_steps)
@@ -559,7 +559,7 @@ def create_comprehensive_visualization_from_params(pred_params_dict: Dict[str, n
     pred_params = pred_params_dict[target_var]
     label_params = label_params_dict[target_var]
     
-    # 1. 时间序列对比 - 先绘制以获取选择的点
+    # 1. Time series comparison - plot first to get selected points
     print("1. Creating time series comparison and getting selected points...")
     selected_points = plot_time_series_from_params(
         pred_params, label_params, masks,
@@ -568,7 +568,7 @@ def create_comprehensive_visualization_from_params(pred_params_dict: Dict[str, n
         save_path=os.path.join(save_dir, f'{target_var}_time_series_sample_{sample_idx}.png')
     )
     
-    # 2. 积分参数对比 - 使用获取的点进行标注
+    # 2. Integrated parameter comparison - annotate with selected points
     print("2. Creating integral parameter comparison with point annotations...")
     plot_integral_params_comparison_from_params(
         pred_params, label_params, masks,
@@ -578,7 +578,7 @@ def create_comprehensive_visualization_from_params(pred_params_dict: Dict[str, n
         save_path=os.path.join(save_dir, f'{target_var}_comparison_sample_{sample_idx}.png')
     )
     
-    # 3. 空间指标分布
+    # 3. Spatial metric distribution
     print("3. Creating spatial metrics distribution...")
     plot_spatial_metrics_from_params(
         pred_params, label_params, masks,
@@ -587,7 +587,7 @@ def create_comprehensive_visualization_from_params(pred_params_dict: Dict[str, n
         save_path=os.path.join(save_dir, f'{target_var}_spatial_metrics.png')
     )
     
-    # 4. 强迫场分布（如果提供了强迫场数据）
+    # 4. Forcing distribution (if forcing data is provided)
     if forcings is not None:
         print("4. Creating forcing fields distribution...")
         plot_forcing_fields(
@@ -800,7 +800,7 @@ def plot_overall_scatter_comparison(pred_data: np.ndarray, label_data: np.ndarra
     save_path: 保存路径
     logger: 日志记录器
     """
-    # 应用掩码并展平
+    # Apply mask并展平
     mask_flat = np.tile(masks.squeeze(-1)[:,None,...], (1,pred_data.shape[1],1,1)).flatten()
     pred_flat = pred_data.flatten()[mask_flat]
     label_flat = label_data.flatten()[mask_flat]
@@ -827,7 +827,7 @@ def plot_overall_scatter_comparison(pred_data: np.ndarray, label_data: np.ndarra
         mae = mean_absolute_error(label_valid, pred_valid)
         r2 = r2_score(label_valid, pred_valid)
     
-    # 创建图形
+    # Create figure
     fig, ax = plt.subplots(1, 1, figsize=(8, 8))
     
     # 散点图
@@ -927,7 +927,7 @@ def plot_metrics_vs_timestep(pred_data: np.ndarray, label_data: np.ndarray,
             for metric in metrics_by_timestep.keys():
                 metrics_by_timestep[metric].append(np.nan)
     
-    # 创建图形 - 2x2 子图
+    # Create figure - 2x2 子图
     fig, axes = plt.subplots(2, 2, figsize=(18, 10))
     axes = axes.flatten()
     
@@ -997,7 +997,7 @@ def plot_spatial_mean_timeseries(pred_data: np.ndarray, label_data: np.ndarray,
     spatial_mask = masks.squeeze(-1)[:,None,...]
     spatial_mask = np.broadcast_to(spatial_mask, pred_data.shape)
     
-    # 应用掩码
+    # Apply mask
     pred_masked = np.where(spatial_mask, pred_data, np.nan)
     label_masked = np.where(spatial_mask, label_data, np.nan)
     
@@ -1009,7 +1009,7 @@ def plot_spatial_mean_timeseries(pred_data: np.ndarray, label_data: np.ndarray,
     pred_spatial_std = np.nanstd(pred_masked, axis=(0, 2, 3))
     label_spatial_std = np.nanstd(label_masked, axis=(0, 2, 3))
     
-    # 创建图形
+    # Create figure
     fig, ax = plt.subplots(1, 1, figsize=(14, 6))
     
     time_steps = np.arange(1, lead_time + 1)
@@ -1049,7 +1049,7 @@ def plot_overall_statistics(pred_data: np.ndarray, label_data: np.ndarray,
     """
     from scipy import stats
     
-    # 应用掩码并展平
+    # Apply mask并展平
     mask_flat = np.tile(masks.squeeze(-1)[:,None,...], (1,pred_data.shape[1],1,1)).flatten()
     pred_flat = pred_data.flatten()[mask_flat]
     label_flat = label_data.flatten()[mask_flat]
@@ -1063,7 +1063,7 @@ def plot_overall_statistics(pred_data: np.ndarray, label_data: np.ndarray,
         logger.warning(f"No valid data for {param} statistics plot")
         return
     
-    # 创建图形
+    # Create figure
     fig, axes = plt.subplots(2, 2, figsize=(12, 10))
     
     # 1. 直方图比较
@@ -1083,14 +1083,14 @@ def plot_overall_statistics(pred_data: np.ndarray, label_data: np.ndarray,
         pred_rad = np.deg2rad(pred_valid)
         label_rad = np.deg2rad(label_valid)
         
-        # 将角度转换为单位向量
+        # Convert angles to unit vectors
         pred_x, pred_y = np.cos(pred_rad), np.sin(pred_rad)
         label_x, label_y = np.cos(label_rad), np.sin(label_rad)
         
-        # 计算向量点积（余弦值）
+        # Compute vector dot product (cosine value)
         cos_d = np.clip(pred_x * label_x + pred_y * label_y, -1.0, 1.0)
         
-        # 通过反余弦得到角度差（度）
+        # Get angle difference via arccos (degrees)
         error = np.rad2deg(np.arccos(cos_d))
     else:
         error = pred_valid - label_valid
@@ -1182,10 +1182,10 @@ def plot_forcing_fields(forcings: np.ndarray, sample_idx: int = 0, L_subfig: int
     # 加载归一化统计信息
     norm_stats = load_normalization_stats()
     
-    # 提取指定样本的数据
+    # Extract data for specified sample
     forcing_sample = forcings[sample_idx]  # [L, W, H, C]
     
-    # 确定要展示的时间步索引
+    # Determine time step indices to display
     if L_subfig >= L:
         selected_indices = list(range(L))
         n_plots = L
@@ -1196,12 +1196,12 @@ def plot_forcing_fields(forcings: np.ndarray, sample_idx: int = 0, L_subfig: int
             selected_indices = np.linspace(0, L-1, L_subfig, dtype=int).tolist()
         n_plots = L_subfig
     
-    # 创建图形 - 2行n_plots列 (第一行水深，第二行风矢量)
+    # Create figure - 2行n_plots列 (第一行水深，第二行风矢量)
     fig, axes = plt.subplots(2, n_plots, figsize=(4*n_plots, 8))
     if n_plots == 1:
         axes = axes.reshape(2, 1)
     
-    # 准备经纬度坐标轴设置
+    # Prepare lon/lat axis settings
     if lon is not None and lat is not None:
         lon_ticks = np.linspace(0, W-1, min(6, W))
         lat_ticks = np.linspace(0, H-1, min(6, H))
@@ -1245,9 +1245,9 @@ def plot_forcing_fields(forcings: np.ndarray, sample_idx: int = 0, L_subfig: int
     else:
         wind_speed_vmin, wind_speed_vmax = 0, 1
     
-    # 绘制每个时间步的强迫场
+    # Plot each time step的强迫场
     for j, t_idx in enumerate(selected_indices):
-        # 计算时间标签
+        # Calculate time label
         if times is not None and len(times) > t_idx:
             time_str = pd.to_datetime(times[t_idx]).strftime('%m-%d %H:%M') if hasattr(pd.to_datetime(times[t_idx]), 'strftime') else f"t+{t_idx+1}"
         else:
@@ -1261,7 +1261,7 @@ def plot_forcing_fields(forcings: np.ndarray, sample_idx: int = 0, L_subfig: int
         
         axes[0, j].set_title(f'Bathymetry (m)\n{time_str}', fontsize=11)
         
-        # 设置经纬度坐标轴
+        # Set lon/lat axis
         if lon is not None and lat is not None:
             axes[0, j].set_xticks(lon_ticks)
             axes[0, j].set_xticklabels(lon_labels)
@@ -1273,7 +1273,7 @@ def plot_forcing_fields(forcings: np.ndarray, sample_idx: int = 0, L_subfig: int
             axes[0, j].set_xlabel('Longitude Index')
             axes[0, j].set_ylabel('Latitude Index')
         
-        # 添加colorbar
+        # Add colorbar
         cbar1 = fig.colorbar(im1, ax=axes[0, j], shrink=0.6, aspect=15)
         cbar1.set_label('Bathymetry (m)', fontsize=9)
         
@@ -1315,7 +1315,7 @@ def plot_forcing_fields(forcings: np.ndarray, sample_idx: int = 0, L_subfig: int
         
         # axes[1, j].set_title(f'Wind Speed & Vectors (m/s)\n{time_str}', fontsize=11)
         
-        # 设置经纬度坐标轴
+        # Set lon/lat axis
         if lon is not None and lat is not None:
             axes[1, j].set_xticks(lon_ticks)
             axes[1, j].set_xticklabels(lon_labels)
@@ -1327,7 +1327,7 @@ def plot_forcing_fields(forcings: np.ndarray, sample_idx: int = 0, L_subfig: int
             axes[1, j].set_xlabel('Longitude Index')
             axes[1, j].set_ylabel('Latitude Index')
         
-        # 添加colorbar
+        # Add colorbar
         cbar2 = fig.colorbar(im2, ax=axes[1, j], shrink=0.6, aspect=15)
         cbar2.set_label('Wind Speed (m/s)', fontsize=9)
         
@@ -1368,7 +1368,7 @@ def plot_training_curves(train_losses: List[float], val_losses: List[float],
     
     epochs = range(1, len(train_losses) + 1)
     
-    # 创建图形
+    # Create figure
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
     
     # 左图：线性尺度
@@ -1431,7 +1431,7 @@ def plot_learning_rate_schedule(learning_rates: List[float], save_path: str,
     
     epochs = range(1, len(learning_rates) + 1)
     
-    # 创建图形
+    # Create figure
     fig, ax = plt.subplots(1, 1, figsize=(10, 6))
     
     ax.plot(epochs, learning_rates, 'g-o', linewidth=2, markersize=4)

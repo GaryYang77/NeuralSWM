@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-生成训练用的稀疏mask矩阵
+Generate sparse mask matrix for training
 
-该脚本用于生成控制训练数据密度的稀疏mask矩阵。
-主要功能：
-1. 基于原始陆地mask，在海洋点中随机选择一定比例的点用于训练
-2. 支持设置海洋点的有效密度（0.1-1.0）
-3. 固定随机种子，确保可复现性
-4. 保存mask到nc文件，保留时间、经纬度等坐标信息
+This script generates a sparse mask matrix to control training data density.
+Main features:
+1. Based on original land mask, randomly select a certain proportion of ocean points for training
+2. Support setting effective density of ocean points (0.1-1.0)
+3. Fix random seed for reproducibility
+4. Save mask to nc file, preserving time, longitude, latitude and other coordinate info
 
-作者: Yang
-创建日期: 2025-10-23
+Author: Yang
+Created: 2025-10-23
 """
 
 import os
@@ -28,62 +28,62 @@ def create_sparse_ocean_mask(
     random_seed: int = 42
 ) -> np.ndarray:
     """
-    创建稀疏的海洋点mask矩阵
-    
-    参数:
-        land_mask: 原始陆地mask，shape为 [T, W, H, 1] 或 [W, H, 1]
-                  True/1表示陆地（不可用），False/0表示海洋（可用）
-        density: 海洋点的有效密度，范围[0.1, 1.0]
-                0.1表示只使用10%的海洋点，1.0表示使用所有海洋点
-        random_seed: 随机种子，用于确保可复现性
-    
-    返回:
-        sparse_mask: 稀疏mask矩阵，shape与land_mask相同
-                    1表示该点可用于训练，0表示不可用
+    Create sparse ocean point mask matrix
+
+    Args:
+        land_mask: Original land mask, shape [T, W, H, 1] or [W, H, 1]
+                  True/1 means land (unavailable), False/0 means ocean (available)
+        density: Effective density of ocean points, range [0.1, 1.0]
+                0.1 means only 10% of ocean points are used, 1.0 means all ocean points
+        random_seed: Random seed for reproducibility
+
+    Returns:
+        sparse_mask: Sparse mask matrix, same shape as land_mask
+                    1 means the point is available for training, 0 means unavailable
     """
     if not 0.1 <= density <= 1.0:
-        raise ValueError(f"density必须在[0.1, 1.0]范围内，当前值: {density}")
-    
-    # 设置随机种子
+        raise ValueError(f"density must be in [0.1, 1.0], current value: {density}")
+
+    # Set random seed
     np.random.seed(random_seed)
     
-    # 确保land_mask是布尔类型或0/1整数
+    # Ensure land_mask is boolean or 0/1 integer
     land_mask_bool = land_mask.astype(bool)
     
-    # 初始化输出mask，先全部设为0（不可用）
+    # Initialize output mask, set all to 0 (unavailable) first
     sparse_mask = np.zeros_like(land_mask, dtype=np.float32)
     
-    # 获取shape
+    # Get shape
     original_shape = land_mask.shape
     
-    # 如果是4维 [T, W, H, 1]，需要逐时间步处理
+    # If 4D [T, W, H, 1], process each time step
     if len(original_shape) == 4:
         T, W, H, C = original_shape
-        print(f"处理4维mask: [T={T}, W={W}, H={H}, C={C}]")
+        print(f"Processing 4D mask: [T={T}, W={W}, H={H}, C={C}]")
         
         for t in range(T):
-            # 提取当前时刻的陆地mask
+            # Extract land mask for current time step
             current_land_mask = land_mask_bool[t, :, :, 0]
             
-            # 找到所有海洋点的索引（陆地mask为True的位置）
+            # Find indices of all ocean points (where land mask is True)
             ocean_indices = np.argwhere(current_land_mask)
             num_ocean_points = len(ocean_indices)
             
             if num_ocean_points == 0:
-                print(f"警告: 时刻 {t} 没有海洋点")
+                print(f"Warning: Time step {t} has no ocean points")
                 continue
             
-            # 计算需要选择的海洋点数量
+            # Calculate number of ocean points to select
             num_selected = int(np.ceil(num_ocean_points * density))
             
-            # 随机选择海洋点
+            # Randomly select ocean points
             selected_indices = np.random.choice(
                 num_ocean_points, 
                 size=num_selected, 
                 replace=False
             )
             
-            # 将选中的海洋点设置为1（可用）
+            # Set selected ocean points to 1 (available)
             for idx in selected_indices:
                 w, h = ocean_indices[idx]
                 sparse_mask[t, w, h, 0] = 1.0
@@ -91,20 +91,20 @@ def create_sparse_ocean_mask(
             if t == 0 or (t + 1) % 100 == 0:
                 ocean_ratio = num_ocean_points / (W * H) * 100
                 selected_ratio = num_selected / num_ocean_points * 100
-                print(f"  时刻 {t}: 海洋点={num_ocean_points} ({ocean_ratio:.1f}%), "
-                      f"选中={num_selected} ({selected_ratio:.1f}%)")
-    
-    # 如果是3维 [W, H, 1]，直接处理
+                print(f"  Time step {t}: Ocean points={num_ocean_points} ({ocean_ratio:.1f}%), "
+                      f"Selected={num_selected} ({selected_ratio:.1f}%)")
+
+    # If 3D [W, H, 1], process directly
     elif len(original_shape) == 3:
         W, H, C = original_shape
-        print(f"处理3维mask: [W={W}, H={H}, C={C}]")
+        print(f"Processing 3D mask: [W={W}, H={H}, C={C}]")
         
         current_land_mask = land_mask_bool[:, :, 0]
         ocean_indices = np.argwhere(~current_land_mask)
         num_ocean_points = len(ocean_indices)
         
         if num_ocean_points == 0:
-            raise ValueError("没有找到任何海洋点")
+            raise ValueError("No ocean points found")
         
         num_selected = int(np.ceil(num_ocean_points * density))
         selected_indices = np.random.choice(
@@ -119,11 +119,11 @@ def create_sparse_ocean_mask(
         
         ocean_ratio = num_ocean_points / (W * H) * 100
         selected_ratio = num_selected / num_ocean_points * 100
-        print(f"  海洋点={num_ocean_points} ({ocean_ratio:.1f}%), "
-              f"选中={num_selected} ({selected_ratio:.1f}%)")
-    
+        print(f"  Ocean points={num_ocean_points} ({ocean_ratio:.1f}%), "
+              f"Selected={num_selected} ({selected_ratio:.1f}%)")
+
     else:
-        raise ValueError(f"不支持的mask维度: {original_shape}")
+        raise ValueError(f"Unsupported mask dimension: {original_shape}")
     
     return sparse_mask
 
@@ -136,32 +136,32 @@ def generate_and_save_sparse_mask(
     mask_name: Optional[str] = None
 ) -> str:
     """
-    从数据集中读取陆地mask，生成稀疏mask并保存到本地nc文件
-    
-    参数:
-        data_path: 包含原始mask的数据文件路径（.nc格式）
-        output_dir: 保存生成的mask的目录
-        density: 海洋点的有效密度
-        random_seed: 随机种子
-        mask_name: 自定义mask文件名，如果为None则自动生成
-    
-    返回:
-        保存的mask文件路径
+    Read land mask from dataset, generate sparse mask and save to local nc file
+
+    Args:
+        data_path: Path to data file containing original mask (.nc format)
+        output_dir: Directory to save generated mask
+        density: Effective density of ocean points
+        random_seed: Random seed
+        mask_name: Custom mask file name, auto-generated if None
+
+    Returns:
+        Path to saved mask file
     """
     print(f"\n{'='*60}")
-    print(f"生成稀疏训练mask")
+    print(f"Generate sparse training mask")
     print(f"{'='*60}")
-    print(f"数据路径: {data_path}")
-    print(f"海洋点密度: {density * 100:.1f}%")
-    print(f"随机种子: {random_seed}")
+    print(f"Data path: {data_path}")
+    print(f"Ocean point density: {density * 100:.1f}%")
+    print(f"Random seed: {random_seed}")
     
-    # 创建输出目录
+    # Create output directory
     os.makedirs(output_dir, exist_ok=True)
     
-    # 读取数据集中的mask和坐标信息
-    print(f"\n正在读取数据集...")
+    # Read mask and coordinate info from dataset
+    print(f"\nReading dataset...")
     with xr.open_dataset(data_path) as ds:
-        # 检查mask变量是否存在
+        # Check if mask variable exists
         if 'mask' not in ds:
             raise ValueError(f"数据集中没有找到'mask'变量。可用变量: {list(ds.keys())}")
         

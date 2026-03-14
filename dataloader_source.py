@@ -167,11 +167,11 @@ def create_raw_dataloaders(
     rescale_forcings=False,
     norm_stats_path=None
 ):
-    # 时间轴
+    # Time axis
     time_index = pd.date_range(start=start_date, end=end_date, freq='H')
     total_samples = len(time_index) - lead_time
     
-    # TODO: 这里加一个可以batch之间按顺序的时候进行跳步的选项，或者新开一个dataset和loader。
+    # TODO: Add option for skipping steps when batches are processed sequentially, or create new dataset and loader.
     
     # 索引
     indices = np.arange(total_samples)
@@ -674,15 +674,15 @@ def create_infer_dataloader(
 if __name__ == "__main__":
     import sys
     import time
-    
+
     print("="*50)
-    print("开始测试 NeuralWave Dataset (On-the-fly Mode)")
+    print("Start testing NeuralWave Dataset (On-the-fly Mode)")
     print("="*50)
 
-    # --- 1. 配置路径 (请根据您的实际环境确认) ---
-    # 假设脚本运行目录是 D:\GaryYang77\DataCollectionAndPreprocess\ 或类似
-    
-    # GRIB 文件夹根目录
+    # --- 1. Configure paths (please confirm based on your actual environment) ---
+    # Assume script runs from D:\GaryYang77\DataCollectionAndPreprocess\ or similar
+
+    # GRIB folder root directory
     SPEC_DIR = "./data_window/SouthChinaSea/" 
     
     # 原始 ERA5 NC 文件路径
