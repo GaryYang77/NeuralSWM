@@ -21,6 +21,8 @@ Clone the repository and install the required dependencies:
 ```bash
 git clone https://github.com/GaryYang77/NeuralWave.git
 cd NeuralWave
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
