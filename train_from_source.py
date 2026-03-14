@@ -121,7 +121,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         model.train()
         train_loss_sum = 0
         
-        prefetcher = Prefetcher(train_loader, device)
+        prefetcher = Prefetcher(train_loader, device) if device.type == 'cuda' else train_loader
         pbar = tqdm(prefetcher, desc=f"Epoch {epoch+1}/{epochs} [Train]", total=len(train_loader))
         
         for i, (spec_ini, forcings, bathy, spec_label, mask, sparse_mask, time_strs) in enumerate(pbar):
@@ -203,7 +203,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         val_loss_sum = 0
         with torch.no_grad():
             # For performance, validation set can also use Prefetcher
-            val_prefetcher = Prefetcher(val_loader, device)
+            val_prefetcher = Prefetcher(val_loader, device) if device.type == 'cuda' else val_loader
             for spec_ini_v, forcings_v, bathy_v, spec_label_v, mask_v, sparse_mask_v, time_strs_v in val_prefetcher:
                 spec_ini_v[torch.isnan(spec_ini_v)] = 0.0
                 spec_label_v[torch.isnan(spec_label_v)] = 0.0
