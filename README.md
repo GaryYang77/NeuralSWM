@@ -52,6 +52,8 @@ bash examples/demo_infer_e2e.sh
 - `model_configs/`: Gin configuration files defining model architectures and training hyper-parameters.
 - `examples/`: Ready-to-use demo scripts and sample data for quick testing.
 
-## 📄 License
+## Contact
 
-This project is licensed under the MIT License.
+- **Author**: Gary Yang
+- **Email**: yanggy25@mail2.sysu.edu.cn
+- **GitHub**: [@GaryYang77](https://github.com/GaryYang77)
