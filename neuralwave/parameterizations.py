@@ -215,7 +215,7 @@ class MLPParameterization(BaseParameterization):
             wind_v = environdata.get('wind_v')
             bathy = environdata.get('bathymetry')
 
-            spectra_flat = spectra_mapped.view(b * h * w, d * f)
+            spectra_flat = spectra_mapped.reshape(b * h * w, d * f)
             env_features_flat = torch.stack([
                 wind_u.reshape(b * h * w),
                 wind_v.reshape(b * h * w),

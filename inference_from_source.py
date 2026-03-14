@@ -29,8 +29,9 @@ from visualization import (create_comprehensive_visualization_from_params,
                            create_overall_visualizations)
 from dataloader_source import create_infer_dataloader
 
-torch.cuda.empty_cache()
-torch.cuda.reset_peak_memory_stats()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
 
 import warnings
 warnings.filterwarnings("ignore")

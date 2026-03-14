@@ -41,8 +41,9 @@ from neuralwave import NeuralWave
 from utils.utils import calculate_wave_parameters, calculate_stokes_drift_vector_e2e, _wavenumber_from_omega_np
 from dataset_source import StepWiseDataProvider
 
-torch.cuda.empty_cache()
-torch.cuda.reset_peak_memory_stats()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
 
 warnings.filterwarnings("ignore")
 
