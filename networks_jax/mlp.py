@@ -20,10 +20,12 @@ class MLP(nnx.Module):
         hidden_dim: int = 256,
         use_layernorm: bool = True,
         *,
-        rngs: nnx.Rngs,
+        rngs: nnx.Rngs | None = None,
     ):
         if depth < 0:
             raise ValueError("depth must be >= 0")
+
+        rngs = nnx.Rngs(0) if rngs is None else rngs
 
         self.in_channels = in_channels
         self.out_channels = out_channels

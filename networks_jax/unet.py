@@ -183,10 +183,12 @@ class UNet(nnx.Module):
         depth=4,
         bilinear=True,
         *,
-        rngs: nnx.Rngs,
+        rngs: nnx.Rngs | None = None,
     ):
         if depth < 1:
             raise ValueError("depth must be at least 1")
+
+        rngs = nnx.Rngs(0) if rngs is None else rngs
 
         self.in_channels = in_channels
         self.out_channels = out_channels

@@ -18,7 +18,7 @@ import gin
 
 
 @gin.configurable
-def solve_wavenumber(freq, depth, gravity=9.806, max_iter=50, tol=1e-6):
+def solve_wavenumber(freq, depth, gravity=9.806, max_iter=50, tol=1e-6, metadata=None):
     """
     Solve the dispersion relation via binary search (bisection method).
 
@@ -48,6 +48,9 @@ def solve_wavenumber(freq, depth, gravity=9.806, max_iter=50, tol=1e-6):
     jax.Array
         Wave number (rad/m). Shape: [B, H, W, 1, F].
     """
+    if metadata is not None:
+        gravity = metadata.get("gravity", gravity)
+
     omega = 2 * jnp.pi * freq
     # depth: [B, H, W, 1, 1] -> [B, H, W, 1, 1, 1]
     depth_ext = jnp.expand_dims(depth, axis=-1)

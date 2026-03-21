@@ -272,10 +272,12 @@ def _neural_inputs(
     dsdd_fn: ArrayFn,
     eps: float,
 ):
-    fields = _broadcast_metadata_fields(spectra, metadata)
-    DdDx_full, DdDy_full = _depth_gradients_like_spectra(spectra, depth, DdDx, DdDy)
-    DsDd = dsdd_fn(fields["Cg"], fields["wavenum"], metadata["freq"], depth, eps=eps)
-    safe_wavenum = jnp.clip(fields["wavenum"], min=eps)
+    del spectra
+    wavenum = _as_array(metadata["wavenum"])
+    Cg = _as_array(metadata["Cg"])
+    DdDx_full, DdDy_full = _depth_gradients_like_spectra(wavenum, depth, DdDx, DdDy)
+    DsDd = dsdd_fn(Cg, wavenum, metadata["freq"], depth, eps=eps)
+    safe_wavenum = jnp.clip(wavenum, min=eps)
     b, h, w, d, f = safe_wavenum.shape
     inputs = jnp.concatenate(
         [
@@ -285,7 +287,12 @@ def _neural_inputs(
         ],
         axis=-1,
     )
-    return inputs, fields, (b, h, w, d, f)
+    return inputs, {
+        "wavenum": wavenum,
+        "Cg": Cg,
+        "sinTheta": _as_array(metadata["sinTheta"]),
+        "cosTheta": _as_array(metadata["cosTheta"]),
+    }, (b, h, w, d, f)
 
 
 @gin.register
