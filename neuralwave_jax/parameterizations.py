@@ -154,8 +154,9 @@ class MLPParameterization(BaseParameterization):
         spec_shape: tuple[int, int] = (24, 30),
         mlp: Optional[_SourceTermMLP] = None,
         *,
-        rngs: nnx.Rngs,
+        rngs: nnx.Rngs | None = None,
     ):
+        rngs = nnx.Rngs(0) if rngs is None else rngs
         self.spectra_entransform = spectra_entransform
         self.spectra_detransform = spectra_detransform
         self.spectra_mapper = spectra_mapper
