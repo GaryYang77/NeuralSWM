@@ -1,0 +1,425 @@
+# -*- coding: utf-8 -*-
+"""Gate 4 JAX training infrastructure for NeuralWave."""
+
+from __future__ import annotations
+
+import os
+import random
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+import orbax.checkpoint as ocp
+from flax import nnx
+
+from training.jax_bridge import stage_batch, stage_value
+
+
+MODEL_STATE_FILTERS = (nnx.Param, nnx.BatchStat)
+
+
+def _model_state(model):
+    filtered_state = nnx.state(model, *MODEL_STATE_FILTERS)
+    if isinstance(filtered_state, tuple):
+        return nnx.merge_state(*filtered_state)
+    return filtered_state
+
+
+def set_global_seed(seed: int) -> None:
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
+    random.seed(seed)
+    np.random.seed(seed)
+
+
+@dataclass(frozen=True)
+class OptimizerConfig:
+    learning_rate: float
+    weight_decay: float = 1e-5
+    beta1: float = 0.9
+    beta2: float = 0.99
+    max_grad_norm: float = 1.0
+    step_size: int = 20
+    gamma: float = 0.5
+    schedule_interval: str = "epoch"
+    steps_per_epoch: int | None = None
+
+
+def _as_jax_array(value: Any):
+    return stage_value(value)
+
+
+def _squeeze_spatial_mask(mask: Any) -> jax.Array:
+    mask = _as_jax_array(mask)
+    if mask.ndim == 5:
+        mask = jnp.squeeze(mask, axis=-1)
+        mask = jnp.squeeze(mask, axis=1)
+    elif mask.ndim == 4:
+        mask = jnp.squeeze(mask, axis=-1)
+    if mask.ndim != 3:
+        raise ValueError(f"Expected mask with 3/4/5 dims, got shape {mask.shape}")
+    return mask.astype(bool)
+
+
+def _prepare_spec_norm(spec_norm: Mapping[str, Any] | None):
+    if spec_norm is None:
+        return None
+
+    mean = _as_jax_array(spec_norm.get("mean"))
+    std = _as_jax_array(spec_norm.get("std"))
+    if mean is None or std is None:
+        raise ValueError("spec_norm must contain mean and std")
+    std = jnp.where(std == 0, jnp.ones_like(std), std)
+    return {
+        "mean": mean.reshape(1, 1, 1, 1, 1, -1),
+        "std": std.reshape(1, 1, 1, 1, 1, -1),
+    }
+
+
+def _prepare_input_norm(input_norm: Mapping[str, Any] | None):
+    if input_norm is None:
+        return None
+    prepared = dict(input_norm)
+    for key in ("scale", "min"):
+        if key in prepared and prepared[key] is not None:
+            prepared[key] = _as_jax_array(prepared[key])
+    return prepared
+
+
+def _schedule_transition_steps(config: OptimizerConfig) -> int | None:
+    if config.step_size <= 0:
+        return None
+
+    multiplier = 1
+    if config.schedule_interval == "epoch":
+        if not config.steps_per_epoch:
+            raise ValueError("steps_per_epoch is required when schedule_interval='epoch'")
+        multiplier = config.steps_per_epoch
+
+    return config.step_size * multiplier
+
+
+def create_optimizer(model, **kwargs: Any):
+    config = OptimizerConfig(**kwargs)
+    transition_steps = _schedule_transition_steps(config)
+    if transition_steps is None:
+        schedule = optax.constant_schedule(config.learning_rate)
+    else:
+        schedule = optax.exponential_decay(
+            init_value=config.learning_rate,
+            transition_steps=transition_steps,
+            decay_rate=config.gamma,
+            staircase=True,
+        )
+    tx = optax.chain(
+        optax.clip_by_global_norm(config.max_grad_norm),
+        optax.adamw(
+            learning_rate=schedule,
+            weight_decay=config.weight_decay,
+            b1=config.beta1,
+            b2=config.beta2,
+        ),
+    )
+    optimizer = nnx.Optimizer(model, tx)
+    return optimizer, schedule
+
+
+def current_learning_rate(schedule, optimizer) -> float:
+    step_value = jnp.maximum(optimizer.step.value - 1, 0)
+    return float(jax.device_get(schedule(step_value)))
+
+
+def _extract_env_step(forcing_step: jax.Array, bathy_step: jax.Array, input_norm: Mapping[str, Any] | None):
+    depth = bathy_step
+    if depth.ndim == 4 and depth.shape[-1] == 1:
+        depth = jnp.squeeze(depth, axis=-1)
+    environments = {
+        "depth": depth,
+        "bathymetry": forcing_step[:, :, :, 0],
+        "wind_u": forcing_step[:, :, :, 1],
+        "wind_v": forcing_step[:, :, :, 2],
+    }
+    if input_norm is not None:
+        environments["input_norm"] = input_norm
+    return environments
+
+# TODO: If boundary is lat-periodic, remember to handle the wrap-around.
+def _make_boundary_condition(target_step: jax.Array) -> jax.Array:
+    boundary_condition = jnp.array(target_step, copy=True)
+    return boundary_condition.at[:, 1:-1, 1:-1, :, :].set(0.0)
+
+
+def _make_step_mask(mask: jax.Array, boundary_condition: jax.Array) -> jax.Array:
+    step_mask = _squeeze_spatial_mask(mask)
+    boundary_hits = jnp.sum(boundary_condition, axis=(-2, -1)) > 0
+    return jnp.where(boundary_hits, False, step_mask)
+
+
+def _loss_mask(sparse_mask: jax.Array) -> jax.Array:
+    return _squeeze_spatial_mask(sparse_mask)[..., None, None]
+
+
+def rollout_model(
+    model,
+    spectra_init: jax.Array,
+    forcings: jax.Array,
+    bathy: jax.Array,
+    targets: jax.Array,
+    mask: jax.Array,
+    *,
+    input_norm: Mapping[str, Any] | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    spectra_next = jnp.squeeze(jnp.nan_to_num(spectra_init), axis=1)
+    targets = jnp.nan_to_num(targets)
+    forcing_steps = jnp.swapaxes(forcings, 0, 1)
+    bathy_steps = jnp.swapaxes(bathy, 0, 1)
+    target_steps = jnp.swapaxes(targets, 0, 1)
+
+    # scan returns (next_carry, y_t): here the same spectra_next feeds the next step and is also saved into the rollout trajectory.
+    def step_fn(carry, xs):
+        forcing_step, bathy_step, target_step = xs
+        environments = _extract_env_step(forcing_step, bathy_step, input_norm)
+        boundary_condition = _make_boundary_condition(target_step)
+        step_mask = _make_step_mask(mask, boundary_condition)
+        spectra_next = model(
+            spectra=carry,
+            environments=environments,
+            mask=step_mask,
+            boundary_condition=boundary_condition,
+        )
+        return spectra_next, spectra_next
+
+    _, rollout = jax.lax.scan(step_fn, spectra_next, (forcing_steps, bathy_steps, target_steps))
+    return jnp.swapaxes(rollout, 0, 1), targets
+
+
+def compute_loss(
+    model,
+    batch,
+    *,
+    input_norm: Mapping[str, Any] | None = None,
+    spec_norm: Mapping[str, Any] | None = None,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    spec_ini, forcings, bathy, targets, mask, sparse_mask, *rest = batch
+    del rest
+    prepared_input_norm = _prepare_input_norm(input_norm)
+
+    predictions, targets = rollout_model(
+        model,
+        spectra_init=spec_ini,
+        forcings=forcings,
+        bathy=bathy,
+        targets=targets,
+        mask=mask,
+        input_norm=prepared_input_norm,
+    )
+
+    prepared_spec_norm = _prepare_spec_norm(spec_norm)
+    if prepared_spec_norm is not None:
+        predictions = (predictions - prepared_spec_norm["mean"]) / prepared_spec_norm["std"]
+        targets = (targets - prepared_spec_norm["mean"]) / prepared_spec_norm["std"]
+
+    mask_5d = _loss_mask(sparse_mask)
+    squared_error = (predictions - targets) ** 2
+    weighted_error = squared_error * mask_5d
+    normalizer = jnp.maximum(jnp.sum(mask_5d) * predictions.shape[-2] * predictions.shape[-1], 1)
+    loss = jnp.sum(weighted_error) / normalizer
+    return loss, {
+        "predictions": predictions,
+        "targets": targets,
+    }
+
+
+@nnx.jit
+def train_step(
+    model,
+    optimizer,
+    batch,
+    *,
+    input_norm: Mapping[str, Any] | None = None,
+    spec_norm: Mapping[str, Any] | None = None,
+):
+    def loss_fn(current_model):
+        return compute_loss(current_model, batch, input_norm=input_norm, spec_norm=spec_norm)
+
+    (loss, aux), grads = nnx.value_and_grad(loss_fn, has_aux=True)(model)
+    grad_norm = optax.tree.norm(grads)
+    optimizer.update(grads)
+    return {
+        "loss": loss,
+        "grad_norm": grad_norm,
+        "predictions": aux["predictions"],
+        "targets": aux["targets"],
+    }
+
+
+@nnx.jit
+def eval_step(
+    model,
+    batch,
+    *,
+    input_norm: Mapping[str, Any] | None = None,
+    spec_norm: Mapping[str, Any] | None = None,
+):
+    loss, aux = compute_loss(model, batch, input_norm=input_norm, spec_norm=spec_norm)
+    return {
+        "loss": loss,
+        "predictions": aux["predictions"],
+        "targets": aux["targets"],
+    }
+
+
+def _metric_to_float(value: Any) -> float:
+    return float(jax.device_get(value))
+
+
+def _training_batch(batch: Any):
+    if isinstance(batch, (tuple, list)) and len(batch) >= 6:
+        return tuple(batch[:6])
+    raise ValueError("Expected batch with at least 6 items: spec_ini, forcings, bathy, targets, mask, sparse_mask")
+
+
+def train_epoch(
+    train_batches: Iterable[Any],
+    model,
+    optimizer,
+    *,
+    input_norm: Mapping[str, Any] | None = None,
+    spec_norm: Mapping[str, Any] | None = None,
+):
+    total_loss = 0.0
+    total_grad_norm = 0.0
+    num_batches = 0
+
+    for batch in train_batches:
+        staged_batch = stage_batch(_training_batch(batch))
+        metrics = train_step(model, optimizer, staged_batch, input_norm=input_norm, spec_norm=spec_norm)
+        total_loss += _metric_to_float(metrics["loss"])
+        total_grad_norm += _metric_to_float(metrics["grad_norm"])
+        num_batches += 1
+
+    if num_batches == 0:
+        raise ValueError("train_batches is empty")
+
+    return {
+        "loss": total_loss / num_batches,
+        "grad_norm": total_grad_norm / num_batches,
+    }
+
+
+def eval_epoch(
+    val_batches: Iterable[Any],
+    model,
+    *,
+    input_norm: Mapping[str, Any] | None = None,
+    spec_norm: Mapping[str, Any] | None = None,
+):
+    total_loss = 0.0
+    num_batches = 0
+
+    for batch in val_batches:
+        staged_batch = stage_batch(_training_batch(batch))
+        metrics = eval_step(model, staged_batch, input_norm=input_norm, spec_norm=spec_norm)
+        total_loss += _metric_to_float(metrics["loss"])
+        num_batches += 1
+
+    if num_batches == 0:
+        raise ValueError("val_batches is empty")
+
+    return {
+        "loss": total_loss / num_batches,
+    }
+
+
+def _state_to_host(state) -> Any:
+    return nnx.to_pure_dict(
+        state,
+        extract_fn=lambda leaf: np.asarray(jax.device_get(leaf.value if hasattr(leaf, "value") else leaf)),
+    )
+
+
+def _restore_state(template_state, restored_state):
+    nnx.replace_by_pure_dict(template_state, restored_state)
+    return template_state
+
+
+def extract_host_param_values(model) -> dict[str, Any]:
+    return _state_to_host(nnx.state(model, nnx.Param))
+
+
+def extract_host_training_state(model, optimizer) -> dict[str, Any]:
+    return {
+        "model_state": _state_to_host(_model_state(model)),
+        "optimizer_state": _state_to_host(nnx.state(optimizer.opt_state)),
+        "optimizer_step": np.asarray(jax.device_get(optimizer.step.value)),
+    }
+
+
+def save_checkpoint(model, optimizer, directory: str | Path) -> Path:
+    directory = Path(directory).resolve()
+    checkpoint = ocp.PyTreeCheckpointer()
+    checkpoint.save(directory, extract_host_training_state(model, optimizer), force=True)
+    return directory
+
+
+def restore_checkpoint(model, optimizer, directory: str | Path):
+    directory = Path(directory).resolve()
+    checkpoint = ocp.PyTreeCheckpointer()
+    restored = checkpoint.restore(directory)
+
+    model_state = _restore_state(_model_state(model), restored["model_state"])
+    optimizer_state = _restore_state(nnx.state(optimizer.opt_state), restored["optimizer_state"])
+    nnx.update(model, model_state)
+    nnx.update(optimizer.opt_state, optimizer_state)
+    optimizer.step.value = jnp.asarray(restored["optimizer_step"])
+    return model, optimizer
+
+
+def train_model(
+    train_batches: Iterable[Any],
+    val_batches: Iterable[Any],
+    model,
+    optimizer,
+    schedule,
+    *,
+    epochs: int,
+    patience: int | None = None,
+    checkpoint_dir: str | Path | None = None,
+    input_norm: Mapping[str, Any] | None = None,
+    spec_norm: Mapping[str, Any] | None = None,
+    eval_spec_norm: Mapping[str, Any] | None = None,
+):
+    history = {
+        "train_loss": [],
+        "val_loss": [],
+        "grad_norm": [],
+        "learning_rate": [],
+    }
+    best_val_loss = float("inf")
+    stale_epochs = 0
+
+    for _ in range(epochs):
+        train_metrics = train_epoch(train_batches, model, optimizer, input_norm=input_norm, spec_norm=spec_norm)
+        val_metrics = eval_epoch(val_batches, model, input_norm=input_norm, spec_norm=eval_spec_norm)
+        lr = current_learning_rate(schedule, optimizer)
+
+        history["train_loss"].append(train_metrics["loss"])
+        history["val_loss"].append(val_metrics["loss"])
+        history["grad_norm"].append(train_metrics["grad_norm"])
+        history["learning_rate"].append(lr)
+
+        if checkpoint_dir is not None and val_metrics["loss"] < best_val_loss:
+            best_val_loss = val_metrics["loss"]
+            save_checkpoint(model, optimizer, checkpoint_dir)
+            stale_epochs = 0
+        else:
+            stale_epochs += 1
+
+        if patience is not None and stale_epochs >= patience:
+            break
+
+    return history

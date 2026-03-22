@@ -1,0 +1,226 @@
+# -*- coding: utf-8 -*-
+"""CLI entrypoint for Gate 4 JAX training."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import xarray as xr
+
+from dataloader_source import create_train_val_dataloaders_from_source
+from dataloader_source import create_dataloaders, create_npy_dataloaders
+from neuralwave_jax.architecture import create_jax_model_from_gin
+from training.jax_training import create_optimizer, restore_checkpoint, save_checkpoint, set_global_seed, train_model
+from utils.logger import create_logger
+
+
+logger = create_logger()
+
+
+def _load_spec_norm(path: str | None):
+    if path is None:
+        return None
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Spectrum normalization file not found: {path}")
+
+    with xr.open_dataset(path) as ds:
+        if "freq_mean" not in ds or "freq_std" not in ds:
+            raise ValueError("Spectrum normalization file missing 'freq_mean' or 'freq_std'")
+        freq_mean = ds["freq_mean"].values.astype(np.float32)
+        freq_std = ds["freq_std"].values.astype(np.float32)
+
+    return {
+        "mean": freq_mean,
+        "std": np.where(freq_std == 0, 1.0, freq_std).astype(np.float32),
+    }
+
+
+def _load_input_norm(path: str | None):
+    if path is None:
+        return None
+    if not os.path.exists(path):
+        logger.warning(f"Input normalization file not found: {path}; proceeding without input_norm")
+        return None
+
+    with open(path, "r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    if "scale" not in data:
+        raise ValueError("input norm json missing 'scale' field")
+
+    input_norm = {
+        "mode": data.get("mode", "scale"),
+        "scale": np.asarray(data["scale"], dtype=np.float32),
+    }
+    if "min" in data:
+        input_norm["min"] = np.asarray(data["min"], dtype=np.float32)
+    if "features" in data:
+        input_norm["features"] = data["features"]
+    return input_norm
+
+
+def _parse_args():
+    parser = argparse.ArgumentParser(description="NeuralWave JAX training")
+    parser.add_argument("--config-name", type=str, default="model_mlpParam_c5_sdnEmb2_NNTend", help="JAX gin config name under standard_configs_jax")
+    parser.add_argument("--config-dir", type=str, default=None, help="Directory containing JAX gin configs")
+    parser.add_argument("--data-mode", type=str, choices=["processed", "source"], default="processed", help="Training data mode")
+    parser.add_argument("--data-path", type=str, default="./data/E2EWaveDataset_train.nc", help="Processed NetCDF training dataset")
+    parser.add_argument("--npy-data-dir", type=str, default="./data/E2EWaveDataset_train_npy/", help="Directory for memmap .npy dataset")
+    parser.add_argument("--use-npy", action="store_true", help="Use memory-mapped .npy dataset")
+    parser.add_argument("--spectrum-dir", type=str, default=None, help="Root directory for raw/source spectrum files")
+    parser.add_argument("--wave-nc", type=str, default=None, help="ERA5 wave NetCDF path for source mode")
+    parser.add_argument("--wind-nc", type=str, default=None, help="ERA5 wind NetCDF path for source mode")
+    parser.add_argument("--start-date", type=str, default=None, help="Training window start datetime for source mode")
+    parser.add_argument("--end-date", type=str, default=None, help="Training window end datetime for source mode")
+    parser.add_argument("--save-dir", type=str, default=None, help="Directory to save JAX checkpoints and history")
+    parser.add_argument("--lead-time", type=int, default=3, help="Lead time for rollout training")
+    parser.add_argument("--batch-size", type=int, default=8, help="Batch size")
+    parser.add_argument("--epochs", type=int, default=50, help="Number of epochs")
+    parser.add_argument("--learning-rate", type=float, default=5e-4, help="Initial learning rate")
+    parser.add_argument("--lr-step-size", type=int, default=20, help="StepLR-compatible decay period in epochs")
+    parser.add_argument("--lr-gamma", type=float, default=0.5, help="StepLR-compatible multiplicative decay factor")
+    parser.add_argument("--patience", type=int, default=10, help="Early stopping patience")
+    parser.add_argument("--train-split-ratio", type=float, default=0.9, help="Train/val split ratio")
+    parser.add_argument("--num-workers", type=int, default=8, help="Dataloader workers")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--checkpoint-dir", type=str, default=None, help="Resume from an existing JAX checkpoint directory")
+    parser.add_argument("--spec-norm-path", type=str, default=None, help="Path to per-frequency spectrum normalization NetCDF (freq_mean/freq_std) applied during training loss")
+    parser.add_argument("--input-norm-path", type=str, default=None, help="Path to parameterization input normalization stats JSON")
+    return parser.parse_args()
+
+
+def _load_coordinates(args):
+    if args.data_mode == "source":
+        theta = ((180.0 - np.arange(7.5, 352.5 + 15, 15, dtype=np.float32)) % 360.0) * np.pi / 180.0
+        freq = (np.full(30, 0.03453, dtype=np.float32) * (1.1 ** np.arange(0, 30))).astype(np.float32)
+        return args._source_lon, args._source_lat, theta.astype(np.float32), freq
+
+    if args.use_npy:
+        base = Path(args.npy_data_dir)
+        lon = np.load(base / "lon.npy")
+        lat = np.load(base / "lat.npy")
+        theta = np.load(base / "theta.npy")
+        freq = np.load(base / "freq.npy")
+        return lon, lat, theta, freq
+
+    with xr.open_dataset(args.data_path) as ds:
+        return (
+            ds["lon"].values,
+            ds["lat"].values,
+            ds["directionNumber"].values,
+            ds["frequencyNumber"].values,
+        )
+
+
+def _create_loaders(args):
+    if args.data_mode == "source":
+        if not all([args.spectrum_dir, args.wave_nc, args.wind_nc, args.start_date, args.end_date]):
+            raise ValueError("source mode requires --spectrum-dir, --wave-nc, --wind-nc, --start-date and --end-date")
+        train_loader, val_loader = create_train_val_dataloaders_from_source(
+            spectrum_dir=args.spectrum_dir,
+            wave_nc=args.wave_nc,
+            wind_nc=args.wind_nc,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            lead_time=args.lead_time,
+            batch_size=args.batch_size,
+            train_split_ratio=args.train_split_ratio,
+            num_workers=args.num_workers,
+            seed=args.seed,
+        )
+        args._source_lon = np.asarray(train_loader.dataset.spec_lon, dtype=np.float32)
+        args._source_lat = np.asarray(train_loader.dataset.spec_lat, dtype=np.float32)
+        return train_loader, val_loader
+
+    if args.use_npy:
+        return create_npy_dataloaders(
+            processed_data_path=args.npy_data_dir,
+            lead_time=args.lead_time,
+            batch_size=args.batch_size,
+            train_split_ratio=args.train_split_ratio,
+            num_workers=args.num_workers,
+            seed=args.seed,
+        )
+
+    return create_dataloaders(
+        processed_data_path=args.data_path,
+        lead_time=args.lead_time,
+        batch_size=args.batch_size,
+        train_split_ratio=args.train_split_ratio,
+        num_workers=args.num_workers,
+        seed=args.seed,
+    )
+
+
+def main():
+    args = _parse_args()
+    set_global_seed(args.seed)
+
+    if args.save_dir is None:
+        args.save_dir = os.path.join("./saved_models_jax", args.config_name)
+    os.makedirs(args.save_dir, exist_ok=True)
+
+    logger.info(f"Training configuration: {vars(args)}")
+    train_loader, val_loader = _create_loaders(args)
+    lon, lat, theta, freq = _load_coordinates(args)
+    spec_norm = _load_spec_norm(args.spec_norm_path)
+    input_norm = _load_input_norm(args.input_norm_path)
+
+    if spec_norm is not None:
+        logger.info(f"Loaded spectrum normalization params from {args.spec_norm_path}")
+    if input_norm is not None:
+        logger.info(f"Loaded input normalization params from {args.input_norm_path}")
+
+    model = create_jax_model_from_gin(args.config_name, args.config_dir)
+    model.set_wave_environment(
+        lon=np.asarray(lon, dtype=np.float32),
+        lat=np.asarray(lat, dtype=np.float32),
+        theta=np.asarray(theta, dtype=np.float32),
+        freq=np.asarray(freq, dtype=np.float32),
+    )
+
+    optimizer, schedule = create_optimizer(
+        model,
+        learning_rate=args.learning_rate,
+        step_size=args.lr_step_size,
+        gamma=args.lr_gamma,
+        steps_per_epoch=len(train_loader),
+    )
+
+    if args.checkpoint_dir:
+        restore_checkpoint(model, optimizer, args.checkpoint_dir)
+        logger.info(f"Restored checkpoint from {args.checkpoint_dir}")
+
+    best_checkpoint_dir = Path(args.save_dir) / "best_checkpoint"
+    history = train_model(
+        train_batches=train_loader,
+        val_batches=val_loader,
+        model=model,
+        optimizer=optimizer,
+        schedule=schedule,
+        epochs=args.epochs,
+        patience=args.patience,
+        checkpoint_dir=best_checkpoint_dir,
+        input_norm=input_norm,
+        spec_norm=spec_norm,
+        eval_spec_norm=None,
+    )
+
+    last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
+    save_checkpoint(model, optimizer, last_checkpoint_dir)
+
+    history_path = Path(args.save_dir) / "training_history.json"
+    with history_path.open("w", encoding="utf-8") as file:
+        json.dump(history, file, indent=2)
+
+    logger.info(f"Best checkpoint saved to {best_checkpoint_dir}")
+    logger.info(f"Last checkpoint saved to {last_checkpoint_dir}")
+    logger.info(f"Training history saved to {history_path}")
+
+
+if __name__ == "__main__":
+    main()
