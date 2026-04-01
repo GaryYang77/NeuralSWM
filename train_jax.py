@@ -15,7 +15,9 @@ from dataloader_source import create_train_val_dataloaders_from_source
 from dataloader_source import create_dataloaders, create_npy_dataloaders
 from neuralwave_jax.architecture import create_jax_model_from_gin
 from training.jax_training import create_optimizer, restore_checkpoint, save_checkpoint, set_global_seed, train_model
+from utils.jax_runtime import describe_jax_runtime
 from utils.logger import create_logger
+from visualization import create_training_summary_report
 
 
 logger = create_logger()
@@ -195,6 +197,8 @@ def main():
         restore_checkpoint(model, optimizer, args.checkpoint_dir)
         logger.info(f"Restored checkpoint from {args.checkpoint_dir}")
 
+    logger.info(describe_jax_runtime(model))
+
     best_checkpoint_dir = Path(args.save_dir) / "best_checkpoint"
     history = train_model(
         train_batches=train_loader,
@@ -217,9 +221,22 @@ def main():
     with history_path.open("w", encoding="utf-8") as file:
         json.dump(history, file, indent=2)
 
+    visualization_dir = Path(args.save_dir) / "training_visualization"
+    create_training_summary_report(
+        train_losses=history["train_loss"],
+        val_losses=history["val_loss"],
+        learning_rates=history["learning_rate"],
+        save_dir=str(visualization_dir),
+        logger=logger,
+        epoch_times=history.get("epoch_time_sec"),
+        train_samples_per_sec=history.get("train_samples_per_sec"),
+        val_samples_per_sec=history.get("val_samples_per_sec"),
+    )
+
     logger.info(f"Best checkpoint saved to {best_checkpoint_dir}")
     logger.info(f"Last checkpoint saved to {last_checkpoint_dir}")
     logger.info(f"Training history saved to {history_path}")
+    logger.info(f"Training visualization saved to {visualization_dir}")
 
 
 if __name__ == "__main__":

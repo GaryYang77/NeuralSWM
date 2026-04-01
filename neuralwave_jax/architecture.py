@@ -180,6 +180,26 @@ def _torch_round5(value: jax.Array) -> jax.Array:
     return jnp.round(value * 1e5) * 1e-5
 
 
+def _resolve_target_device(*values: Any):
+    for value in values:
+        if isinstance(value, jax.Array):
+            return next(iter(value.devices()))
+
+    backend = jax.default_backend()
+    if backend == "gpu":
+        return jax.devices("gpu")[0]
+    if backend == "tpu":
+        return jax.devices("tpu")[0]
+    return jax.devices("cpu")[0]
+
+
+def _device_put_metadata_arrays(metadata: dict[str, Any], device) -> dict[str, Any]:
+    for key, value in metadata.items():
+        if isinstance(value, jax.Array):
+            metadata[key] = jax.device_put(value, device)
+    return metadata
+
+
 def _safe_state_dict_value(value):
     if hasattr(value, "detach"):
         return value.detach().cpu().numpy()
@@ -265,11 +285,12 @@ class ModelArchitecture(nnx.Module):
 
     def set_wave_environment(self, lon: Lon, lat: Lat, theta: Theta, freq: Freqs) -> ModelArchitecture:
         metadata = deepcopy(self.config.get("metadata", {}))
+        target_device = _resolve_target_device(lon, lat, theta, freq)
 
-        lon = _as_array(lon).astype(jnp.float32)
-        lat = _as_array(lat).astype(jnp.float32)
-        theta = _as_array(theta).astype(jnp.float32)
-        freq = _as_array(freq).astype(jnp.float32)
+        lon = jax.device_put(_as_array(lon).astype(jnp.float32), target_device)
+        lat = jax.device_put(_as_array(lat).astype(jnp.float32), target_device)
+        theta = jax.device_put(_as_array(theta).astype(jnp.float32), target_device)
+        freq = jax.device_put(_as_array(freq).astype(jnp.float32), target_device)
 
         lon_grid = lon.reshape(1, -1, 1, 1, 1)
         lat_grid = lat.reshape(1, 1, -1, 1, 1)
@@ -304,7 +325,7 @@ class ModelArchitecture(nnx.Module):
         metadata["sinTheta"] = _torch_round5(jnp.sin(theta_grid))
         metadata["cosTheta"] = _torch_round5(jnp.cos(theta_grid))
         metadata["cosLAT"] = _torch_round5(jnp.cos(lat_grid))
-        self.metadata = metadata
+        self.metadata = _device_put_metadata_arrays(metadata, target_device)
         return self
 
     def _resolve_integrator_kwargs(self) -> dict[str, Any]:

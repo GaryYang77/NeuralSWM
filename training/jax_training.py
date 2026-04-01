@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import random
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,11 +17,14 @@ import numpy as np
 import optax
 import orbax.checkpoint as ocp
 from flax import nnx
+from tqdm import tqdm
 
 from training.jax_bridge import stage_batch, stage_value
+from utils.logger import create_logger
 
 
 MODEL_STATE_FILTERS = (nnx.Param, nnx.BatchStat)
+logger = create_logger()
 
 
 def _model_state(model):
@@ -283,24 +287,62 @@ def _training_batch(batch: Any):
     raise ValueError("Expected batch with at least 6 items: spec_ini, forcings, bathy, targets, mask, sparse_mask")
 
 
+def _batch_size(batch: Any) -> int:
+    training_batch = _training_batch(batch)
+    spec_ini = training_batch[0]
+    shape = getattr(spec_ini, "shape", None)
+    if shape is None or len(shape) == 0:
+        raise ValueError("Unable to infer batch size from spec_ini")
+    return int(shape[0])
+
+
 def train_epoch(
     train_batches: Iterable[Any],
     model,
     optimizer,
     *,
+    schedule=None,
+    epoch_index: int | None = None,
+    total_epochs: int | None = None,
+    show_progress: bool = True,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
 ):
     total_loss = 0.0
     total_grad_norm = 0.0
     num_batches = 0
+    sample_count = 0
 
-    for batch in train_batches:
+    iterable = train_batches
+    if show_progress:
+        total = len(train_batches) if hasattr(train_batches, "__len__") else None
+        if epoch_index is not None and total_epochs is not None:
+            desc = f"Epoch {epoch_index + 1}/{total_epochs} [Train]"
+        else:
+            desc = "Train"
+        iterable = tqdm(train_batches, desc=desc, total=total)
+
+    for batch in iterable:
         staged_batch = stage_batch(_training_batch(batch))
         metrics = train_step(model, optimizer, staged_batch, input_norm=input_norm, spec_norm=spec_norm)
-        total_loss += _metric_to_float(metrics["loss"])
-        total_grad_norm += _metric_to_float(metrics["grad_norm"])
+        batch_loss = _metric_to_float(metrics["loss"])
+        batch_grad_norm = _metric_to_float(metrics["grad_norm"])
+        total_loss += batch_loss
+        total_grad_norm += batch_grad_norm
         num_batches += 1
+        sample_count += _batch_size(batch)
+
+        if show_progress:
+            postfix = {
+                "loss": f"{batch_loss:.6f}",
+                "grad": f"{batch_grad_norm:.3f}",
+            }
+            if schedule is not None:
+                postfix["lr"] = f"{current_learning_rate(schedule, optimizer):.1e}"
+            iterable.set_postfix(postfix)
+
+    if show_progress and hasattr(iterable, "close"):
+        iterable.close()
 
     if num_batches == 0:
         raise ValueError("train_batches is empty")
@@ -308,6 +350,8 @@ def train_epoch(
     return {
         "loss": total_loss / num_batches,
         "grad_norm": total_grad_norm / num_batches,
+        "sample_count": sample_count,
+        "num_batches": num_batches,
     }
 
 
@@ -315,23 +359,46 @@ def eval_epoch(
     val_batches: Iterable[Any],
     model,
     *,
+    epoch_index: int | None = None,
+    total_epochs: int | None = None,
+    show_progress: bool = True,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
 ):
     total_loss = 0.0
     num_batches = 0
+    sample_count = 0
 
-    for batch in val_batches:
+    iterable = val_batches
+    if show_progress:
+        total = len(val_batches) if hasattr(val_batches, "__len__") else None
+        if epoch_index is not None and total_epochs is not None:
+            desc = f"Epoch {epoch_index + 1}/{total_epochs} [Val]"
+        else:
+            desc = "Val"
+        iterable = tqdm(val_batches, desc=desc, total=total)
+
+    for batch in iterable:
         staged_batch = stage_batch(_training_batch(batch))
         metrics = eval_step(model, staged_batch, input_norm=input_norm, spec_norm=spec_norm)
-        total_loss += _metric_to_float(metrics["loss"])
+        batch_loss = _metric_to_float(metrics["loss"])
+        total_loss += batch_loss
         num_batches += 1
+        sample_count += _batch_size(batch)
+
+        if show_progress:
+            iterable.set_postfix({"loss": f"{batch_loss:.6f}"})
+
+    if show_progress and hasattr(iterable, "close"):
+        iterable.close()
 
     if num_batches == 0:
         raise ValueError("val_batches is empty")
 
     return {
         "loss": total_loss / num_batches,
+        "sample_count": sample_count,
+        "num_batches": num_batches,
     }
 
 
@@ -379,6 +446,20 @@ def restore_checkpoint(model, optimizer, directory: str | Path):
     return model, optimizer
 
 
+def restore_model_checkpoint(model, directory: str | Path):
+    directory = Path(directory).resolve()
+    checkpoint = ocp.PyTreeCheckpointer()
+    restored = checkpoint.restore(directory)
+    if "model_state" in restored:
+        restored_state = restored["model_state"]
+    else:
+        restored_state = restored
+
+    model_state = _restore_state(_model_state(model), restored_state)
+    nnx.update(model, model_state)
+    return model
+
+
 def train_model(
     train_batches: Iterable[Any],
     val_batches: Iterable[Any],
@@ -389,6 +470,7 @@ def train_model(
     epochs: int,
     patience: int | None = None,
     checkpoint_dir: str | Path | None = None,
+    show_progress: bool = True,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     eval_spec_norm: Mapping[str, Any] | None = None,
@@ -398,28 +480,83 @@ def train_model(
         "val_loss": [],
         "grad_norm": [],
         "learning_rate": [],
+        "train_epoch_time_sec": [],
+        "val_epoch_time_sec": [],
+        "epoch_time_sec": [],
+        "train_samples_per_sec": [],
+        "val_samples_per_sec": [],
     }
     best_val_loss = float("inf")
     stale_epochs = 0
 
-    for _ in range(epochs):
-        train_metrics = train_epoch(train_batches, model, optimizer, input_norm=input_norm, spec_norm=spec_norm)
-        val_metrics = eval_epoch(val_batches, model, input_norm=input_norm, spec_norm=eval_spec_norm)
+    logger.info("Starting JAX training loop")
+
+    for epoch_index in range(epochs):
+        train_start = time.perf_counter()
+        train_metrics = train_epoch(
+            train_batches,
+            model,
+            optimizer,
+            schedule=schedule,
+            epoch_index=epoch_index,
+            total_epochs=epochs,
+            show_progress=show_progress,
+            input_norm=input_norm,
+            spec_norm=spec_norm,
+        )
+        train_duration = time.perf_counter() - train_start
+
+        val_start = time.perf_counter()
+        val_metrics = eval_epoch(
+            val_batches,
+            model,
+            epoch_index=epoch_index,
+            total_epochs=epochs,
+            show_progress=show_progress,
+            input_norm=input_norm,
+            spec_norm=eval_spec_norm,
+        )
+        val_duration = time.perf_counter() - val_start
         lr = current_learning_rate(schedule, optimizer)
+        epoch_duration = train_duration + val_duration
+        train_samples_per_sec = train_metrics["sample_count"] / max(train_duration, 1e-8)
+        val_samples_per_sec = val_metrics["sample_count"] / max(val_duration, 1e-8)
 
         history["train_loss"].append(train_metrics["loss"])
         history["val_loss"].append(val_metrics["loss"])
         history["grad_norm"].append(train_metrics["grad_norm"])
         history["learning_rate"].append(lr)
+        history["train_epoch_time_sec"].append(train_duration)
+        history["val_epoch_time_sec"].append(val_duration)
+        history["epoch_time_sec"].append(epoch_duration)
+
+        logger.info(
+            "Epoch %d/%d Summary: Train Loss=%.6f, Val Loss=%.6f, Grad Norm=%.6f, LR=%.1e, Train Time=%.2fs, Val Time=%.2fs",
+            epoch_index + 1,
+            epochs,
+            train_metrics["loss"],
+            val_metrics["loss"],
+            train_metrics["grad_norm"],
+            lr,
+            train_duration,
+            val_duration
+        )
 
         if checkpoint_dir is not None and val_metrics["loss"] < best_val_loss:
             best_val_loss = val_metrics["loss"]
             save_checkpoint(model, optimizer, checkpoint_dir)
             stale_epochs = 0
+            logger.info("Validation loss improved to %.6f. Best checkpoint saved to %s", best_val_loss, checkpoint_dir)
         else:
             stale_epochs += 1
+            if patience is not None:
+                logger.info("Validation loss did not improve. Early stopping counter: %d/%d", stale_epochs, patience)
+            else:
+                logger.info("Validation loss did not improve. Counter: %d", stale_epochs)
 
         if patience is not None and stale_epochs >= patience:
+            logger.info("Early stopping triggered after %d stale epochs", stale_epochs)
             break
 
+    logger.info("Training finished. Best validation loss: %.6f", best_val_loss)
     return history

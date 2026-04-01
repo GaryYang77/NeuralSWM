@@ -1,27 +1,31 @@
 import logging
+import inspect
 
-# 配置logger
 def create_logger():
-    """配置logger，显示时间和代码行号"""
-    logger = logging.getLogger(__name__)
+    """Configure logger to display time and code line number"""
+    caller_frame = inspect.stack()[1]
+    caller_module = inspect.getmodule(caller_frame.frame)
+    logger_name = caller_module.__name__ if caller_module is not None else __name__
+    logger = logging.getLogger(logger_name)
     logger.setLevel(logging.INFO)
+    logger.propagate = False
     
-    # 如果已经有handler了，就不重复添加
+    # If the logger already has handlers, do not add them again
     if logger.handlers:
         return logger
     
-    # 创建formatter，包含时间、文件名、行号和消息
+    # Create formatter including time, filename, line number, and message
     formatter = logging.Formatter(
         '[%(asctime)s](%(filename)s:%(lineno)d): %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S'
     )
     
-    # 创建console handler
+    # Create console handler
     console_handler = logging.StreamHandler()
     console_handler.setLevel(logging.INFO)
     console_handler.setFormatter(formatter)
     
-    # 添加handler到logger
+    # Add handler to logger
     logger.addHandler(console_handler)
     
     return logger

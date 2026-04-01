@@ -1458,7 +1458,10 @@ def plot_learning_rate_schedule(learning_rates: List[float], save_path: str,
 
 def create_training_summary_report(train_losses: List[float], val_losses: List[float],
                                   learning_rates: List[float], save_dir: str,
-                                  logger: Optional[logging.Logger] = None):
+                                  logger: Optional[logging.Logger] = None,
+                                  epoch_times: Optional[List[float]] = None,
+                                  train_samples_per_sec: Optional[List[float]] = None,
+                                  val_samples_per_sec: Optional[List[float]] = None):
     """
     创建训练总结报告
     
@@ -1509,6 +1512,20 @@ def create_training_summary_report(train_losses: List[float], val_losses: List[f
             f.write(f"Initial Learning Rate: {learning_rates[0]:.2e}\n")
             f.write(f"Final Learning Rate: {learning_rates[-1]:.2e}\n\n")
         
+        if epoch_times:
+            f.write(f"Average Epoch Time: {np.mean(epoch_times):.2f}s\n")
+            f.write(f"Fastest Epoch Time: {np.min(epoch_times):.2f}s\n")
+            f.write(f"Slowest Epoch Time: {np.max(epoch_times):.2f}s\n\n")
+
+        if train_samples_per_sec:
+            f.write(f"Average Train Samples/sec: {np.mean(train_samples_per_sec):.2f}\n")
+            f.write(f"Best Train Samples/sec: {np.max(train_samples_per_sec):.2f}\n")
+        if val_samples_per_sec:
+            f.write(f"Average Val Samples/sec: {np.mean(val_samples_per_sec):.2f}\n")
+            f.write(f"Best Val Samples/sec: {np.max(val_samples_per_sec):.2f}\n")
+        if train_samples_per_sec or val_samples_per_sec:
+            f.write("\n")
+
         # 计算一些统计信息
         train_improvement = (train_losses[0] - train_losses[-1]) / train_losses[0] * 100
         val_improvement = (val_losses[0] - val_losses[-1]) / val_losses[0] * 100
