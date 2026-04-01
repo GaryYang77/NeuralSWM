@@ -14,7 +14,7 @@ import pandas as pd
 import xarray as xr
 from tqdm import tqdm
 
-from dataset_source import StepWiseDataProvider
+from dataset_source_jax import StepWiseDataProvider
 from inference import align_to_model_device, compute_stokes_drift_vector_jax, compute_wave_parameters_jax, create_inference_model, device_to_host, infer_single_step_compiled
 from utils.jax_runtime import describe_jax_runtime
 from utils.logger import create_logger

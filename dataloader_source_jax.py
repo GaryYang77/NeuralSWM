@@ -1,0 +1,759 @@
+from __future__ import annotations
+
+import glob
+import hashlib
+import json
+import os
+import queue
+import threading
+from pathlib import Path
+
+import jax
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from dataset_source_jax import MultiRegionWaveSequenceDataset, WaveInferDataset, WaveSequenceDataset
+from utils.logger import create_logger
+
+
+logger = create_logger()
+
+
+def _tensor_like_to_numpy(value):
+    if isinstance(value, np.ndarray):
+        return value
+    if isinstance(value, np.generic):
+        return np.asarray(value)
+    if hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
+        return value.detach().cpu().numpy()
+    return value
+
+
+def _host_array(value):
+    value = _tensor_like_to_numpy(value)
+    if isinstance(value, np.ndarray):
+        return value
+    if isinstance(value, np.generic):
+        return np.asarray(value)
+    if isinstance(value, (list, tuple)):
+        return np.asarray(value)
+    return value
+
+
+def _numpy_collate(items):
+    batch = []
+    for values in zip(*items):
+        first = _tensor_like_to_numpy(values[0])
+        if first is None:
+            batch.append(None)
+            continue
+        if isinstance(first, np.ndarray):
+            arrays = [_tensor_like_to_numpy(value) for value in values]
+            batch.append(np.stack(arrays, axis=0))
+            continue
+        if isinstance(first, np.generic):
+            batch.append(np.asarray(values))
+            continue
+        if isinstance(first, (bool, int, float, np.bool_, np.integer, np.floating)):
+            batch.append(np.asarray(values))
+            continue
+        if isinstance(first, str):
+            batch.append(np.asarray(values))
+            continue
+        if isinstance(first, (list, tuple)):
+            batch.append(np.asarray(values))
+            continue
+        batch.append(np.asarray([_host_array(value) for value in values], dtype=object))
+    return tuple(batch)
+
+
+def _device_put_batch(batch):
+    if isinstance(batch, np.ndarray):
+        if batch.dtype.kind not in "biufc":
+            return batch
+        return jax.device_put(batch)
+    if isinstance(batch, np.generic):
+        return jax.device_put(np.asarray(batch))
+    if isinstance(batch, tuple):
+        return tuple(_device_put_batch(value) for value in batch)
+    if isinstance(batch, list):
+        return [_device_put_batch(value) for value in batch]
+    if isinstance(batch, dict):
+        return {key: _device_put_batch(value) for key, value in batch.items()}
+    return batch
+
+
+class NumpyBatchIterator:
+    """Pure NumPy batch iterator compatible with current loader call sites."""
+
+    def __init__(
+        self,
+        dataset,
+        batch_size: int | None = 1,
+        shuffle: bool = False,
+        drop_last: bool = False,
+        seed: int | None = None,
+        batch_sampler=None,
+        num_workers: int = 0,
+        collate_fn=None,
+    ):
+        if batch_sampler is None and batch_size is not None and batch_size <= 0:
+            raise ValueError("batch_size must be positive when provided")
+        self.dataset = dataset
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.drop_last = drop_last
+        self.seed = seed
+        self.batch_sampler = batch_sampler
+        self.num_workers = int(num_workers)
+        self.collate_fn = collate_fn or _numpy_collate
+        self._iteration = 0
+
+    def __len__(self):
+        if self.batch_sampler is not None:
+            return len(self.batch_sampler)
+        if self.batch_size is None:
+            return len(self.dataset)
+        total = len(self.dataset)
+        if self.drop_last:
+            return total // self.batch_size
+        return (total + self.batch_size - 1) // self.batch_size
+
+    def _shuffled_indices(self):
+        indices = np.arange(len(self.dataset), dtype=np.int64)
+        if not self.shuffle:
+            return indices
+        if self.seed is None:
+            rng = np.random.default_rng()
+        else:
+            rng = np.random.default_rng(self.seed + self._iteration)
+        return rng.permutation(indices)
+
+    def __iter__(self):
+        self._iteration += 1
+        if self.batch_sampler is not None:
+            for batch_indices in self.batch_sampler:
+                items = [self.dataset[int(index)] for index in batch_indices]
+                yield self.collate_fn(items)
+            return
+
+        indices = self._shuffled_indices()
+        if self.batch_size is None:
+            for index in indices:
+                yield self.dataset[int(index)]
+            return
+
+        for start in range(0, len(indices), self.batch_size):
+            batch_indices = indices[start : start + self.batch_size]
+            if len(batch_indices) < self.batch_size and self.drop_last:
+                continue
+            items = [self.dataset[int(index)] for index in batch_indices]
+            yield self.collate_fn(items)
+
+
+class NpyWaveSequenceDataset:
+    """Pure NumPy memmap dataset matching the legacy .npy training contract."""
+
+    def __init__(self, npy_data_dir, indices, lead_time):
+        self.npy_data_dir = npy_data_dir
+        self.indices = indices
+        self.lead_time = lead_time
+        self.spec_data = np.load(os.path.join(npy_data_dir, "wave_spectrum.npy"), mmap_mode="r")
+        self.forcings_data = np.load(os.path.join(npy_data_dir, "forcings.npy"), mmap_mode="r")
+        self.bathy_data = np.load(os.path.join(npy_data_dir, "bathy.npy"), mmap_mode="r")
+        self.mask_data = np.load(os.path.join(npy_data_dir, "mask.npy"), mmap_mode="r")
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, idx):
+        start_idx = self.indices[idx]
+        spec_input = np.expand_dims(np.asarray(self.spec_data[start_idx], dtype=np.float32), axis=0)
+        forcings = np.asarray(self.forcings_data[start_idx : start_idx + self.lead_time], dtype=np.float32)
+        bathy = np.asarray(self.bathy_data[start_idx : start_idx + self.lead_time], dtype=np.float32)
+        spec_label = np.asarray(self.spec_data[start_idx + 1 : start_idx + 1 + self.lead_time], dtype=np.float32)
+        mask = np.expand_dims(np.asarray(self.mask_data[start_idx], dtype=bool), axis=0)
+        sparse_mask = mask.copy()
+        return spec_input, forcings, bathy, spec_label, mask, sparse_mask
+
+
+class ProcessedNetCDFWaveSequenceDataset:
+    """Pure NumPy dataset for legacy processed NetCDF inputs."""
+
+    def __init__(
+        self,
+        processed_data_path,
+        indices,
+        lead_time,
+        rescale_forcings=True,
+        norm_stats_path="./data/data_validate_norm_stats.json",
+        sparse_mask_path=None,
+    ):
+        self.processed_data_path = processed_data_path
+        self.indices = indices
+        self.lead_time = lead_time
+        self.rescale_forcings = rescale_forcings
+        self.sparse_mask_path = sparse_mask_path
+        self.norm_factors = None
+        if not rescale_forcings:
+            try:
+                with open(norm_stats_path, "r", encoding="utf-8") as file:
+                    self.norm_factors = json.load(file)
+            except (FileNotFoundError, json.JSONDecodeError):
+                self.norm_factors = None
+
+    def _denormalize_forcings(self, forcings):
+        if self.norm_factors is None:
+            return forcings
+        forcings_denorm = forcings.copy()
+        forcings_denorm[:, :, :, 0] = (forcings[:, :, :, 0] - self.norm_factors["spectrum"]["norm_mean"]) / self.norm_factors["spectrum"]["norm_std"] * self.norm_factors["bathymetry"]["norm_std"] + self.norm_factors["bathymetry"]["norm_mean"]
+        forcings_denorm[:, :, :, 1] = (forcings[:, :, :, 1] - self.norm_factors["spectrum"]["norm_mean"]) / self.norm_factors["spectrum"]["norm_std"] * self.norm_factors["u_wind"]["norm_std"] + self.norm_factors["u_wind"]["norm_mean"]
+        forcings_denorm[:, :, :, 2] = (forcings[:, :, :, 2] - self.norm_factors["spectrum"]["norm_mean"]) / self.norm_factors["spectrum"]["norm_std"] * self.norm_factors["v_wind"]["norm_std"] + self.norm_factors["v_wind"]["norm_mean"]
+        return forcings_denorm
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, idx):
+        start_idx = self.indices[idx]
+        with xr.open_dataset(self.processed_data_path) as ds:
+            spec_input = ds["wave_spectrum"].isel(batch=start_idx).values
+            forcings = ds["forcings"].isel(batch=slice(start_idx, start_idx + self.lead_time)).values
+            bathy = ds["bathy"].isel(batch=slice(start_idx, start_idx + self.lead_time)).values
+            spec_label = ds["wave_spectrum"].isel(batch=slice(start_idx + 1, start_idx + 1 + self.lead_time)).values
+            mask = ds["mask"].isel(batch=start_idx).values
+
+        if self.sparse_mask_path is not None:
+            with xr.open_dataset(self.sparse_mask_path) as sparse_ds:
+                sparse_mask = sparse_ds["sparse_mask"].isel(batch=start_idx).values
+        else:
+            sparse_mask = mask.copy()
+
+        if not self.rescale_forcings:
+            forcings = self._denormalize_forcings(forcings)
+
+        spec_input = np.expand_dims(np.asarray(spec_input, dtype=np.float32), axis=0)
+        forcings = np.asarray(forcings, dtype=np.float32)
+        bathy = np.asarray(bathy, dtype=np.float32)
+        spec_label = np.asarray(spec_label, dtype=np.float32)
+        mask = np.expand_dims(np.asarray(mask, dtype=bool), axis=0)
+        sparse_mask = np.expand_dims(np.asarray(sparse_mask, dtype=bool), axis=0)
+        return spec_input, forcings, bathy, spec_label, mask, sparse_mask
+
+
+class ThreadPrefetcher:
+    """Background thread prefetcher that stages NumPy batches onto JAX devices."""
+
+    def __init__(self, source, buffer_size: int = 2):
+        if buffer_size <= 0:
+            raise ValueError("buffer_size must be positive")
+        self._source = source
+        self._buffer_size = int(buffer_size)
+
+    def __len__(self):
+        return len(self._source) if hasattr(self._source, "__len__") else 0
+
+    def __iter__(self):
+        buffer = queue.Queue(maxsize=self._buffer_size)
+        sentinel = object()
+
+        def producer():
+            try:
+                for batch in self._source:
+                    buffer.put(_device_put_batch(batch))
+            except BaseException as exc:
+                buffer.put(exc)
+            finally:
+                buffer.put(sentinel)
+
+        thread = threading.Thread(target=producer, daemon=True)
+        thread.start()
+        try:
+            while True:
+                item = buffer.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            thread.join(timeout=5)
+
+
+class CachedBatchDataset:
+    """Dataset wrapper for cached batch-wise NPZ files."""
+
+    def __init__(self, cache_dir: str):
+        meta_path = os.path.join(cache_dir, "meta.json")
+        if not os.path.exists(meta_path):
+            raise FileNotFoundError(f"Missing cache metadata at {meta_path}")
+        with open(meta_path, "r", encoding="utf-8") as file:
+            meta = json.load(file)
+        self.spec_lon = np.array(meta.get("spec_lon", []), dtype=np.float32)
+        self.spec_lat = np.array(meta.get("spec_lat", []), dtype=np.float32)
+        self.region_lon_map = {key: np.array(value, dtype=np.float32) for key, value in meta.get("region_lons", {}).items()}
+        self.region_lat_map = {key: np.array(value, dtype=np.float32) for key, value in meta.get("region_lats", {}).items()}
+        self.num_batches = int(meta.get("num_batches", 0))
+        self.has_region = bool(meta.get("has_region", False))
+        self.region_names = meta.get("region_names", []) if self.has_region else []
+
+        self.batch_files = sorted(glob.glob(os.path.join(cache_dir, "batch_*.npz")))
+        if len(self.batch_files) != self.num_batches:
+            raise RuntimeError("Cached batch files count mismatch or incomplete")
+
+    def __len__(self):
+        return self.num_batches
+
+    def __getitem__(self, idx):
+        data = np.load(self.batch_files[idx])
+        spec_b = np.asarray(data["spec"], dtype=np.float32)
+        forc_b = np.asarray(data["forcings"], dtype=np.float32)
+        bathy_b = np.asarray(data["bathy"], dtype=np.float32)
+        label_b = np.asarray(data["label"], dtype=np.float32)
+        mask_b = np.asarray(data["mask"], dtype=bool)
+        sparse_b = np.asarray(data["sparse"], dtype=bool)
+        region_b = np.asarray(data["region"], dtype=np.int64) if self.has_region and "region" in data else None
+        result = (spec_b, forc_b, bathy_b, label_b, mask_b, sparse_b)
+        if self.has_region:
+            return result + (region_b, None)
+        return result + (None,)
+
+
+class RegionBatchSampler:
+    """Yield batches where all samples come from the same region."""
+
+    def __init__(
+        self,
+        dataset,
+        batch_size: int,
+        drop_last: bool,
+        seed: int | None = None,
+        region_batch_sizes: dict[str, int] | None = None,
+    ):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        self.dataset = dataset
+        self.default_batch_size = int(batch_size)
+        self.drop_last = drop_last
+        self.seed = seed
+        self._iteration = 0
+
+        region_names = list(dataset.region_names)
+        self.region_batch_sizes: dict[str, int] = {}
+        if region_batch_sizes:
+            if not isinstance(region_batch_sizes, dict):
+                raise ValueError("region_batch_sizes must be a dict of region -> batch_size")
+            unknown = set(region_batch_sizes.keys()) - set(region_names)
+            if unknown:
+                raise ValueError(f"region_batch_sizes contains unknown regions: {unknown}")
+            for region_name, local_batch_size in region_batch_sizes.items():
+                if not isinstance(local_batch_size, (int, float)) or int(local_batch_size) <= 0:
+                    raise ValueError("batch sizes must be positive")
+                self.region_batch_sizes[region_name] = int(local_batch_size)
+
+        region_to_indices = {name: [] for name in region_names}
+        for global_idx, (region_name, _local_idx) in enumerate(dataset.samples):
+            region_to_indices[region_name].append(global_idx)
+        self.region_to_indices = region_to_indices
+
+    def _batch_size_for(self, region_name: str) -> int:
+        return self.region_batch_sizes.get(region_name, self.default_batch_size)
+
+    def _rng(self):
+        if self.seed is None:
+            return np.random.default_rng()
+        return np.random.default_rng(self.seed + self._iteration)
+
+    def __iter__(self):
+        self._iteration += 1
+        rng = self._rng()
+        region_batches = []
+        for region_name, indices in self.region_to_indices.items():
+            if not indices:
+                continue
+            local_batch_size = self._batch_size_for(region_name)
+            permuted = rng.permutation(np.asarray(indices, dtype=np.int64))
+            for start in range(0, len(permuted), local_batch_size):
+                batch = permuted[start : start + local_batch_size].tolist()
+                if len(batch) < local_batch_size and self.drop_last:
+                    continue
+                region_batches.append(batch)
+        if not region_batches:
+            return
+        for batch_idx in rng.permutation(len(region_batches)).tolist():
+            yield region_batches[batch_idx]
+
+    def __len__(self):
+        total = 0
+        for region_name, indices in self.region_to_indices.items():
+            local_batch_size = self._batch_size_for(region_name)
+            if self.drop_last:
+                total += len(indices) // local_batch_size
+            else:
+                total += (len(indices) + local_batch_size - 1) // local_batch_size
+        return total
+
+
+def create_raw_dataloaders(
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    start_date,
+    end_date,
+    lead_time,
+    batch_size,
+    num_workers,
+    rescale_forcings=False,
+    norm_stats_path=None,
+):
+    time_index = pd.date_range(start=start_date, end=end_date, freq="h")
+    total_samples = len(time_index) - lead_time
+    indices = np.arange(total_samples, dtype=np.int64)
+    split = int(len(indices) * 0.9)
+    train_idx = indices[:split]
+    val_idx = indices[split:]
+
+    train_ds = WaveSequenceDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=train_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+    )
+    val_ds = WaveSequenceDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=val_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+    )
+
+    train_loader = NumpyBatchIterator(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers)
+    val_loader = NumpyBatchIterator(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    return train_loader, val_loader
+
+
+def create_dataloaders(
+    processed_data_path,
+    lead_time,
+    batch_size,
+    train_split_ratio,
+    num_workers,
+    rescale_forcings=True,
+    norm_stats_path="./data/data_validate_norm_stats.json",
+    sparse_mask_path=None,
+    seed: int | None = None,
+):
+    logger.info("Creating JAX-compatible loaders with Lazy Loading")
+    with xr.open_dataset(processed_data_path) as ds:
+        total_samples = ds.sizes["batch"]
+    num_sequences = total_samples - lead_time
+    all_indices = np.arange(num_sequences, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    rng.shuffle(all_indices)
+    split_idx = int(num_sequences * train_split_ratio)
+    train_indices = all_indices[:split_idx]
+    val_indices = all_indices[split_idx:]
+
+    train_dataset = ProcessedNetCDFWaveSequenceDataset(
+        processed_data_path,
+        train_indices,
+        lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+    val_dataset = ProcessedNetCDFWaveSequenceDataset(
+        processed_data_path,
+        val_indices,
+        lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+
+    train_loader = NumpyBatchIterator(train_dataset, batch_size=batch_size, shuffle=True, seed=seed, num_workers=num_workers)
+    val_loader = NumpyBatchIterator(val_dataset, batch_size=batch_size, shuffle=False, seed=seed, num_workers=num_workers)
+    logger.info("JAX-compatible loaders created successfully")
+    return train_loader, val_loader
+
+
+def create_npy_dataloaders(
+    processed_data_path,
+    lead_time,
+    batch_size,
+    train_split_ratio,
+    num_workers,
+    seed: int | None = None,
+):
+    logger.info("Creating JAX-compatible loaders with Memory-Mapped (.npy) Dataset")
+    spec_shape = np.load(os.path.join(processed_data_path, "wave_spectrum.npy"), mmap_mode="r").shape
+    total_samples = spec_shape[0]
+    num_sequences = total_samples - lead_time
+    all_indices = np.arange(num_sequences, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    rng.shuffle(all_indices)
+    split_idx = int(num_sequences * train_split_ratio)
+    train_indices = all_indices[:split_idx]
+    val_indices = all_indices[split_idx:]
+
+    train_dataset = NpyWaveSequenceDataset(processed_data_path, train_indices, lead_time)
+    val_dataset = NpyWaveSequenceDataset(processed_data_path, val_indices, lead_time)
+
+    train_loader = NumpyBatchIterator(train_dataset, batch_size=batch_size, shuffle=True, seed=seed, num_workers=num_workers)
+    val_loader = NumpyBatchIterator(val_dataset, batch_size=batch_size, shuffle=False, seed=seed, num_workers=num_workers)
+    logger.info("JAX-compatible loaders created successfully")
+    return train_loader, val_loader
+
+
+def create_train_val_dataloaders_from_source(
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    start_date,
+    end_date,
+    lead_time,
+    batch_size,
+    train_split_ratio,
+    num_workers,
+    rescale_forcings=False,
+    norm_stats_path=None,
+    sparse_mask_path=None,
+    seed: int | None = None,
+):
+    time_index = pd.date_range(start=start_date, end=end_date, freq="h")
+    total_samples = len(time_index) - lead_time
+    if total_samples <= 0:
+        raise ValueError("time range too short for given lead_time")
+
+    all_indices = np.arange(total_samples, dtype=np.int64)
+    split_idx = int(total_samples * train_split_ratio)
+    train_idx = all_indices[:split_idx]
+    val_idx = all_indices[split_idx:]
+
+    train_ds = WaveSequenceDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=train_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+    val_ds = WaveSequenceDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=val_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+
+    train_loader = NumpyBatchIterator(train_ds, batch_size=batch_size, shuffle=True, seed=seed, num_workers=num_workers)
+    val_loader = NumpyBatchIterator(val_ds, batch_size=batch_size, shuffle=False, seed=seed, num_workers=num_workers)
+    return train_loader, val_loader
+
+
+def create_train_val_dataloaders_from_multisource(
+    spectrum_dirs: dict,
+    wave_nc,
+    wind_nc,
+    start_date,
+    end_date,
+    lead_time,
+    batch_size,
+    train_split_ratio,
+    num_workers,
+    rescale_forcings=False,
+    norm_stats_path=None,
+    sparse_mask_path=None,
+    seed: int | None = None,
+    region_order: list[str] | None = None,
+    region_batch_sizes: dict[str, int] | None = None,
+):
+    if not isinstance(spectrum_dirs, dict) or not spectrum_dirs:
+        raise ValueError("spectrum_dirs must be a non-empty dict: region -> spectrum_root_dir")
+
+    time_index = pd.date_range(start=start_date, end=end_date, freq="h")
+    total_samples = len(time_index) - lead_time
+    if total_samples <= 0:
+        raise ValueError("time range too short for given lead_time")
+
+    all_indices = np.arange(total_samples, dtype=np.int64)
+    split_idx = int(total_samples * train_split_ratio)
+    train_idx = all_indices[:split_idx]
+    val_idx = all_indices[split_idx:]
+
+    train_ds = MultiRegionWaveSequenceDataset(
+        spectrum_root_dirs=spectrum_dirs,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=train_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+        region_order=region_order,
+    )
+    val_ds = MultiRegionWaveSequenceDataset(
+        spectrum_root_dirs=spectrum_dirs,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=val_idx,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+        region_order=region_order,
+    )
+
+    if region_batch_sizes is not None:
+        if not isinstance(region_batch_sizes, dict) or not region_batch_sizes:
+            raise ValueError("region_batch_sizes must be a non-empty dict when provided")
+        unknown_regions = set(region_batch_sizes.keys()) - set(train_ds.region_names)
+        if unknown_regions:
+            raise ValueError(f"region_batch_sizes contains unknown regions: {unknown_regions}")
+        for region_name, local_batch_size in region_batch_sizes.items():
+            if not isinstance(local_batch_size, (int, float)) or int(local_batch_size) <= 0:
+                raise ValueError("region_batch_sizes values must be positive integers")
+            region_batch_sizes[region_name] = int(local_batch_size)
+
+    train_sampler = RegionBatchSampler(train_ds, batch_size=batch_size, drop_last=False, seed=seed, region_batch_sizes=region_batch_sizes)
+    val_sampler = RegionBatchSampler(val_ds, batch_size=batch_size, drop_last=False, seed=seed, region_batch_sizes=region_batch_sizes)
+
+    train_loader = NumpyBatchIterator(train_ds, batch_sampler=train_sampler, num_workers=num_workers)
+    val_loader = NumpyBatchIterator(val_ds, batch_sampler=val_sampler, num_workers=num_workers)
+    return train_loader, val_loader
+
+
+def _resolve_cache_root(cache_root: str | None) -> str:
+    if cache_root:
+        return os.path.abspath(cache_root)
+    script_dir = Path(__file__).resolve().parent
+    return str((script_dir.parent / "cache_from_source").resolve())
+
+
+def _make_cache_dir(args) -> str:
+    spectrum_part = getattr(args, "spectrum_dir", None)
+    if spectrum_part is None and hasattr(args, "spectrum_dirs"):
+        spectrum_part = "|".join(f"{key}:{args.spectrum_dirs[key]}" for key in sorted(args.spectrum_dirs.keys()))
+    key = f"{spectrum_part}|{args.wave_nc}|{args.wind_nc}|{args.start_date}|{args.end_date}|lead{args.lead_time}"
+    region_batch_sizes = getattr(args, "region_batch_sizes", None)
+    if region_batch_sizes:
+        mapping_str = "|".join(f"{key}:{region_batch_sizes[key]}" for key in sorted(region_batch_sizes.keys()))
+        key += f"|rbs[{mapping_str}]"
+    elif getattr(args, "batch_size", 8) != 8:
+        key += f"|bs{args.batch_size}"
+    key_hash = hashlib.md5(key.encode("utf-8")).hexdigest()[:10]
+    base_root = _resolve_cache_root(getattr(args, "cache_root", None))
+    return os.path.join(base_root, key_hash)
+
+
+def _write_cache_batchwise(split_name: str, loader, cache_root: str) -> int:
+    split_dir = os.path.join(cache_root, split_name)
+    os.makedirs(split_dir, exist_ok=True)
+    count = 0
+    for batch_idx, batch in enumerate(loader):
+        if len(batch) == 7:
+            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, _ = batch
+            region_b = None
+        else:
+            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, region_b, _ = batch
+        save_kwargs = {
+            "spec": np.asarray(_host_array(spec_b)),
+            "forcings": np.asarray(_host_array(forc_b)),
+            "bathy": np.asarray(_host_array(bathy_b)),
+            "label": np.asarray(_host_array(spec_label_b)),
+            "mask": np.asarray(_host_array(mask_b)),
+            "sparse": np.asarray(_host_array(sparse_b)),
+        }
+        if region_b is not None:
+            save_kwargs["region"] = np.asarray(_host_array(region_b), dtype=np.int64)
+        np.savez(os.path.join(split_dir, f"batch_{batch_idx}.npz"), **save_kwargs)
+        count += 1
+    return count
+
+
+def maybe_prepare_cache(args, train_loader, val_loader):
+    cache_root = _make_cache_dir(args)
+    train_meta = os.path.join(cache_root, "train", "meta.json")
+    val_meta = os.path.join(cache_root, "val", "meta.json")
+
+    def build_meta(ds_obj, split_dir, num_batches: int):
+        has_region = hasattr(ds_obj, "region_names")
+        region_lons = {}
+        region_lats = {}
+        if has_region:
+            region_lons = {name: np.asarray(getattr(ds_obj, "region_lon_map", {}).get(name, []), dtype=float).tolist() for name in getattr(ds_obj, "region_names", [])}
+            region_lats = {name: np.asarray(getattr(ds_obj, "region_lat_map", {}).get(name, []), dtype=float).tolist() for name in getattr(ds_obj, "region_names", [])}
+        meta = {
+            "spec_lon": np.asarray(getattr(ds_obj, "spec_lon", []), dtype=float).tolist(),
+            "spec_lat": np.asarray(getattr(ds_obj, "spec_lat", []), dtype=float).tolist(),
+            "num_batches": num_batches,
+            "has_region": has_region,
+            "region_names": getattr(ds_obj, "region_names", []) if has_region else [],
+            "region_lons": region_lons,
+            "region_lats": region_lats,
+        }
+        with open(os.path.join(split_dir, "meta.json"), "w", encoding="utf-8") as file:
+            json.dump(meta, file)
+
+    if os.path.exists(train_meta) and os.path.exists(val_meta):
+        train_ds = CachedBatchDataset(os.path.join(cache_root, "train"))
+        val_ds = CachedBatchDataset(os.path.join(cache_root, "val"))
+        train_loader_cached = NumpyBatchIterator(train_ds, batch_size=None, shuffle=True, num_workers=getattr(train_loader, "num_workers", 0))
+        val_loader_cached = NumpyBatchIterator(val_ds, batch_size=None, shuffle=False, num_workers=getattr(val_loader, "num_workers", 0))
+        return train_loader_cached, val_loader_cached, train_ds
+
+    os.makedirs(cache_root, exist_ok=True)
+    train_batches = _write_cache_batchwise("train", train_loader, cache_root)
+    val_batches = _write_cache_batchwise("val", val_loader, cache_root)
+    build_meta(train_loader.dataset, os.path.join(cache_root, "train"), train_batches)
+    build_meta(val_loader.dataset, os.path.join(cache_root, "val"), val_batches)
+
+    train_ds = CachedBatchDataset(os.path.join(cache_root, "train"))
+    val_ds = CachedBatchDataset(os.path.join(cache_root, "val"))
+    train_loader_cached = NumpyBatchIterator(train_ds, batch_size=None, shuffle=True, num_workers=getattr(train_loader, "num_workers", 0))
+    val_loader_cached = NumpyBatchIterator(val_ds, batch_size=None, shuffle=False, num_workers=getattr(val_loader, "num_workers", 0))
+    return train_loader_cached, val_loader_cached, train_ds
+
+
+def create_infer_dataloader(
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    sample_indices,
+    time_index,
+    lead_time,
+    batch_size,
+    num_workers,
+    rescale_forcings=False,
+    norm_stats_path=None,
+    sparse_mask_path=None,
+):
+    ds = WaveInferDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        indices=sample_indices,
+        time_index=time_index,
+        lead_time=lead_time,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        sparse_mask_path=sparse_mask_path,
+    )
+    return NumpyBatchIterator(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)

@@ -11,8 +11,8 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 
-from dataloader_source import create_train_val_dataloaders_from_source
-from dataloader_source import create_dataloaders, create_npy_dataloaders
+from dataloader_source_jax import create_dataloaders, create_npy_dataloaders
+from dataloader_source_jax import create_train_val_dataloaders_from_source
 from neuralwave_jax.architecture import create_jax_model_from_gin
 from training.jax_training import create_optimizer, restore_checkpoint, save_checkpoint, set_global_seed, train_model
 from utils.jax_runtime import describe_jax_runtime

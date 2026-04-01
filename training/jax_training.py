@@ -323,7 +323,7 @@ def train_epoch(
         iterable = tqdm(train_batches, desc=desc, total=total)
 
     for batch in iterable:
-        staged_batch = stage_batch(_training_batch(batch))
+        staged_batch = stage_batch(_training_batch(batch), allow_torch=False)
         metrics = train_step(model, optimizer, staged_batch, input_norm=input_norm, spec_norm=spec_norm)
         batch_loss = _metric_to_float(metrics["loss"])
         batch_grad_norm = _metric_to_float(metrics["grad_norm"])
@@ -379,7 +379,7 @@ def eval_epoch(
         iterable = tqdm(val_batches, desc=desc, total=total)
 
     for batch in iterable:
-        staged_batch = stage_batch(_training_batch(batch))
+        staged_batch = stage_batch(_training_batch(batch), allow_torch=False)
         metrics = eval_step(model, staged_batch, input_norm=input_norm, spec_norm=spec_norm)
         batch_loss = _metric_to_float(metrics["loss"])
         total_loss += batch_loss

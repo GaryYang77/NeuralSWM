@@ -8,23 +8,57 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 
-def stage_value(value: Any):
+def _is_torch_tensor_like(value: Any) -> bool:
+    module_name = getattr(type(value), "__module__", "")
+    return module_name == "torch" or module_name.startswith("torch.")
+
+
+def contains_torch_tensors(value: Any) -> bool:
+    if _is_torch_tensor_like(value):
+        return True
+    if isinstance(value, Mapping):
+        return any(contains_torch_tensors(item) for item in value.values())
+    if isinstance(value, tuple):
+        return any(contains_torch_tensors(item) for item in value)
+    if isinstance(value, list):
+        return any(contains_torch_tensors(item) for item in value)
+    return False
+
+
+def assert_no_torch_tensors(value: Any, *, context: str = "batch") -> None:
+    if contains_torch_tensors(value):
+        raise TypeError(f"{context} contains torch.Tensor; Gate 4.5 JAX-native pipeline expects numpy.ndarray or jax.Array inputs")
+
+
+def stage_value(value: Any, *, allow_torch: bool = True):
     if value is None or isinstance(value, (bool, int, float, str, bytes)):
         return value
 
     if isinstance(value, jax.Array):
         return value
 
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind not in "biufc":
+            return value
+        return jax.device_put(value)
+
+    if isinstance(value, np.generic):
+        return jax.device_put(np.asarray(value))
+
     if isinstance(value, Mapping):
-        return {key: stage_value(item) for key, item in value.items()}
+        return {key: stage_value(item, allow_torch=allow_torch) for key, item in value.items()}
 
     if isinstance(value, tuple):
-        return tuple(stage_value(item) for item in value)
+        return tuple(stage_value(item, allow_torch=allow_torch) for item in value)
 
     if isinstance(value, list):
-        return [stage_value(item) for item in value]
+        return [stage_value(item, allow_torch=allow_torch) for item in value]
+
+    if not allow_torch and _is_torch_tensor_like(value):
+        raise TypeError("torch.Tensor is not allowed in this staging path")
 
     if hasattr(value, "detach"):
         value = value.detach()
@@ -41,11 +75,14 @@ def stage_value(value: Any):
     if hasattr(value, "cpu") and hasattr(value, "numpy"):
         value = value.cpu().numpy()
 
-    return jnp.asarray(value)
+    if isinstance(value, np.ndarray) and value.dtype.kind not in "biufc":
+        return value
+
+    return jax.device_put(value)
 
 
-def stage_batch(batch: Any):
-    return stage_value(batch)
+def stage_batch(batch: Any, *, allow_torch: bool = True):
+    return stage_value(batch, allow_torch=allow_torch)
 
 
 def iter_staged_batches(batches: Iterable[Any]) -> Iterator[Any]:

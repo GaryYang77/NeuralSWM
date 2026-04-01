@@ -13,7 +13,7 @@ import pandas as pd
 import xarray as xr
 from tqdm import tqdm
 
-from dataloader_source import create_infer_dataloader
+from dataloader_source_jax import create_infer_dataloader
 from inference import create_inference_model, run_batch_inference
 from utils.jax_runtime import describe_jax_runtime
 from utils.logger import create_logger
