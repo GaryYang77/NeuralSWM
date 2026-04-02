@@ -8,6 +8,7 @@ from typing import Any
 import gin
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import nnx
 
 from neuralwave_jax.mappers import BaseSpatialMapper, BaseSpecMapper
@@ -19,6 +20,10 @@ def _as_array(value: Any):
         return None
     if isinstance(value, jax.Array):
         return value
+    if isinstance(value, np.ndarray):
+        return jnp.asarray(value)
+    if isinstance(value, np.generic):
+        return jnp.asarray(np.asarray(value))
     if hasattr(value, "detach"):
         value = value.detach()
     if hasattr(value, "is_contiguous") and callable(value.is_contiguous) and not value.is_contiguous():
