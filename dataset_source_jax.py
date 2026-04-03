@@ -5,7 +5,7 @@ import pandas as pd
 import xarray as xr
 import warnings
 
-# 忽略非关键警告
+# Silence non-critical backend warnings from xarray/cfgrib during dataset reads.
 warnings.filterwarnings("ignore")
 
 
@@ -16,13 +16,14 @@ def _to_float32_array(value):
 def _to_bool_array(value):
     return np.asarray(value, dtype=bool)
 
+
 class WaveSequenceDataset:
     def __init__(self, 
-                 spectrum_root_dir,       # 谱数据根目录（可为 GRIB 月度结构或 NC 日/小时结构）
-                 wave_nc_path,            # 原始 ERA5 Wave NC (0.5deg)
-                 wind_nc_path,            # 原始 ERA5 Wind NC (0.25deg)
-                 indices,                 # 时间索引
-                 time_index,              # Pandas 时间轴
+                 spectrum_root_dir,
+                 wave_nc_path,
+                 wind_nc_path,
+                 indices,
+                 time_index,
                  lead_time=1,
                  rescale_forcings=False,
                  norm_stats_path=None,
@@ -30,52 +31,71 @@ class WaveSequenceDataset:
         
         super().__init__()
         self.spectrum_root_dir = spectrum_root_dir
+        self.wave_nc_path = wave_nc_path
+        self.wind_nc_path = wind_nc_path
         self.indices = indices
         self.time_index = time_index
         self.lead_time = lead_time
         self.rescale_forcings = rescale_forcings
+        self.norm_stats_path = norm_stats_path
         self.sparse_mask_path = sparse_mask_path
 
-        # 1. 打开原始 ERA5 文件 (Lazy Loading)
-        # 对应 process_source_data: wave_ds = nc.Dataset(wave_ncdata), wind_ds = ...
-        self.ds_wave = xr.open_dataset(wave_nc_path)
-        self.ds_wind = xr.open_dataset(wind_nc_path)
+        self._initialize_runtime_state()
+
+    def _initialize_runtime_state(self):
+        self.ds_wave = None
+        self.ds_wind = None
+        self.sparse_mask_ds = None
+
+        # Open forcing datasets lazily so each spawned worker gets fresh handles.
+        self.ds_wave = xr.open_dataset(self.wave_nc_path)
+        self.ds_wind = xr.open_dataset(self.wind_nc_path)
         
-        # 2. 建立谱目录索引（自动识别 GRIB 或 NC 结构）
+        # Build a spectrum file index that supports both GRIB and hourly NC layouts.
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
 
-        # 3. 加载归一化统计 (可选)
+        # Load optional forcing normalization metadata.
         self.norm_factors = None
-        if self.rescale_forcings and norm_stats_path:
-            with open(norm_stats_path, 'r') as f:
+        if self.rescale_forcings and self.norm_stats_path:
+            with open(self.norm_stats_path, 'r') as f:
                 self.norm_factors = json.load(f)
-            print(f"Dataset: Loaded norm stats from {norm_stats_path}")
+            print(f"Dataset: Loaded norm stats from {self.norm_stats_path}")
 
-        # 4. === 核心：计算空间对齐与切片 ===
-        # 这里的逻辑必须处理 0.25度 vs 0.5度 的差异
+        # Pre-compute spatial overlap and selection slices once per dataset instance.
         self._align_spatial_grids()
 
-        # 5. Sparse Mask
-        self.sparse_mask_ds = None
+        # Open the optional sparse-mask dataset only when requested.
         if self.sparse_mask_path:
             self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
             print(f"Dataset: Using sparse mask from {self.sparse_mask_path}")
 
+    def __getstate__(self):
+        return {
+            'spectrum_root_dir': self.spectrum_root_dir,
+            'wave_nc_path': self.wave_nc_path,
+            'wind_nc_path': self.wind_nc_path,
+            'indices': self.indices,
+            'time_index': self.time_index,
+            'lead_time': self.lead_time,
+            'rescale_forcings': self.rescale_forcings,
+            'norm_stats_path': self.norm_stats_path,
+            'sparse_mask_path': self.sparse_mask_path,
+        }
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._initialize_runtime_state()
+
     def _detect_and_build_spec_map(self):
-        """检测谱数据结构并构建索引。
-        返回 (spec_mode, grib_dir_map, nc_year_dirs)
-        spec_mode: 'grib' 或 'nc'
-        grib_dir_map: YYYY-MM -> 路径（仅 grib）
-        nc_year_dirs: 可用年度根目录列表（可为当前传入的年度目录或其下级年度目录）
-        """
+        """Detect the spectrum storage layout and build a lightweight file index."""
         root = self.spectrum_root_dir
         base = os.path.basename(os.path.normpath(root))
 
-        # 1) 直接传入年度目录: wave_spectrum_nc_YYYY
+        # Direct year directory: wave_spectrum_nc_YYYY
         if base.startswith('wave_spectrum_nc_'):
             return 'nc', {}, [root]
 
-        # 2) 传入的是包含天目录(yyyymmdd)的年度目录
+        # Year directory that already contains day folders.
         try:
             day_dirs = [d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)) and len(d) == 8 and d.isdigit()]
             for d in day_dirs:
@@ -85,7 +105,7 @@ class WaveSequenceDataset:
         except Exception:
             pass
 
-        # 3) 传入的是更上层目录，内部包含多个年度目录 wave_spectrum_nc_YYYY
+        # Parent directory containing multiple wave_spectrum_nc_YYYY folders.
         nc_year_dirs = []
         try:
             for name in os.listdir(root):
@@ -96,14 +116,12 @@ class WaveSequenceDataset:
         if nc_year_dirs:
             return 'nc', {}, sorted(nc_year_dirs)
 
-        # 4) 回退为 GRIB 月度目录结构（包含 wave_spectrum_YYYY_MM 子目录），或直接是月目录（含 .grib 文件）
+        # Fall back to the monthly GRIB directory structure.
         dir_map = {}
         found_grib_dir = False
         for r, dirs, files in os.walk(root):
-            # 如果当前目录直接有 .grib 文件，则把其作为该月的目录
             grib_files = [f for f in files if f.endswith('.grib')]
             if grib_files:
-                # 从文件名提取年月 era5_wave_spectra_YYYY_MM_DD.grib
                 for f in grib_files:
                     parts = f.split('_')
                     if len(parts) >= 5:
@@ -132,18 +150,14 @@ class WaveSequenceDataset:
         return 'grib', dir_map, []
 
     def _align_spatial_grids(self):
-        """
-        计算 GRIB(谱) 与 ERA5(Wave 0.5deg) 的交集，并推导 Wind(0.25deg) 的切片。
-        """
+        """Compute the shared spatial window and slices for spectra and forcings."""
         print("Dataset: Aligning spatial grids (ERA5 Raw vs GRIB)...")
 
-        # --- A. 获取 ERA5 Wave 的坐标 (0.5度基准) ---
-        # 对应 ERA5_2022_wave_global.nc
+        # ERA5 wave grid is the 0.5-degree reference grid.
         raw_lat = self.ds_wave['latitude'].values
         raw_lon = self.ds_wave['longitude'].values
         
-        # --- B. 获取 Spectrum 的坐标（GRIB 或 NC） ---
-        # 读取一个样本文件
+        # Probe a single spectrum file to recover the spectral grid.
         if self.spec_mode == 'grib':
             sample_file = None
             for key in sorted(self.grib_dir_map.keys()):
@@ -187,8 +201,7 @@ class WaveSequenceDataset:
         self.spec_lon_full = s_lon
         self.spec_lat_full = s_lat
 
-        # --- C. 【补全的逻辑】经度约定检查与转换 ---
-        # 逻辑完全复刻 merge_ForcingsAndSpectra.py
+        # Match longitude conventions before computing the spatial overlap.
         spec_lon_vals = s_lon
         forc_lon_vals = raw_lon
         
@@ -220,7 +233,7 @@ class WaveSequenceDataset:
         else:
             print("  - Longitude conventions match.")
 
-        # --- D. 计算交集 (基于 Wave 0.5度) ---
+        # Compute the spatial overlap on the wave grid.
         lon_min = max(np.nanmin(raw_lon), np.nanmin(s_lon))
         lon_max = min(np.nanmax(raw_lon), np.nanmax(s_lon))
         lat_min = max(np.nanmin(raw_lat), np.nanmin(s_lat))
@@ -231,7 +244,7 @@ class WaveSequenceDataset:
 
         print(f"  - Overlap: Lon [{lon_min}, {lon_max}], Lat [{lat_min}, {lat_max}]")
 
-        # Cache intersection bounds and aligned spectrum coordinates
+        # Cache aligned coordinates for downstream model setup.
         self.lon_min = lon_min
         self.lon_max = lon_max
         self.lat_min = lat_min
@@ -246,21 +259,14 @@ class WaveSequenceDataset:
         self.spec_lon = self.spec_lon_aligned
         self.spec_lat = self.spec_lat_aligned
 
-        # --- D. 生成切片 ---
-        
-        # 1. 针对 Spectrum GRIB
+        # Build selection slices for spectra, wave forcings, and wind forcings.
         self.s_lon_slice = self._make_slice(s_lon, lon_min, lon_max)
         self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
 
-        # 2. 针对 ERA5 Wave (0.5度)
         self.w_lon_slice = self._make_slice(raw_lon, lon_min, lon_max)
         self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
         
-        # 3. 针对 ERA5 Wind (0.25度) - 关键步骤
-        # Wind 的分辨率是 Wave 的2倍。
-        # 我们利用 xarray 的 .sel(slice) 这里的数值选择特性，直接传数值范围即可！
-        # xarray 会自动找到对应的 0.25度网格的索引范围。
-        # 只要我们传入相同的 lat_min/max, lon_min/max，xarray 会选出大约 2倍数量的点。
+        # Wind uses the 0.25-degree grid, so we keep a dedicated slice.
         self.u_lon_slice = self._make_slice(self.ds_wind['longitude'].values, lon_min, lon_max)
         self.u_lat_slice = self._make_slice(self.ds_wind['latitude'].values, lat_min, lat_max)
 
@@ -306,17 +312,11 @@ class WaveSequenceDataset:
     def __getitem__(self, idx):
         global_idx = self.indices[idx]
         
-        # =======================================================
-        # Part 1: 读取 Spectrum (GRIB)
-        # =======================================================
+        # Load the input spectrum and future target spectra for this sample.
         spec_frames = []
         for i in range(self.lead_time + 1):
             ts = self.time_index[global_idx + i]
             path = self._get_spec_path(ts)
-            
-            # 默认填充 (防止文件缺失)
-            # 假设 shape 是 (Lat, Lon, Dir, Freq)，稍后转置
-            # 这里的 shape 最好在 init 里存一下，这里简化处理
             frame_val = None
             
             if path and os.path.exists(path):
@@ -343,33 +343,23 @@ class WaveSequenceDataset:
             spec_frames.append(frame_val)
             
         spec_seq = np.stack(spec_frames, axis=0) # [T, Lat, Lon, D, F]
-        # Transpose: [T, Lat, Lon, D, F] -> [T, Lon, Lat, D, F]
         spec_seq = spec_seq.transpose(0,4,3,1,2)
         
-        spec_input = spec_seq[0]    # [Lon, Lat, D, F]
-        spec_label = spec_seq[1:]   # [Lead, Lon, Lat, D, F]
+        spec_input = spec_seq[0]
+        spec_label = spec_seq[1:]
 
-        # =======================================================
-        # Part 2: 读取原始 ERA5 并复刻 process_source_data.py
-        # =======================================================
+        # Read ERA5 forcings and reproduce the legacy preprocessing pipeline.
         start_time = self.time_index[global_idx]
         end_time = self.time_index[global_idx + self.lead_time - 1]
         
-        # A. 读取 Wave (0.5deg) -> Bathy
-        # 对应 process_source_data: wmb = wave_ds.variables['wmb'][:]
         time_var = 'time' if 'time' in self.ds_wave.coords else 'valid_time'
-        
-        # A. 读取 Wave (0.5deg) -> Bathy
-        # 使用动态的 time_var (也就是 'time')
         wave_subset = self.ds_wave['wmb'].sel(
-            **{time_var: slice(start_time, end_time)}, # 动态参数解包
+            **{time_var: slice(start_time, end_time)},
             longitude=self.w_lon_slice,
             latitude=self.w_lat_slice
         )
         bathy_raw = wave_subset.values 
         
-        # B. 读取 Wind (0.25deg)
-        # 风场文件大概率也是 'time'，这里同样使用 time_var
         wind_subset_u = self.ds_wind['u10'].sel(
             **{time_var: slice(start_time, end_time)}, 
             longitude=self.u_lon_slice,
@@ -380,42 +370,25 @@ class WaveSequenceDataset:
             longitude=self.u_lon_slice,
             latitude=self.u_lat_slice
         )
-        u_raw = wind_subset_u.values # [Time, Lat, Lon] (0.25deg)
+        u_raw = wind_subset_u.values
         v_raw = wind_subset_v.values
         
-        # === 复刻 process_source_data.py 的核心逻辑 ===
-        
-        # 1. 下采样 (Downsample)
-        # "self.u_wind = self.u_wind[:, 0::2, 0::2]"
-        # 注意：这里我们是在切片后的数据上操作。
-        # 由于我们通过 .sel 切出的范围是基于地理坐标的，
-        # 如果切片起始点对齐，那么 0::2 就是正确的。
-        # 维度通常是 [Time, Lat, Lon]
+        # Match the legacy forcing pipeline: downsample wind to the wave grid.
         u_down = u_raw[:, ::2, ::2]
         v_down = v_raw[:, ::2, ::2]
         
-        # 2. 检查维度一致性 (由于切片边界可能导致 shape 差 1)
-        # 强行对齐到 bathy 的形状
         t_dim, lat_dim, lon_dim = bathy_raw.shape
         u_down = u_down[:, :lat_dim, :lon_dim]
         v_down = v_down[:, :lat_dim, :lon_dim]
         
-        # 3. 转置 (Transpose)
-        # process_source_data: .transpose(0, 2, 1) -> (Time, Lon, Lat)
-        # 目前是 (Time, Lat, Lon)，所以执行转置
-        bathy_trans = bathy_raw.transpose(0, 2, 1) # [Time, Lon, Lat]
+        bathy_trans = bathy_raw.transpose(0, 2, 1)
         u_trans = u_down.transpose(0, 2, 1)
         v_trans = v_down.transpose(0, 2, 1)
         
-        # 4. 生成 Mask & 填充 NaN
-        # "mask_wmb = np.isnan(self.bathymetry)"
-        # "mask_wind = np.isnan(self.u_wind)"
-        # "self.mask = (mask_wmb | mask_wind)"
         mask_wmb = np.isnan(bathy_trans)
         mask_wind = np.isnan(u_trans)
-        mask_invalid = (mask_wmb | mask_wind) # 1 = Invalid/Land
+        mask_invalid = (mask_wmb | mask_wind)
         
-        # "self.bathymetry[self.mask] = 0"
         bathy_final = bathy_trans.copy()
         u_final = u_trans.copy()
         v_final = v_trans.copy()
@@ -424,20 +397,13 @@ class WaveSequenceDataset:
         u_final[mask_invalid] = 0
         v_final[mask_invalid] = 0
         
-        # 准备输出 Mask (Model 需要 1=Ocean, 0=Land)
-        # mask_invalid: 1=Land
-        mask_out = (~mask_invalid).astype(bool) # 1=Ocean
-        mask_out_static = mask_out[0] # [Lon, Lat]
+        mask_out = (~mask_invalid).astype(bool)
+        mask_out_static = mask_out[0]
         
-        # =======================================================
-        # Part 3: 空间对齐检查 (Resize if necessary)
-        # =======================================================
-        # 检查 Spectrum [Lon, Lat] 和 Forcing [Lon, Lat] 是否完全一致
+        # Align forcings to the spectrum grid when slicing yields off-by-one sizes.
         if bathy_final.shape[1:] != spec_input.shape[0:2]:
-            # 如果不一致（通常因为 Spectrum 和 ERA5 网格中心微小偏移导致切片 size 差一点）
-            # 执行最近邻插值
             import scipy.ndimage
-            target_shape = spec_input.shape[0:2] # (Lon, Lat)
+            target_shape = spec_input.shape[0:2]
             
             def resize_t(arr):
                 zoom = (1, target_shape[0]/arr.shape[1], target_shape[1]/arr.shape[2])
@@ -447,39 +413,27 @@ class WaveSequenceDataset:
             u_final = resize_t(u_final)
             v_final = resize_t(v_final)
             
-            # Mask Resize
             zoom_mask = (target_shape[0]/mask_out_static.shape[0], target_shape[1]/mask_out_static.shape[1])
             mask_out_static = scipy.ndimage.zoom(mask_out_static.astype(float), zoom_mask, order=0).astype(bool)
 
-        # =======================================================
-        # Part 4: 归一化与输出
-        # =======================================================
+        # Normalize winds only when requested by the caller.
         if self.rescale_forcings:
             u_final = self._normalize_var(u_final, 'u_wind')
             v_final = self._normalize_var(v_final, 'v_wind')
-            # bathy 通常保持物理量
             
-        forcings = np.stack([bathy_final, u_final, v_final], axis=-1) # [T, Lon, Lat, 3]
+        forcings = np.stack([bathy_final, u_final, v_final], axis=-1)
         
-        # Expand dims
-        spec_input = np.expand_dims(spec_input, axis=0) # [1, Lon, Lat, D, F]
+        spec_input = np.expand_dims(spec_input, axis=0)
         mask_final = np.expand_dims(mask_out_static, axis=0)
-        mask_final = np.expand_dims(mask_final, axis=-1) # [1, Lon, Lat, 1]
+        mask_final = np.expand_dims(mask_final, axis=-1)
         
-        # Sparse Mask
         if self.sparse_mask_ds:
-            # 需要对齐读取 sparse mask，这里简略
             s_mask = mask_final.copy() 
         else:
             s_mask = mask_final.copy()
             
-        # =======================================================
-        # Part 5: 获取时间戳 (Time Info) - 新增部分
-        # =======================================================
-        # 我们返回 t1 到 t_lead 的时间 (对应 spec_label)
-        # 范围: [global_idx + 1, global_idx + lead_time + 1)
+        # Return label timestamps alongside the arrays for downstream logging.
         ts_slice = self.time_index[global_idx + 1 : global_idx + self.lead_time + 1]
-        # 转为字符串格式
         time_strs = [t.strftime('%Y-%m-%d %H:%M:%S') for t in ts_slice]
 
         return (
@@ -494,6 +448,33 @@ class WaveSequenceDataset:
 
     def __len__(self):
         return len(self.indices)
+
+    def close(self):
+        if getattr(self, 'sparse_mask_ds', None) is not None:
+            self.sparse_mask_ds.close()
+            self.sparse_mask_ds = None
+        if getattr(self, 'ds_wave', None) is not None:
+            self.ds_wave.close()
+            self.ds_wave = None
+        if getattr(self, 'ds_wind', None) is not None:
+            self.ds_wind.close()
+            self.ds_wind = None
+
+    def clone_for_worker(self, worker_id=0):
+        return type(self)(
+            spectrum_root_dir=self.spectrum_root_dir,
+            wave_nc_path=self.wave_nc_path,
+            wind_nc_path=self.wind_nc_path,
+            indices=self.indices,
+            time_index=self.time_index,
+            lead_time=self.lead_time,
+            rescale_forcings=self.rescale_forcings,
+            norm_stats_path=self.norm_stats_path,
+            sparse_mask_path=self.sparse_mask_path,
+        )
+
+    def max_process_workers(self):
+        return None
 
 
 class WaveInferDataset:
@@ -511,32 +492,58 @@ class WaveInferDataset:
     ):
         super().__init__()
         self.spectrum_root_dir = spectrum_root_dir
+        self.wave_nc_path = wave_nc_path
+        self.wind_nc_path = wind_nc_path
         self.indices = indices
         self.time_index = time_index
         self.lead_time = lead_time
         self.rescale_forcings = rescale_forcings
+        self.norm_stats_path = norm_stats_path
         self.sparse_mask_path = sparse_mask_path
 
-        # Lazy load ERA5 sources
-        self.ds_wave = xr.open_dataset(wave_nc_path)
-        self.ds_wind = xr.open_dataset(wind_nc_path)
+        self._initialize_runtime_state()
 
-        # Build spectrum dir map (auto-detect GRIB or NC)
+    def _initialize_runtime_state(self):
+        self.ds_wave = None
+        self.ds_wind = None
+        self.sparse_mask_ds = None
+
+        # Open forcing datasets lazily so each spawned worker gets fresh handles.
+        self.ds_wave = xr.open_dataset(self.wave_nc_path)
+        self.ds_wind = xr.open_dataset(self.wind_nc_path)
+
+        # Build a spectrum file index that supports both GRIB and hourly NC layouts.
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
 
-        # Normalization
+        # Load optional forcing normalization metadata.
         self.norm_factors = None
-        if self.rescale_forcings and norm_stats_path:
-            with open(norm_stats_path, 'r') as f:
+        if self.rescale_forcings and self.norm_stats_path:
+            with open(self.norm_stats_path, 'r') as f:
                 self.norm_factors = json.load(f)
 
-        # Align grids
+        # Pre-compute spatial overlap and selection slices once per dataset instance.
         self._align_spatial_grids()
 
-        # Sparse mask optional
-        self.sparse_mask_ds = None
+        # Open the optional sparse-mask dataset only when requested.
         if self.sparse_mask_path:
             self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
+
+    def __getstate__(self):
+        return {
+            'spectrum_root_dir': self.spectrum_root_dir,
+            'wave_nc_path': self.wave_nc_path,
+            'wind_nc_path': self.wind_nc_path,
+            'indices': self.indices,
+            'time_index': self.time_index,
+            'lead_time': self.lead_time,
+            'rescale_forcings': self.rescale_forcings,
+            'norm_stats_path': self.norm_stats_path,
+            'sparse_mask_path': self.sparse_mask_path,
+        }
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._initialize_runtime_state()
 
     def _detect_and_build_spec_map(self):
         root = self.spectrum_root_dir
@@ -640,28 +647,16 @@ class WaveInferDataset:
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
-        # Expose for ds_info
+        # Expose coordinates for downstream inference metadata.
         self.spec_lon = s_lon
         self.spec_lat = s_lat
 
-        # Longitude convention reconciliation (0–360 vs -180–180)
+        # Keep the current demo layout unchanged; only inspect the conventions.
         spec_lon_vals = s_lon
         forc_lon_vals = raw_lon
         target_is_360 = np.nanmax(spec_lon_vals) > 180.0
         forc_is_360 = np.nanmax(forc_lon_vals) > 180.0
-        # Following Operator is masked as we found that the order of lon are the same actually.
-        # if forc_is_360 != target_is_360:
-        #     def convert_and_sort(ds):
-        #         if target_is_360:
-        #             new_lon = np.mod(ds['longitude'], 360.0)
-        #         else:
-        #             new_lon = ((ds['longitude'] + 180.0) % 360.0) - 180.0
-        #         return ds.assign_coords(longitude=new_lon).sortby('longitude')
-        #     self.ds_wave = convert_and_sort(self.ds_wave)
-        #     self.ds_wind = convert_and_sort(self.ds_wind)
-        #     raw_lon = self.ds_wave['longitude'].values
 
-        # Intersections
         lon_min = max(np.nanmin(raw_lon), np.nanmin(s_lon))
         lon_max = min(np.nanmax(raw_lon), np.nanmax(s_lon))
         lat_min = max(np.nanmin(raw_lat), np.nanmin(s_lat))
@@ -669,7 +664,6 @@ class WaveInferDataset:
         if not (lon_min < lon_max and lat_min < lat_max):
             raise ValueError("Spatial grids do not overlap!")
 
-        # Slices
         self.s_lon_slice = self._make_slice(s_lon, lon_min, lon_max)
         self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
         self.w_lon_slice = self._make_slice(raw_lon, lon_min, lon_max)
@@ -717,7 +711,7 @@ class WaveInferDataset:
     def __getitem__(self, idx):
         global_idx = self.indices[idx]
 
-        # Spectrum sequence from GRIB
+        # Load the input spectrum and future target spectra for this sample.
         spec_frames = []
         for i in range(self.lead_time + 1):
             ts = self.time_index[global_idx + i]
@@ -753,7 +747,7 @@ class WaveInferDataset:
         spec_input = spec_seq[0]
         spec_label = spec_seq[1:]
 
-        # ERA5 forcings
+        # Read ERA5 forcings and reproduce the legacy preprocessing pipeline.
         start_time = self.time_index[global_idx]
         end_time = self.time_index[global_idx + self.lead_time - 1]
         time_var = 'time' if 'time' in self.ds_wave.coords else 'valid_time'
@@ -776,7 +770,7 @@ class WaveInferDataset:
         u_raw = wind_subset_u.values
         v_raw = wind_subset_v.values
 
-        # Downsample wind to 0.5 deg grid and align
+        # Match the legacy forcing pipeline: downsample wind to the wave grid.
         u_down = u_raw[:, ::2, ::2]
         v_down = v_raw[:, ::2, ::2]
         t_dim, lat_dim, lon_dim = bathy_raw.shape
@@ -786,7 +780,6 @@ class WaveInferDataset:
         u_trans = u_down.transpose(0, 2, 1)
         v_trans = v_down.transpose(0, 2, 1)
 
-        # Mask invalid and fill
         mask_wmb = np.isnan(bathy_trans)
         mask_wind = np.isnan(u_trans)
         mask_invalid = (mask_wmb | mask_wind)
@@ -799,7 +792,7 @@ class WaveInferDataset:
         mask_out = (~mask_invalid).astype(bool)
         mask_out_static = mask_out[0]
 
-        # Resize to spectrum grid if needed
+        # Align forcings to the spectrum grid when slicing yields off-by-one sizes.
         if bathy_final.shape[1:] != spec_input.shape[0:2]:
             import scipy.ndimage
             target_shape = spec_input.shape[0:2]
@@ -812,25 +805,23 @@ class WaveInferDataset:
             zoom_mask = (target_shape[0]/mask_out_static.shape[0], target_shape[1]/mask_out_static.shape[1])
             mask_out_static = scipy.ndimage.zoom(mask_out_static.astype(float), zoom_mask, order=0).astype(bool)
 
-        # Normalize winds optionally
+        # Normalize winds only when requested by the caller.
         if self.rescale_forcings:
             u_final = self._normalize_var(u_final, 'u_wind')
             v_final = self._normalize_var(v_final, 'v_wind')
 
         forcings = np.stack([bathy_final, u_final, v_final], axis=-1)  # [T, Lon, Lat, 3]
 
-        # Expand dims for inference compatibility
         spec_input = np.expand_dims(spec_input, axis=0)  # [1, Lon, Lat, D, F]
         mask_final = np.expand_dims(mask_out_static, axis=0)
         mask_final = np.expand_dims(mask_final, axis=-1)  # [1, Lon, Lat, 1]
 
-        # Sparse mask placeholder
         if self.sparse_mask_ds:
             s_mask = mask_final.copy()
         else:
             s_mask = mask_final.copy()
 
-        # Time strings for t1..tL
+        # Return label timestamps alongside the arrays for downstream logging.
         ts_slice = self.time_index[global_idx + 1 : global_idx + self.lead_time + 1]
         time_strs = [t.strftime('%Y-%m-%d %H:%M:%S') for t in ts_slice]
 
@@ -846,6 +837,33 @@ class WaveInferDataset:
 
     def __len__(self):
         return len(self.indices)
+
+    def close(self):
+        if getattr(self, 'sparse_mask_ds', None) is not None:
+            self.sparse_mask_ds.close()
+            self.sparse_mask_ds = None
+        if getattr(self, 'ds_wave', None) is not None:
+            self.ds_wave.close()
+            self.ds_wave = None
+        if getattr(self, 'ds_wind', None) is not None:
+            self.ds_wind.close()
+            self.ds_wind = None
+
+    def clone_for_worker(self, worker_id=0):
+        return type(self)(
+            spectrum_root_dir=self.spectrum_root_dir,
+            wave_nc_path=self.wave_nc_path,
+            wind_nc_path=self.wind_nc_path,
+            indices=self.indices,
+            time_index=self.time_index,
+            lead_time=self.lead_time,
+            rescale_forcings=self.rescale_forcings,
+            norm_stats_path=self.norm_stats_path,
+            sparse_mask_path=self.sparse_mask_path,
+        )
+
+    def max_process_workers(self):
+        return None
 
 
 class MultiRegionWaveSequenceDataset:
@@ -871,40 +889,73 @@ class MultiRegionWaveSequenceDataset:
         if not spectrum_root_dirs:
             raise ValueError("spectrum_root_dirs must be a non-empty dict: region -> path")
 
-        self.region_names = list(region_order) if region_order else sorted(spectrum_root_dirs.keys())
+        self.spectrum_root_dirs = dict(spectrum_root_dirs)
+        self.wave_nc_path = wave_nc_path
+        self.wind_nc_path = wind_nc_path
+        self.indices = indices
+        self.time_index = time_index
+        self.lead_time = lead_time
+        self.rescale_forcings = rescale_forcings
+        self.norm_stats_path = norm_stats_path
+        self.sparse_mask_path = sparse_mask_path
+        self.region_order = list(region_order) if region_order else None
+
+        self._initialize_runtime_state()
+
+    def _initialize_runtime_state(self):
+        self.datasets = {}
+        self.region_lon_map = {}
+        self.region_lat_map = {}
+        self.samples = []
+
+        self.region_names = list(self.region_order) if self.region_order else sorted(self.spectrum_root_dirs.keys())
         self.region_to_idx = {name: i for i, name in enumerate(self.region_names)}
 
-        self.datasets: dict[str, WaveSequenceDataset] = {}
-        self.region_lon_map: dict[str, np.ndarray] = {}
-        self.region_lat_map: dict[str, np.ndarray] = {}
         for name in self.region_names:
-            if name not in spectrum_root_dirs:
+            if name not in self.spectrum_root_dirs:
                 raise ValueError(f"Region '{name}' missing in spectrum_root_dirs")
             ds = WaveSequenceDataset(
-                spectrum_root_dir=spectrum_root_dirs[name],
-                wave_nc_path=wave_nc_path,
-                wind_nc_path=wind_nc_path,
-                indices=indices,
-                time_index=time_index,
-                lead_time=lead_time,
-                rescale_forcings=rescale_forcings,
-                norm_stats_path=norm_stats_path,
-                sparse_mask_path=sparse_mask_path,
+                spectrum_root_dir=self.spectrum_root_dirs[name],
+                wave_nc_path=self.wave_nc_path,
+                wind_nc_path=self.wind_nc_path,
+                indices=self.indices,
+                time_index=self.time_index,
+                lead_time=self.lead_time,
+                rescale_forcings=self.rescale_forcings,
+                norm_stats_path=self.norm_stats_path,
+                sparse_mask_path=self.sparse_mask_path,
             )
             self.datasets[name] = ds
             self.region_lon_map[name] = np.asarray(ds.spec_lon)
             self.region_lat_map[name] = np.asarray(ds.spec_lat)
 
-        # Flatten (region, local_idx) pairs for a unified sampler
-        self.samples: list[tuple[str, int]] = []
+        # Flatten region-local pairs into a single index space for batching.
         for name in self.region_names:
             region_len = len(self.datasets[name])
             self.samples.extend([(name, i) for i in range(region_len)])
 
-        # Expose first-region coords for backward compatibility
+        # Keep the first-region coordinates for call sites that expect a single grid.
         first_region = self.region_names[0]
         self.spec_lon = self.region_lon_map[first_region]
         self.spec_lat = self.region_lat_map[first_region]
+
+    def __getstate__(self):
+        return {
+            'spectrum_root_dirs': self.spectrum_root_dirs,
+            'wave_nc_path': self.wave_nc_path,
+            'wind_nc_path': self.wind_nc_path,
+            'indices': self.indices,
+            'time_index': self.time_index,
+            'lead_time': self.lead_time,
+            'rescale_forcings': self.rescale_forcings,
+            'norm_stats_path': self.norm_stats_path,
+            'sparse_mask_path': self.sparse_mask_path,
+            'region_order': self.region_order,
+        }
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._initialize_runtime_state()
 
     def __len__(self):
         return len(self.samples)
@@ -925,32 +976,30 @@ class MultiRegionWaveSequenceDataset:
             sample[6],  # time_strs
         )
 
+    def close(self):
+        for ds in self.datasets.values():
+            ds.close()
 
-# ===========================================================================
-# StepWiseDataProvider — 逐时间步数据供给器（用于 E2E 流式推理）
-# ===========================================================================
+    def clone_for_worker(self, worker_id=0):
+        return type(self)(
+            spectrum_root_dirs=self.spectrum_root_dirs,
+            wave_nc_path=self.wave_nc_path,
+            wind_nc_path=self.wind_nc_path,
+            indices=self.indices,
+            time_index=self.time_index,
+            lead_time=self.lead_time,
+            rescale_forcings=self.rescale_forcings,
+            norm_stats_path=self.norm_stats_path,
+            sparse_mask_path=self.sparse_mask_path,
+            region_order=self.region_order,
+        )
+
+    def max_process_workers(self):
+        return None
+
 
 class StepWiseDataProvider:
-    """为 E2E 逐时间步推理提供单步数据。
-
-    复用 WaveInferDataset 中已验证的空间对齐、谱文件读取和 ERA5 强迫场
-    处理逻辑，但不继承 torch Dataset——仅暴露两个高层方法：
-      * load_initial_spectrum(timestamp) → Tensor [1, W, H, D, F]
-      * load_step_data(timestamp)        → dict  (forcings / bathy / spec_label / mask)
-
-    Parameters
-    ----------
-    spectrum_root_dir : str
-        谱数据根目录（GRIB 月度结构 或 NC 日/小时结构）。
-    wave_nc_path : str
-        ERA5 Wave NC (0.5 deg) 路径。
-    wind_nc_path : str
-        ERA5 Wind NC (0.25 deg) 路径。
-    rescale_forcings : bool
-        是否对风场做归一化。
-    norm_stats_path : str | None
-        归一化统计文件路径。
-    """
+    """Provide step-wise source data for E2E streaming inference."""
 
     def __init__(
         self,

@@ -3,9 +3,12 @@ from __future__ import annotations
 import glob
 import hashlib
 import json
+import multiprocessing as mp
 import os
+import pickle
 import queue
 import threading
+import traceback
 from pathlib import Path
 
 import jax
@@ -18,6 +21,62 @@ from utils.logger import create_logger
 
 
 logger = create_logger()
+
+
+def _clone_dataset_for_worker(dataset, worker_id: int):
+    if hasattr(dataset, "clone_for_worker"):
+        return dataset.clone_for_worker(worker_id)
+    return dataset
+
+
+def _close_dataset(dataset) -> None:
+    close = getattr(dataset, "close", None)
+    if callable(close):
+        close()
+
+
+def _max_process_workers(dataset) -> int | None:
+    max_workers = getattr(dataset, "max_process_workers", None)
+    if callable(max_workers):
+        max_workers = max_workers()
+    if max_workers is None:
+        return None
+    return max(0, int(max_workers))
+
+
+def _is_pickleable(value) -> bool:
+    try:
+        pickle.dumps(value)
+    except Exception:
+        return False
+    return True
+
+
+def _process_worker_loop(worker_dataset, batch_size, collate_fn, task_queue, result_queue):
+    # Each worker owns its dataset instance and only returns host-serializable batches.
+    try:
+        while True:
+            task = task_queue.get()
+            if task is None:
+                return
+            batch_pos, batch_indices = task
+            items = [worker_dataset[int(index)] for index in batch_indices]
+            batch = items[0] if batch_size is None else collate_fn(items)
+            result_queue.put((batch_pos, batch, None))
+    except BaseException as exc:
+        result_queue.put(
+            (
+                None,
+                None,
+                {
+                    "type": type(exc).__name__,
+                    "message": str(exc),
+                    "traceback": traceback.format_exc(),
+                },
+            )
+        )
+    finally:
+        _close_dataset(worker_dataset)
 
 
 def _tensor_like_to_numpy(value):
@@ -109,6 +168,7 @@ class NumpyBatchIterator:
         self.num_workers = int(num_workers)
         self.collate_fn = collate_fn or _numpy_collate
         self._iteration = 0
+        self._warned_worker_cap = False
 
     def __len__(self):
         if self.batch_sampler is not None:
@@ -130,26 +190,127 @@ class NumpyBatchIterator:
             rng = np.random.default_rng(self.seed + self._iteration)
         return rng.permutation(indices)
 
-    def __iter__(self):
-        self._iteration += 1
+    def _batch_plan(self):
         if self.batch_sampler is not None:
-            for batch_indices in self.batch_sampler:
-                items = [self.dataset[int(index)] for index in batch_indices]
-                yield self.collate_fn(items)
-            return
+            return [list(batch_indices) for batch_indices in self.batch_sampler]
 
         indices = self._shuffled_indices()
         if self.batch_size is None:
-            for index in indices:
-                yield self.dataset[int(index)]
-            return
+            return [[int(index)] for index in indices]
 
+        batches = []
         for start in range(0, len(indices), self.batch_size):
             batch_indices = indices[start : start + self.batch_size]
             if len(batch_indices) < self.batch_size and self.drop_last:
                 continue
+            batches.append(batch_indices.tolist())
+        return batches
+
+    def _serial_iter(self, batch_plan):
+        for batch_indices in batch_plan:
+            if self.batch_size is None:
+                yield self.dataset[int(batch_indices[0])]
+                continue
             items = [self.dataset[int(index)] for index in batch_indices]
             yield self.collate_fn(items)
+
+    def _parallel_iter(self, batch_plan):
+        worker_count = min(self.num_workers, len(batch_plan))
+        dataset_max_workers = _max_process_workers(self.dataset)
+        if dataset_max_workers is not None:
+            worker_count = min(worker_count, dataset_max_workers)
+            if self.num_workers > worker_count and not self._warned_worker_cap:
+                logger.warning(
+                    "Requested num_workers=%s but dataset %s limits process workers to %s; using safe fallback.",
+                    self.num_workers,
+                    type(self.dataset).__name__,
+                    worker_count,
+                )
+                self._warned_worker_cap = True
+        if worker_count <= 0:
+            yield from self._serial_iter(batch_plan)
+            return
+
+        if not _is_pickleable(self.collate_fn):
+            logger.warning(
+                "Collate function %r is not pickleable; falling back to serial iteration.",
+                self.collate_fn,
+            )
+            yield from self._serial_iter(batch_plan)
+            return
+
+        ctx = mp.get_context("spawn")
+        task_queue = ctx.SimpleQueue()
+        result_queue = ctx.SimpleQueue()
+        workers = []
+
+        try:
+            for worker_id in range(worker_count):
+                worker_dataset = _clone_dataset_for_worker(self.dataset, worker_id)
+                worker = ctx.Process(
+                    target=_process_worker_loop,
+                    args=(worker_dataset, self.batch_size, self.collate_fn, task_queue, result_queue),
+                    daemon=True,
+                )
+                worker.start()
+                workers.append(worker)
+                if worker_dataset is not self.dataset:
+                    _close_dataset(worker_dataset)
+
+            for batch_pos, batch_indices in enumerate(batch_plan):
+                task_queue.put((batch_pos, batch_indices))
+            for _ in range(worker_count):
+                task_queue.put(None)
+
+            pending = {}
+            next_batch_pos = 0
+            completed = 0
+            total_batches = len(batch_plan)
+            while completed < total_batches:
+                batch_pos, batch, error = result_queue.get()
+                if error is not None:
+                    raise RuntimeError(
+                        "Worker process failed with {type}: {message}\n{traceback}".format(**error)
+                    )
+                pending[batch_pos] = batch
+                # Workers may finish out of order; yield in the original batch order.
+                while next_batch_pos in pending:
+                    yield pending.pop(next_batch_pos)
+                    next_batch_pos += 1
+                    completed += 1
+        finally:
+            for _ in workers:
+                try:
+                    task_queue.put(None)
+                except Exception:
+                    break
+
+            for worker in workers:
+                worker.join(timeout=1)
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(timeout=1)
+
+            try:
+                task_queue.close()
+            except Exception:
+                pass
+            try:
+                result_queue.close()
+            except Exception:
+                pass
+
+    def __iter__(self):
+        self._iteration += 1
+        batch_plan = self._batch_plan()
+        if not batch_plan:
+            return
+
+        if self.num_workers <= 0 or len(batch_plan) == 1:
+            yield from self._serial_iter(batch_plan)
+            return
+
+        yield from self._parallel_iter(batch_plan)
 
 
 class NpyWaveSequenceDataset:
