@@ -13,7 +13,7 @@ WIND_NC="./examples/data/environ_forcings/ERA5_2022_wind_fujian_demo.nc"
 START_DATE="2022-01-01 00:00:00"
 END_DATE="2022-01-02 23:00:00"
 
-CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend"
+CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend_sampling"
 SAVE_DIR="./examples/outputs/demo_train_jax"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"

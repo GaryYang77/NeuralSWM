@@ -295,6 +295,59 @@ def _neural_inputs(
     }, (b, h, w, d, f)
 
 
+def _run_network_blocked(network_fn: ArrayFn, inputs: jax.Array, num_intra_batch_block: Optional[int]) -> jax.Array:
+    if num_intra_batch_block is None or num_intra_batch_block <= 1:
+        return jnp.asarray(network_fn(inputs))
+
+    total_points = inputs.shape[0]
+    blocks = int(num_intra_batch_block)
+    block_size = (total_points + blocks - 1) // blocks
+    outputs = []
+    for start in range(0, total_points, block_size):
+        end = min(start + block_size, total_points)
+        outputs.append(jnp.asarray(network_fn(inputs[start:end])))
+    return jnp.concatenate(outputs, axis=0)
+
+
+def _build_sample_mask(valid_mask: jax.Array, rng_key, sample_ratio: float, min_samples: int) -> jax.Array:
+    total_points = valid_mask.shape[0]
+    valid_count = jnp.sum(valid_mask.astype(jnp.int32))
+    sample_count = jnp.maximum(
+        jnp.asarray(min_samples, dtype=jnp.int32),
+        jnp.floor(valid_count.astype(jnp.float32) * sample_ratio).astype(jnp.int32),
+    )
+    sample_count = jnp.minimum(sample_count, valid_count)
+
+    perm = jax.random.permutation(rng_key, total_points)
+    valid_perm = valid_mask[perm]
+    sampled_perm = valid_perm & (jnp.cumsum(valid_perm.astype(jnp.int32)) <= sample_count)
+    return jnp.zeros_like(valid_mask).at[perm].set(sampled_perm)
+
+
+def _sampled_network_output(
+    inputs: jax.Array,
+    depth: jax.Array,
+    network_fn: ArrayFn,
+    sample_ratio: Optional[float],
+    min_samples: int,
+    num_intra_batch_block: Optional[int],
+    *,
+    rng_key: jax.Array | None,
+    default_rng_seed: int,
+) -> jax.Array:
+    full_output = _run_network_blocked(network_fn, inputs, num_intra_batch_block)
+    if sample_ratio is None or sample_ratio <= 0:
+        return full_output
+
+    if rng_key is None:
+        rng_key = jax.random.key(default_rng_seed)
+
+    valid_mask = jnp.reshape(depth > 0, (-1,))
+    sample_mask = _build_sample_mask(valid_mask, rng_key, sample_ratio, min_samples)
+    sample_mask = jnp.reshape(sample_mask, (-1, 1))
+    return jnp.where(sample_mask, full_output, jax.lax.stop_gradient(full_output))
+
+
 @gin.register
 def neural_theta_transport_velocity(
     spectra: jax.Array,
@@ -329,6 +382,74 @@ def neural_k_transport_velocity(
     inputs, fields, shape = _neural_inputs(spectra, metadata, depth, DdDx, DdDy, dsdd_fn, eps)
     b, h, w, d, f = shape
     hat_A = jnp.asarray(network_fn(inputs)).reshape(b, h, w, d, f, 2)
+    VCWN = hat_A[..., 0] * fields["cosTheta"] + hat_A[..., 1] * fields["sinTheta"]
+    return jnp.tanh(VCWN)
+
+
+@gin.register
+def sampling_neural_theta_transport_velocity(
+    spectra: jax.Array,
+    metadata: dict,
+    depth: jax.Array,
+    DdDx: jax.Array,
+    DdDy: jax.Array,
+    network_fn: ArrayFn,
+    sample_ratio: Optional[float] = None,
+    min_samples: int = 1024,
+    num_intra_batch_block: Optional[int] = None,
+    rng_key: jax.Array | None = None,
+    default_rng_seed: int = 0,
+    dsdd_fn: ArrayFn = calculate_depth_dispersion_derivative,
+    eps: float = 1e-9,
+) -> jax.Array:
+    """Calculate sampled neural theta transport velocity with stop-gradient on unsampled points."""
+    inputs, fields, shape = _neural_inputs(spectra, metadata, depth, DdDx, DdDy, dsdd_fn, eps)
+    b, h, w, d, f = shape
+    hat_A_full = _sampled_network_output(
+        inputs,
+        depth,
+        network_fn,
+        sample_ratio,
+        min_samples,
+        num_intra_batch_block,
+        rng_key=rng_key,
+        default_rng_seed=default_rng_seed,
+    )
+    hat_A = hat_A_full.reshape(b, h, w, d, f, 2)
+    VCTH = hat_A[..., 0] * fields["cosTheta"] - hat_A[..., 1] * fields["sinTheta"]
+    return jnp.tanh(VCTH)
+
+
+@gin.register
+def sampling_neural_k_transport_velocity(
+    spectra: jax.Array,
+    metadata: dict,
+    depth: jax.Array,
+    DdDx: jax.Array,
+    DdDy: jax.Array,
+    network_fn: ArrayFn,
+    sample_ratio: Optional[float] = None,
+    min_samples: int = 1024,
+    num_intra_batch_block: Optional[int] = None,
+    rng_key: jax.Array | None = None,
+    default_rng_seed: int = 0,
+    dsdd_fn: ArrayFn = calculate_depth_dispersion_derivative,
+    eps: float = 1e-9,
+) -> jax.Array:
+    """Calculate sampled neural wavenumber transport velocity with stop-gradient on unsampled points."""
+    inputs, fields, shape = _neural_inputs(spectra, metadata, depth, DdDx, DdDy, dsdd_fn, eps)
+    b, h, w, d, f = shape
+    hat_A_full = _sampled_network_output(
+        inputs,
+        depth,
+        network_fn,
+        sample_ratio,
+        min_samples,
+        num_intra_batch_block,
+        rng_key=rng_key,
+        default_rng_seed=default_rng_seed,
+    )
+    hat_A = hat_A_full.reshape(b, h, w, d, f, 2)
     VCWN = hat_A[..., 0] * fields["cosTheta"] + hat_A[..., 1] * fields["sinTheta"]
     return jnp.tanh(VCWN)
 
@@ -404,12 +525,90 @@ def neural_k_tendency(
     return wavenum_pro[:, 1:-1, 1:-1, :, :]
 
 
+@gin.register
+def sampling_neural_theta_tendency(
+    spectra: jax.Array,
+    dt: float,
+    metadata: dict,
+    depth: jax.Array,
+    DdDx: jax.Array,
+    DdDy: jax.Array,
+    network_fn: ArrayFn,
+    sample_ratio: Optional[float] = None,
+    min_samples: int = 1024,
+    num_intra_batch_block: Optional[int] = None,
+    rng_key: jax.Array | None = None,
+    default_rng_seed: int = 0,
+    dsdd_fn: ArrayFn = calculate_depth_dispersion_derivative,
+    eps: float = 1e-9,
+) -> jax.Array:
+    """Calculate sampled neural theta tendency using first-order upwind flux."""
+    del eps
+    velocity = sampling_neural_theta_transport_velocity(
+        spectra,
+        metadata,
+        depth,
+        DdDx,
+        DdDy,
+        network_fn=network_fn,
+        sample_ratio=sample_ratio,
+        min_samples=min_samples,
+        num_intra_batch_block=num_intra_batch_block,
+        rng_key=rng_key,
+        default_rng_seed=default_rng_seed,
+        dsdd_fn=dsdd_fn,
+    )
+    theta_pro = _first_order_tendency(spectra, velocity, dt=dt, target_dim=3, mode="circular")
+    return theta_pro[:, 1:-1, 1:-1, :, :]
+
+
+@gin.register
+def sampling_neural_k_tendency(
+    spectra: jax.Array,
+    dt: float,
+    metadata: dict,
+    depth: jax.Array,
+    DdDx: jax.Array,
+    DdDy: jax.Array,
+    network_fn: ArrayFn,
+    sample_ratio: Optional[float] = None,
+    min_samples: int = 1024,
+    num_intra_batch_block: Optional[int] = None,
+    rng_key: jax.Array | None = None,
+    default_rng_seed: int = 0,
+    dsdd_fn: ArrayFn = calculate_depth_dispersion_derivative,
+    eps: float = 1e-9,
+) -> jax.Array:
+    """Calculate sampled neural wavenumber tendency using first-order upwind flux."""
+    del eps
+    velocity = sampling_neural_k_transport_velocity(
+        spectra,
+        metadata,
+        depth,
+        DdDx,
+        DdDy,
+        network_fn=network_fn,
+        sample_ratio=sample_ratio,
+        min_samples=min_samples,
+        num_intra_batch_block=num_intra_batch_block,
+        rng_key=rng_key,
+        default_rng_seed=default_rng_seed,
+        dsdd_fn=dsdd_fn,
+    )
+    wavenum_pro = _first_order_tendency(spectra, velocity, dt=dt, target_dim=4, mode="replicate")
+    return wavenum_pro[:, 1:-1, 1:-1, :, :]
+
+
 __all__ = [
     "k_tendency",
     "neural_k_tendency",
     "neural_k_transport_velocity",
     "neural_theta_tendency",
     "neural_theta_transport_velocity",
+    "sampling_neural_k_tendency",
+    "sampling_neural_k_transport_velocity",
+    "sampling_neural_theta_tendency",
+    "sampling_neural_theta_transport_velocity",
     "theta_tendency",
     "theta_transport_velocity",
     "wavenumber_transport_velocity",

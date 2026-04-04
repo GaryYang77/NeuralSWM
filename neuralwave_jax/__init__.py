@@ -20,6 +20,7 @@ from .mappers import BaseSpatialMapper, BaseSpecMapper
 from .parameterizations import (
 	BaseParameterization,
 	MLPParameterization,
+	SamplingMLPParameterization,
 	SamplingUNetParameterization,
 	UNetParameterization,
 	convert_torch_parameterization_to_jax,
@@ -41,6 +42,7 @@ __all__ = [
 	"MLPParameterization",
 	"NoDeTransform",
 	"NoEnTransform",
+	"SamplingMLPParameterization",
 	"SamplingUNetParameterization",
 	"UNetParameterization",
 	"build_standard_jax_model",

@@ -1,0 +1,93 @@
+import neuralwave_jax.architecture
+import neuralwave_jax.decoders
+import neuralwave_jax.embeddings
+import neuralwave_jax.encoders
+import neuralwave_jax.mappers
+import neuralwave_jax.parameterizations
+import neuralwave_jax.transforms
+import networks_jax.mlp
+import physics_jax.boundary
+import physics_jax.integrator
+import physics_jax.physics
+
+neuralwave_jax.architecture.NeuralWave.config = {
+    'metadata': {
+        'gravity': 9.806,
+        'coordinate_type': 'Spherical',
+        'r_earth': 6366197.7236758135,
+        'dt_global': 3600,
+        'dt_x': 3600,
+        'dt_y': 3600,
+        'dt_th': 3600,
+        'dt_k': 3600,
+        'dt_stot': 3600,
+        'yfirst': True,
+        'FACHFA': 1.0,
+        'FACVX': 1.0,
+        'FACVY': 1.0,
+        'FACTH': 1.0,
+        'FACK': 1.0,
+        'FDG': 1.0,
+        'FULCR': False,
+        'khf': 10.0,
+        'm': 5.0,
+    }
+}
+neuralwave_jax.architecture.NeuralWave.encoder = @neuralwave_jax.encoders.BaseEncoder()
+neuralwave_jax.architecture.NeuralWave.parameterization = @neuralwave_jax.parameterizations.SamplingMLPParameterization()
+neuralwave_jax.architecture.NeuralWave.integrator = @JaxModelAdvance
+neuralwave_jax.architecture.NeuralWave.decoder = @neuralwave_jax.decoders.BaseDecoder()
+neuralwave_jax.architecture.NeuralWave.wavenum_solver = @physics_jax.physics.solve_wavenumber
+neuralwave_jax.architecture.NeuralWave.group_velocity_calculator = @physics_jax.physics.compute_group_velocity
+neuralwave_jax.architecture.NeuralWave.boundary_processor = @physics_jax.boundary.update_absorb_boundary
+neuralwave_jax.architecture.NeuralWave.apply_boundary_func = @physics_jax.boundary.apply_boundary_condition
+neuralwave_jax.architecture.NeuralWave.theta_transport_network = @theta_network/networks_jax.mlp.MLP()
+neuralwave_jax.architecture.NeuralWave.k_transport_network = @k_network/networks_jax.mlp.MLP()
+neuralwave_jax.architecture.NeuralWave.theta_transport_sample_ratio = 0.5
+neuralwave_jax.architecture.NeuralWave.theta_transport_min_samples = 1
+neuralwave_jax.architecture.NeuralWave.theta_transport_num_intra_batch_block = 20
+neuralwave_jax.architecture.NeuralWave.k_transport_sample_ratio = 0.5
+neuralwave_jax.architecture.NeuralWave.k_transport_min_samples = 1
+neuralwave_jax.architecture.NeuralWave.k_transport_num_intra_batch_block = 20
+
+physics_jax.physics.solve_wavenumber.max_iter = 50
+physics_jax.physics.solve_wavenumber.tol = 1e-6
+physics_jax.physics.compute_group_velocity.method = "standard"
+
+theta_network/networks_jax.mlp.MLP.in_channels = 90
+theta_network/networks_jax.mlp.MLP.out_channels = 60
+theta_network/networks_jax.mlp.MLP.depth = 2
+theta_network/networks_jax.mlp.MLP.hidden_dim = 128
+theta_network/networks_jax.mlp.MLP.use_layernorm = True
+
+k_network/networks_jax.mlp.MLP.in_channels = 90
+k_network/networks_jax.mlp.MLP.out_channels = 60
+k_network/networks_jax.mlp.MLP.depth = 2
+k_network/networks_jax.mlp.MLP.hidden_dim = 128
+k_network/networks_jax.mlp.MLP.use_layernorm = True
+
+ablation_features = {
+    'wind': @neuralwave_jax.embeddings.WindEmbeddings(),
+    'sdn': @neuralwave_jax.embeddings.SdnEmbeddings2(),
+    'wwInter': @neuralwave_jax.embeddings.WwInterEmbeddings(),
+}
+
+neuralwave_jax.parameterizations.SamplingMLPParameterization.spectra_entransform = @neuralwave_jax.transforms.BaseEnTransform()
+neuralwave_jax.parameterizations.SamplingMLPParameterization.spectra_detransform = @neuralwave_jax.transforms.BaseDeTransform()
+neuralwave_jax.parameterizations.SamplingMLPParameterization.spectra_mapper = @neuralwave_jax.mappers.BaseSpecMapper()
+neuralwave_jax.parameterizations.SamplingMLPParameterization.spatial_mapper = @neuralwave_jax.mappers.BaseSpatialMapper()
+neuralwave_jax.parameterizations.SamplingMLPParameterization.feature_generators = %ablation_features
+neuralwave_jax.parameterizations.SamplingMLPParameterization.mlp_input_dim = 2880
+neuralwave_jax.parameterizations.SamplingMLPParameterization.sample_ratio = 0.5
+neuralwave_jax.parameterizations.SamplingMLPParameterization.min_samples = 1
+neuralwave_jax.parameterizations.SamplingMLPParameterization.num_intra_batch_block = 20
+
+neuralwave_jax.encoders.BaseEncoder.spectra_entransform = @neuralwave_jax.transforms.BaseEnTransform()
+neuralwave_jax.encoders.BaseEncoder.spectra_detransform = @neuralwave_jax.transforms.BaseDeTransform()
+neuralwave_jax.encoders.BaseEncoder.spectra_mapper = @neuralwave_jax.mappers.BaseSpecMapper()
+neuralwave_jax.encoders.BaseEncoder.spatial_mapper = @neuralwave_jax.mappers.BaseSpatialMapper()
+
+neuralwave_jax.decoders.BaseDecoder.spectra_entransform = @neuralwave_jax.transforms.BaseEnTransform()
+neuralwave_jax.decoders.BaseDecoder.spectra_detransform = @neuralwave_jax.transforms.BaseDeTransform()
+neuralwave_jax.decoders.BaseDecoder.spectra_mapper = @neuralwave_jax.mappers.BaseSpecMapper()
+neuralwave_jax.decoders.BaseDecoder.spatial_mapper = @neuralwave_jax.mappers.BaseSpatialMapper()

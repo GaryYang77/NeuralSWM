@@ -24,6 +24,7 @@ from neuralwave_jax.mappers import BaseSpatialMapper, BaseSpecMapper
 from neuralwave_jax.parameterizations import (
     BaseParameterization,
     MLPParameterization,
+    SamplingMLPParameterization,
     SamplingUNetParameterization,
     UNetParameterization,
     convert_torch_parameterization_to_jax,
@@ -33,7 +34,14 @@ from neuralwave_jax.typing import BoundaryCondition, EnvironmentDataDict, FieldS
 from physics_jax.boundary import apply_boundary_condition, update_absorb_boundary
 from physics_jax.integrator import model_advance
 from physics_jax.physics import compute_group_velocity, solve_wavenumber
-from physics_jax.tendencies import k_tendency, neural_k_tendency, neural_theta_tendency, theta_tendency
+from physics_jax.tendencies import (
+    k_tendency,
+    neural_k_tendency,
+    neural_theta_tendency,
+    sampling_neural_k_tendency,
+    sampling_neural_theta_tendency,
+    theta_tendency,
+)
 
 
 SPEC_SHAPE = (24, 30)
@@ -79,6 +87,21 @@ _STANDARD_MODEL_CONFIGS = {
         "parameterization": "mlp",
         "theta_network": True,
         "k_network": True,
+    },
+    "model_mlpParam_c5_sdnEmb2_NNTend_sampling": {
+        "metadata": {"dt_th": 3600, "dt_k": 3600, "dt_stot": 3600},
+        "parameterization": "sampling_mlp",
+        "parameterization_sample_ratio": 0.5,
+        "parameterization_min_samples": 1,
+        "parameterization_num_intra_batch_block": 20,
+        "theta_network": True,
+        "k_network": True,
+        "theta_transport_sample_ratio": 0.5,
+        "theta_transport_min_samples": 1,
+        "theta_transport_num_intra_batch_block": 20,
+        "k_transport_sample_ratio": 0.5,
+        "k_transport_min_samples": 1,
+        "k_transport_num_intra_batch_block": 20,
     },
 }
 
@@ -157,6 +180,16 @@ def _build_parameterization(config_name: str, rng_seed: int):
         return MLPParameterization(
             **common_kwargs,
             mlp_input_dim=2880,
+            rngs=rngs,
+        )
+
+    if parameterization_kind == "sampling_mlp":
+        return SamplingMLPParameterization(
+            **common_kwargs,
+            mlp_input_dim=2880,
+            sample_ratio=spec.get("parameterization_sample_ratio", 0.2),
+            min_samples=spec.get("parameterization_min_samples", 1),
+            num_intra_batch_block=spec.get("parameterization_num_intra_batch_block"),
             rngs=rngs,
         )
 
@@ -239,7 +272,7 @@ def _load_transport_network_from_state_dict(state_dict: Mapping[str, Any], jax_m
 
 
 def _load_parameterization_from_state_dict(state_dict: Mapping[str, Any], parameterization) -> None:
-    if isinstance(parameterization, MLPParameterization):
+    if isinstance(parameterization, (MLPParameterization, SamplingMLPParameterization)):
         _load_linear("mlp.0", state_dict, parameterization.mlp.linear0)
         _load_layernorm("mlp.1", state_dict, parameterization.mlp.norm0)
         _load_linear("mlp.3", state_dict, parameterization.mlp.linear1)
@@ -269,6 +302,14 @@ class ModelArchitecture(nnx.Module):
         apply_boundary_func=apply_boundary_condition,
         theta_transport_network: MLP | None = None,
         k_transport_network: MLP | None = None,
+        theta_transport_sample_ratio: float | None = None,
+        theta_transport_min_samples: int = 1,
+        theta_transport_num_intra_batch_block: int | None = None,
+        theta_transport_default_rng_seed: int = 0,
+        k_transport_sample_ratio: float | None = None,
+        k_transport_min_samples: int = 1,
+        k_transport_num_intra_batch_block: int | None = None,
+        k_transport_default_rng_seed: int = 1,
     ):
         self.config = config
         self.metadata = deepcopy(config.get("metadata", {}))
@@ -282,6 +323,14 @@ class ModelArchitecture(nnx.Module):
         self.apply_boundary_func = apply_boundary_func
         self.theta_transport_network = theta_transport_network
         self.k_transport_network = k_transport_network
+        self.theta_transport_sample_ratio = theta_transport_sample_ratio
+        self.theta_transport_min_samples = theta_transport_min_samples
+        self.theta_transport_num_intra_batch_block = theta_transport_num_intra_batch_block
+        self.theta_transport_default_rng_seed = theta_transport_default_rng_seed
+        self.k_transport_sample_ratio = k_transport_sample_ratio
+        self.k_transport_min_samples = k_transport_min_samples
+        self.k_transport_num_intra_batch_block = k_transport_num_intra_batch_block
+        self.k_transport_default_rng_seed = k_transport_default_rng_seed
 
     def set_wave_environment(self, lon: Lon, lat: Lat, theta: Theta, freq: Freqs) -> ModelArchitecture:
         metadata = deepcopy(self.config.get("metadata", {}))
@@ -331,18 +380,38 @@ class ModelArchitecture(nnx.Module):
     def _resolve_integrator_kwargs(self) -> dict[str, Any]:
         integrator_kwargs = {}
         if self.theta_transport_network is not None:
-            integrator_kwargs["th_tendency_fn"] = partial(
-                neural_theta_tendency,
-                network_fn=self.theta_transport_network,
-            )
+            if self.theta_transport_sample_ratio is not None and self.theta_transport_sample_ratio > 0:
+                integrator_kwargs["th_tendency_fn"] = partial(
+                    sampling_neural_theta_tendency,
+                    network_fn=self.theta_transport_network,
+                    sample_ratio=self.theta_transport_sample_ratio,
+                    min_samples=self.theta_transport_min_samples,
+                    num_intra_batch_block=self.theta_transport_num_intra_batch_block,
+                    default_rng_seed=self.theta_transport_default_rng_seed,
+                )
+            else:
+                integrator_kwargs["th_tendency_fn"] = partial(
+                    neural_theta_tendency,
+                    network_fn=self.theta_transport_network,
+                )
         else:
             integrator_kwargs["th_tendency_fn"] = theta_tendency
 
         if self.k_transport_network is not None:
-            integrator_kwargs["k_tendency_fn"] = partial(
-                neural_k_tendency,
-                network_fn=self.k_transport_network,
-            )
+            if self.k_transport_sample_ratio is not None and self.k_transport_sample_ratio > 0:
+                integrator_kwargs["k_tendency_fn"] = partial(
+                    sampling_neural_k_tendency,
+                    network_fn=self.k_transport_network,
+                    sample_ratio=self.k_transport_sample_ratio,
+                    min_samples=self.k_transport_min_samples,
+                    num_intra_batch_block=self.k_transport_num_intra_batch_block,
+                    default_rng_seed=self.k_transport_default_rng_seed,
+                )
+            else:
+                integrator_kwargs["k_tendency_fn"] = partial(
+                    neural_k_tendency,
+                    network_fn=self.k_transport_network,
+                )
         else:
             integrator_kwargs["k_tendency_fn"] = k_tendency
 
@@ -426,6 +495,14 @@ def build_standard_jax_model(config_name: str, rng_seed: int = 0) -> ModelArchit
         apply_boundary_func=apply_boundary_condition,
         theta_transport_network=_build_transport_network(bool(standard_cfg.get("theta_network", False)), rng_seed + 1),
         k_transport_network=_build_transport_network(bool(standard_cfg.get("k_network", False)), rng_seed + 2),
+        theta_transport_sample_ratio=standard_cfg.get("theta_transport_sample_ratio"),
+        theta_transport_min_samples=standard_cfg.get("theta_transport_min_samples", 1),
+        theta_transport_num_intra_batch_block=standard_cfg.get("theta_transport_num_intra_batch_block"),
+        theta_transport_default_rng_seed=rng_seed + 3,
+        k_transport_sample_ratio=standard_cfg.get("k_transport_sample_ratio"),
+        k_transport_min_samples=standard_cfg.get("k_transport_min_samples", 1),
+        k_transport_num_intra_batch_block=standard_cfg.get("k_transport_num_intra_batch_block"),
+        k_transport_default_rng_seed=rng_seed + 4,
     )
 
 
@@ -461,7 +538,10 @@ def _extract_source_state_dict(torch_source: Any) -> Mapping[str, Any]:
 
 
 def convert_torch_model_to_jax(torch_model, jax_model: ModelArchitecture) -> ModelArchitecture:
-    if isinstance(jax_model.parameterization, (MLPParameterization, UNetParameterization, SamplingUNetParameterization)):
+    if isinstance(
+        jax_model.parameterization,
+        (MLPParameterization, SamplingMLPParameterization, UNetParameterization, SamplingUNetParameterization),
+    ):
         convert_torch_parameterization_to_jax(torch_model.parameterization, jax_model.parameterization)
     elif isinstance(jax_model.parameterization, BaseParameterization):
         pass
@@ -485,7 +565,7 @@ def load_converted_weights(jax_model: ModelArchitecture, torch_source: Any) -> M
     parameterization_state = _extract_prefixed_state_dict(state_dict, "parameterization")
     if parameterization_state and isinstance(
         jax_model.parameterization,
-        (MLPParameterization, UNetParameterization, SamplingUNetParameterization),
+        (MLPParameterization, SamplingMLPParameterization, UNetParameterization, SamplingUNetParameterization),
     ):
         _load_parameterization_from_state_dict(parameterization_state, jax_model.parameterization)
 

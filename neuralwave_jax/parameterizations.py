@@ -73,6 +73,22 @@ def _resolve_input_norm(environdata: Optional[Mapping[str, Any]]):
     return {key: _as_array(value) if key in {"min", "scale"} else value for key, value in input_norm.items()}
 
 
+def _build_sample_mask(mask, rng_key, spatial_shape: tuple[int, int, int], sample_ratio: float, min_samples: int) -> jnp.ndarray:
+    valid_mask = jnp.reshape(_mask_to_bool(mask, spatial_shape), (-1,))
+    total_points = valid_mask.shape[0]
+    valid_count = jnp.sum(valid_mask.astype(jnp.int32))
+    sample_count = jnp.maximum(
+        jnp.asarray(min_samples, dtype=jnp.int32),
+        jnp.floor(valid_count.astype(jnp.float32) * sample_ratio).astype(jnp.int32),
+    )
+    sample_count = jnp.minimum(sample_count, valid_count)
+
+    perm = jax.random.permutation(rng_key, total_points)
+    valid_perm = valid_mask[perm]
+    sampled_perm = valid_perm & (jnp.cumsum(valid_perm.astype(jnp.int32)) <= sample_count)
+    return jnp.zeros_like(valid_mask).at[perm].set(sampled_perm)
+
+
 def _ensure_minmax_scale(min_vals: jnp.ndarray, max_vals: jnp.ndarray) -> jnp.ndarray:
     global_max = jnp.maximum(jnp.max(max_vals), jnp.asarray(1e-8, dtype=max_vals.dtype))
     scale = jnp.abs(max_vals - min_vals)
@@ -263,6 +279,76 @@ class MLPParameterization(BaseParameterization):
 
 
 @gin.register
+class SamplingMLPParameterization(MLPParameterization):
+    def __init__(
+        self,
+        spectra_entransform: BaseEnTransform = gin.REQUIRED,
+        spectra_detransform: BaseDeTransform = gin.REQUIRED,
+        spectra_mapper: BaseSpecMapper = gin.REQUIRED,
+        spatial_mapper: BaseSpatialMapper = gin.REQUIRED,
+        feature_generators: Optional[Mapping[str, Callable[..., jnp.ndarray]]] = gin.REQUIRED,
+        mlp_input_dim: int = gin.REQUIRED,
+        spec_shape: tuple[int, int] = (24, 30),
+        mlp: Optional[_SourceTermMLP] = None,
+        sample_ratio: Optional[float] = gin.REQUIRED,
+        min_samples: Optional[int] = gin.REQUIRED,
+        num_intra_batch_block: Optional[int] = None,
+        default_rng_seed: int = 0,
+        *,
+        rngs: nnx.Rngs | None = None,
+    ):
+        super().__init__(
+            spectra_entransform=spectra_entransform,
+            spectra_detransform=spectra_detransform,
+            spectra_mapper=spectra_mapper,
+            spatial_mapper=spatial_mapper,
+            feature_generators=feature_generators,
+            mlp_input_dim=mlp_input_dim,
+            spec_shape=spec_shape,
+            mlp=mlp,
+            rngs=rngs,
+        )
+        self.sample_ratio = 0.2 if sample_ratio is None else sample_ratio
+        self.min_samples = 1 if min_samples is None else min_samples
+        self.num_intra_batch_block = num_intra_batch_block
+        self.default_rng_seed = default_rng_seed
+
+    def _run_mlp_blocked(self, inputs: jnp.ndarray) -> jnp.ndarray:
+        if self.num_intra_batch_block is None or self.num_intra_batch_block <= 1:
+            return self.mlp(inputs)
+
+        total_points = inputs.shape[0]
+        blocks = int(self.num_intra_batch_block)
+        block_size = (total_points + blocks - 1) // blocks
+        outputs = []
+        for start in range(0, total_points, block_size):
+            end = min(start + block_size, total_points)
+            outputs.append(self.mlp(inputs[start:end]))
+        return jnp.concatenate(outputs, axis=0)
+
+    def build_sample_mask(self, mask, rng_key, spatial_shape: tuple[int, int, int]) -> jnp.ndarray:
+        return _build_sample_mask(mask, rng_key, spatial_shape, self.sample_ratio, self.min_samples)
+
+    def __call__(self, spectra, environdata=None, metadata=None, mask=None, *, rng_key=None):
+        spectra = _as_array(spectra)
+        batch_size, height, width, depth, freq = spectra.shape
+        combined_features = self.build_combined_features(spectra, environdata, metadata, mask)
+        combined_features = self._apply_input_norm(combined_features, _resolve_input_norm(environdata))
+
+        if rng_key is None:
+            rng_key = jax.random.key(self.default_rng_seed)
+
+        full_output = self._run_mlp_blocked(combined_features)
+        sample_mask = self.build_sample_mask(mask, rng_key, (batch_size, height, width))
+        sample_mask = jnp.reshape(sample_mask, (-1, 1))
+        stot_flat = jnp.where(sample_mask, full_output, jax.lax.stop_gradient(full_output))
+
+        stot = jnp.reshape(stot_flat, (batch_size, height, width, depth, freq))
+        stot = self.spatial_mapper(stot, environdata=environdata, mask=mask)
+        return self.spectra_detransform(stot, mask=mask) * 0.001
+
+
+@gin.register
 class UNetParameterization(BaseParameterization):
     def __init__(
         self,
@@ -438,20 +524,7 @@ class SamplingUNetParameterization(UNetParameterization):
         return jnp.concatenate(outputs, axis=0)
 
     def build_sample_mask(self, mask, rng_key, spatial_shape: tuple[int, int, int]) -> jnp.ndarray:
-        valid_mask = jnp.reshape(_mask_to_bool(mask, spatial_shape), (-1,))
-        total_points = valid_mask.shape[0]
-        valid_count = jnp.sum(valid_mask.astype(jnp.int32))
-        sample_count = jnp.maximum(
-            jnp.asarray(self.min_samples, dtype=jnp.int32),
-            jnp.floor(valid_count.astype(jnp.float32) * self.sample_ratio).astype(jnp.int32),
-        )
-        sample_count = jnp.minimum(sample_count, valid_count)
-
-        perm = jax.random.permutation(rng_key, total_points)
-        valid_perm = valid_mask[perm]  # disorder the valid mask according to the permutation -> make the sampling random
-        # make sure the number of valid sampled points does not exceed the desired sample count
-        sampled_perm = valid_perm & (jnp.cumsum(valid_perm.astype(jnp.int32)) <= sample_count)
-        return jnp.zeros_like(valid_mask).at[perm].set(sampled_perm)  # map the sampled permutation back to the original order
+        return _build_sample_mask(mask, rng_key, spatial_shape, self.sample_ratio, self.min_samples)
 
     def __call__(self, spectra, environdata=None, metadata=None, mask=None, *, rng_key=None):
         spectra = _as_array(spectra)
@@ -473,7 +546,7 @@ class SamplingUNetParameterization(UNetParameterization):
 
 
 def convert_torch_parameterization_to_jax(torch_module, jax_module):
-    if isinstance(jax_module, MLPParameterization):
+    if isinstance(jax_module, (MLPParameterization, SamplingMLPParameterization)):
         state_dict = torch_module.state_dict()
         _load_linear("mlp.0", state_dict, jax_module.mlp.linear0)
         _load_layernorm("mlp.1", state_dict, jax_module.mlp.norm0)
@@ -494,6 +567,7 @@ def convert_torch_parameterization_to_jax(torch_module, jax_module):
 __all__ = [
     "BaseParameterization",
     "MLPParameterization",
+    "SamplingMLPParameterization",
     "SamplingUNetParameterization",
     "UNetParameterization",
     "convert_torch_parameterization_to_jax",
