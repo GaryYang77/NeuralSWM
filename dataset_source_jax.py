@@ -17,6 +17,20 @@ def _to_bool_array(value):
     return np.asarray(value, dtype=bool)
 
 
+def _convert_longitude_values(values, target_is_360):
+    if target_is_360:
+        return np.mod(values, 360.0)
+    return ((values + 180.0) % 360.0) - 180.0
+
+
+def _convert_dataset_longitude(dataset, target_is_360):
+    lon_key = 'lon' if 'lon' in dataset.coords else 'longitude' if 'longitude' in dataset.coords else None
+    if lon_key is None:
+        raise KeyError("Dataset missing longitude coordinate")
+    new_lon = _convert_longitude_values(dataset[lon_key].values, target_is_360)
+    return dataset.assign_coords({lon_key: new_lon}).sortby(lon_key)
+
+
 class WaveSequenceDataset:
     def __init__(self, 
                  spectrum_root_dir,
@@ -47,10 +61,6 @@ class WaveSequenceDataset:
         self.ds_wind = None
         self.sparse_mask_ds = None
 
-        # Open forcing datasets lazily so each spawned worker gets fresh handles.
-        self.ds_wave = xr.open_dataset(self.wave_nc_path)
-        self.ds_wind = xr.open_dataset(self.wind_nc_path)
-        
         # Build a spectrum file index that supports both GRIB and hourly NC layouts.
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
 
@@ -64,27 +74,20 @@ class WaveSequenceDataset:
         # Pre-compute spatial overlap and selection slices once per dataset instance.
         self._align_spatial_grids()
 
-        # Open the optional sparse-mask dataset only when requested.
-        if self.sparse_mask_path:
-            self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
-            print(f"Dataset: Using sparse mask from {self.sparse_mask_path}")
-
     def __getstate__(self):
-        return {
-            'spectrum_root_dir': self.spectrum_root_dir,
-            'wave_nc_path': self.wave_nc_path,
-            'wind_nc_path': self.wind_nc_path,
-            'indices': self.indices,
-            'time_index': self.time_index,
-            'lead_time': self.lead_time,
-            'rescale_forcings': self.rescale_forcings,
-            'norm_stats_path': self.norm_stats_path,
-            'sparse_mask_path': self.sparse_mask_path,
-        }
+        state = dict(self.__dict__)
+        state['ds_wave'] = None
+        state['ds_wind'] = None
+        state['sparse_mask_ds'] = None
+        return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._initialize_runtime_state()
+        self.ds_wave = None
+        self.ds_wind = None
+        self.sparse_mask_ds = None
+        if 'spec_mode' not in state or 's_lon_slice' not in state:
+            self._initialize_runtime_state()
 
     def _detect_and_build_spec_map(self):
         """Detect the spectrum storage layout and build a lightweight file index."""
@@ -153,9 +156,12 @@ class WaveSequenceDataset:
         """Compute the shared spatial window and slices for spectra and forcings."""
         print("Dataset: Aligning spatial grids (ERA5 Raw vs GRIB)...")
 
-        # ERA5 wave grid is the 0.5-degree reference grid.
-        raw_lat = self.ds_wave['latitude'].values
-        raw_lon = self.ds_wave['longitude'].values
+        with xr.open_dataset(self.wave_nc_path) as ds_wave, xr.open_dataset(self.wind_nc_path) as ds_wind:
+            # ERA5 wave grid is the 0.5-degree reference grid.
+            raw_lat = ds_wave['latitude'].values
+            raw_lon = ds_wave['longitude'].values
+            wind_lon = ds_wind['longitude'].values
+            wind_lat = ds_wind['latitude'].values
         
         # Probe a single spectrum file to recover the spectral grid.
         if self.spec_mode == 'grib':
@@ -207,28 +213,15 @@ class WaveSequenceDataset:
         
         target_is_360 = np.nanmax(spec_lon_vals) > 180.0
         forc_is_360 = np.nanmax(forc_lon_vals) > 180.0
+        self._convert_forcing_longitudes = forc_is_360 != target_is_360
+        self._forcing_target_is_360 = target_is_360
         
-        if forc_is_360 != target_is_360:
+        if self._convert_forcing_longitudes:
             print(f"  - Logic Mismatch detected: Spec(>180? {target_is_360}) vs Forcing(>180? {forc_is_360})")
             print("  - Converting Forcings Longitude to match Spectrum...")
-            
-            def convert_and_sort(ds):
-                lon_key = 'lon' if 'lon' in ds.coords else 'longitude' if 'longitude' in ds.coords else None
-                if lon_key is None:
-                    raise KeyError("Dataset missing longitude coordinate")
-                if target_is_360:
-                    new_lon = np.mod(ds[lon_key], 360.0)
-                else:
-                    new_lon = ((ds[lon_key] + 180.0) % 360.0) - 180.0
-                return ds.assign_coords({lon_key: new_lon}).sortby(lon_key)
 
-            # 对 Wave 和 Wind 同时应用转换
-            self.ds_wave = convert_and_sort(self.ds_wave)
-            self.ds_wind = convert_and_sort(self.ds_wind)
-            
-            # 更新 raw_lon 用于后续计算
-            lon_key_wave = 'lon' if 'lon' in self.ds_wave.coords else 'longitude'
-            raw_lon = self.ds_wave[lon_key_wave].values
+            raw_lon = _convert_longitude_values(raw_lon, target_is_360)
+            wind_lon = _convert_longitude_values(wind_lon, target_is_360)
             print("  - Conversion complete.")
         else:
             print("  - Longitude conventions match.")
@@ -267,8 +260,21 @@ class WaveSequenceDataset:
         self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
         
         # Wind uses the 0.25-degree grid, so we keep a dedicated slice.
-        self.u_lon_slice = self._make_slice(self.ds_wind['longitude'].values, lon_min, lon_max)
-        self.u_lat_slice = self._make_slice(self.ds_wind['latitude'].values, lat_min, lat_max)
+        self.u_lon_slice = self._make_slice(wind_lon, lon_min, lon_max)
+        self.u_lat_slice = self._make_slice(wind_lat, lat_min, lat_max)
+
+    def _ensure_runtime_state(self):
+        if self.ds_wave is None:
+            self.ds_wave = xr.open_dataset(self.wave_nc_path)
+            if getattr(self, '_convert_forcing_longitudes', False):
+                self.ds_wave = _convert_dataset_longitude(self.ds_wave, self._forcing_target_is_360)
+        if self.ds_wind is None:
+            self.ds_wind = xr.open_dataset(self.wind_nc_path)
+            if getattr(self, '_convert_forcing_longitudes', False):
+                self.ds_wind = _convert_dataset_longitude(self.ds_wind, self._forcing_target_is_360)
+        if self.sparse_mask_path and self.sparse_mask_ds is None:
+            self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
+            print(f"Dataset: Using sparse mask from {self.sparse_mask_path}")
 
     def _make_slice(self, coords, vmin, vmax):
         if coords.size >= 2 and coords[1] < coords[0]: # Descending
@@ -310,6 +316,7 @@ class WaveSequenceDataset:
         return (data - stats['norm_mean']) / (stats['norm_std'] + 1e-6)
 
     def __getitem__(self, idx):
+        self._ensure_runtime_state()
         global_idx = self.indices[idx]
         
         # Load the input spectrum and future target spectra for this sample.
@@ -461,17 +468,12 @@ class WaveSequenceDataset:
             self.ds_wind = None
 
     def clone_for_worker(self, worker_id=0):
-        return type(self)(
-            spectrum_root_dir=self.spectrum_root_dir,
-            wave_nc_path=self.wave_nc_path,
-            wind_nc_path=self.wind_nc_path,
-            indices=self.indices,
-            time_index=self.time_index,
-            lead_time=self.lead_time,
-            rescale_forcings=self.rescale_forcings,
-            norm_stats_path=self.norm_stats_path,
-            sparse_mask_path=self.sparse_mask_path,
-        )
+        clone = type(self).__new__(type(self))
+        clone.__dict__.update(self.__getstate__())
+        clone.ds_wave = None
+        clone.ds_wind = None
+        clone.sparse_mask_ds = None
+        return clone
 
     def max_process_workers(self):
         return None
@@ -508,10 +510,6 @@ class WaveInferDataset:
         self.ds_wind = None
         self.sparse_mask_ds = None
 
-        # Open forcing datasets lazily so each spawned worker gets fresh handles.
-        self.ds_wave = xr.open_dataset(self.wave_nc_path)
-        self.ds_wind = xr.open_dataset(self.wind_nc_path)
-
         # Build a spectrum file index that supports both GRIB and hourly NC layouts.
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
 
@@ -524,26 +522,20 @@ class WaveInferDataset:
         # Pre-compute spatial overlap and selection slices once per dataset instance.
         self._align_spatial_grids()
 
-        # Open the optional sparse-mask dataset only when requested.
-        if self.sparse_mask_path:
-            self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
-
     def __getstate__(self):
-        return {
-            'spectrum_root_dir': self.spectrum_root_dir,
-            'wave_nc_path': self.wave_nc_path,
-            'wind_nc_path': self.wind_nc_path,
-            'indices': self.indices,
-            'time_index': self.time_index,
-            'lead_time': self.lead_time,
-            'rescale_forcings': self.rescale_forcings,
-            'norm_stats_path': self.norm_stats_path,
-            'sparse_mask_path': self.sparse_mask_path,
-        }
+        state = dict(self.__dict__)
+        state['ds_wave'] = None
+        state['ds_wind'] = None
+        state['sparse_mask_ds'] = None
+        return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._initialize_runtime_state()
+        self.ds_wave = None
+        self.ds_wind = None
+        self.sparse_mask_ds = None
+        if 'spec_mode' not in state or 's_lon_slice' not in state:
+            self._initialize_runtime_state()
 
     def _detect_and_build_spec_map(self):
         root = self.spectrum_root_dir
@@ -603,8 +595,11 @@ class WaveInferDataset:
         return 'grib', dir_map, []
 
     def _align_spatial_grids(self):
-        raw_lat = self.ds_wave['latitude'].values
-        raw_lon = self.ds_wave['longitude'].values
+        with xr.open_dataset(self.wave_nc_path) as ds_wave, xr.open_dataset(self.wind_nc_path) as ds_wind:
+            raw_lat = ds_wave['latitude'].values
+            raw_lon = ds_wave['longitude'].values
+            wind_lon = ds_wind['longitude'].values
+            wind_lat = ds_wind['latitude'].values
 
         # Probe one sample to get spectrum lon/lat
         if self.spec_mode == 'grib':
@@ -656,6 +651,12 @@ class WaveInferDataset:
         forc_lon_vals = raw_lon
         target_is_360 = np.nanmax(spec_lon_vals) > 180.0
         forc_is_360 = np.nanmax(forc_lon_vals) > 180.0
+        self._convert_forcing_longitudes = forc_is_360 != target_is_360
+        self._forcing_target_is_360 = target_is_360
+
+        if self._convert_forcing_longitudes:
+            raw_lon = _convert_longitude_values(raw_lon, target_is_360)
+            wind_lon = _convert_longitude_values(wind_lon, target_is_360)
 
         lon_min = max(np.nanmin(raw_lon), np.nanmin(s_lon))
         lon_max = min(np.nanmax(raw_lon), np.nanmax(s_lon))
@@ -668,8 +669,20 @@ class WaveInferDataset:
         self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
         self.w_lon_slice = self._make_slice(raw_lon, lon_min, lon_max)
         self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
-        self.u_lon_slice = self._make_slice(self.ds_wind['longitude'].values, lon_min, lon_max)
-        self.u_lat_slice = self._make_slice(self.ds_wind['latitude'].values, lat_min, lat_max)
+        self.u_lon_slice = self._make_slice(wind_lon, lon_min, lon_max)
+        self.u_lat_slice = self._make_slice(wind_lat, lat_min, lat_max)
+
+    def _ensure_runtime_state(self):
+        if self.ds_wave is None:
+            self.ds_wave = xr.open_dataset(self.wave_nc_path)
+            if getattr(self, '_convert_forcing_longitudes', False):
+                self.ds_wave = _convert_dataset_longitude(self.ds_wave, self._forcing_target_is_360)
+        if self.ds_wind is None:
+            self.ds_wind = xr.open_dataset(self.wind_nc_path)
+            if getattr(self, '_convert_forcing_longitudes', False):
+                self.ds_wind = _convert_dataset_longitude(self.ds_wind, self._forcing_target_is_360)
+        if self.sparse_mask_path and self.sparse_mask_ds is None:
+            self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
 
     def _make_slice(self, coords, vmin, vmax):
         if coords.size >= 2 and coords[1] < coords[0]:
@@ -709,6 +722,7 @@ class WaveInferDataset:
         return (data - stats['norm_mean']) / (stats['norm_std'] + 1e-6)
 
     def __getitem__(self, idx):
+        self._ensure_runtime_state()
         global_idx = self.indices[idx]
 
         # Load the input spectrum and future target spectra for this sample.
@@ -850,17 +864,12 @@ class WaveInferDataset:
             self.ds_wind = None
 
     def clone_for_worker(self, worker_id=0):
-        return type(self)(
-            spectrum_root_dir=self.spectrum_root_dir,
-            wave_nc_path=self.wave_nc_path,
-            wind_nc_path=self.wind_nc_path,
-            indices=self.indices,
-            time_index=self.time_index,
-            lead_time=self.lead_time,
-            rescale_forcings=self.rescale_forcings,
-            norm_stats_path=self.norm_stats_path,
-            sparse_mask_path=self.sparse_mask_path,
-        )
+        clone = type(self).__new__(type(self))
+        clone.__dict__.update(self.__getstate__())
+        clone.ds_wave = None
+        clone.ds_wind = None
+        clone.sparse_mask_ds = None
+        return clone
 
     def max_process_workers(self):
         return None
@@ -981,18 +990,13 @@ class MultiRegionWaveSequenceDataset:
             ds.close()
 
     def clone_for_worker(self, worker_id=0):
-        return type(self)(
-            spectrum_root_dirs=self.spectrum_root_dirs,
-            wave_nc_path=self.wave_nc_path,
-            wind_nc_path=self.wind_nc_path,
-            indices=self.indices,
-            time_index=self.time_index,
-            lead_time=self.lead_time,
-            rescale_forcings=self.rescale_forcings,
-            norm_stats_path=self.norm_stats_path,
-            sparse_mask_path=self.sparse_mask_path,
-            region_order=self.region_order,
-        )
+        clone = type(self).__new__(type(self))
+        clone.__dict__.update(self.__getstate__())
+        clone.datasets = {}
+        clone.region_lon_map = {}
+        clone.region_lat_map = {}
+        clone.samples = []
+        return clone
 
     def max_process_workers(self):
         return None
