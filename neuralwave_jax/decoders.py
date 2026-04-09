@@ -11,7 +11,7 @@ from neuralwave_jax.mappers import BaseSpatialMapper, BaseSpecMapper
 from neuralwave_jax.transforms import BaseDeTransform, BaseEnTransform
 
 
-@gin.register
+@gin.register("JaxBaseDecoder")
 class BaseDecoder(nnx.Module):
     def __init__(
         self,

@@ -7,14 +7,14 @@ import gin
 import jax.numpy as jnp
 
 
-@gin.register
+@gin.register("JaxBaseSpecMapper")
 class BaseSpecMapper:
     def __call__(self, spectra_valid, environdata=None):
         del environdata
         return jnp.asarray(spectra_valid)
 
 
-@gin.register
+@gin.register("JaxBaseSpatialMapper")
 class BaseSpatialMapper:
     def __call__(self, spectra, environdata=None, mask=None):
         del environdata, mask

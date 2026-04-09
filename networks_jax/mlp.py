@@ -8,7 +8,7 @@ import jax.numpy as jnp
 from flax import nnx
 
 
-@gin.configurable
+@gin.configurable("JaxMLP")
 class MLP(nnx.Module):
     """JAX equivalent of networks.mlp_custom.MLP."""
 

@@ -132,7 +132,7 @@ def _batch_to_jax_sample(batch, model):
     return spec_ini, environ, metadata, mask_in
 
 
-@gin.register
+@gin.register("JaxBaseParameterization")
 class BaseParameterization(nnx.Module):
     def __init__(self):
         pass
@@ -163,7 +163,7 @@ class _SourceTermMLP(nnx.Module):
         return self.linear3(x)
 
 
-@gin.register
+@gin.register("JaxMLPParameterization")
 class MLPParameterization(BaseParameterization):
     def __init__(
         self,
@@ -278,7 +278,7 @@ class MLPParameterization(BaseParameterization):
         return min_vals.astype(jnp.float32), scale.astype(jnp.float32), "minmax"
 
 
-@gin.register
+@gin.register("JaxSamplingMLPParameterization")
 class SamplingMLPParameterization(MLPParameterization):
     def __init__(
         self,
@@ -348,7 +348,7 @@ class SamplingMLPParameterization(MLPParameterization):
         return self.spectra_detransform(stot, mask=mask) * 0.001
 
 
-@gin.register
+@gin.register("JaxUNetParameterization")
 class UNetParameterization(BaseParameterization):
     def __init__(
         self,
@@ -474,7 +474,7 @@ class UNetParameterization(BaseParameterization):
         return min_vals.astype(jnp.float32), scale.astype(jnp.float32), self.norm_mode, channels_to_norm
 
 
-@gin.register
+@gin.register("JaxSamplingUNetParameterization")
 class SamplingUNetParameterization(UNetParameterization):
     def __init__(
         self,

@@ -20,7 +20,7 @@ def _normalize_mask(mask):
     return mask
 
 
-@gin.register
+@gin.register("JaxNoEnTransform")
 class NoEnTransform:
     def __call__(self, spectra, mask=None):
         spectra = jnp.asarray(spectra)
@@ -28,7 +28,7 @@ class NoEnTransform:
         return jnp.reshape(spectra, (batch_size, height * width, depth, freq))
 
 
-@gin.register
+@gin.register("JaxNoDeTransform")
 class NoDeTransform:
     def __call__(self, spectra_valid, mask=None):
         if mask is None:
@@ -39,7 +39,7 @@ class NoDeTransform:
         return jnp.reshape(jnp.asarray(spectra_valid), (batch_size, height, width, depth, freq))
 
 
-@gin.register
+@gin.register("JaxBaseEnTransform")
 class BaseEnTransform:
     def __call__(self, spectra, mask=None):
         spectra = jnp.asarray(spectra)
@@ -49,7 +49,7 @@ class BaseEnTransform:
         return spectra * mask[..., None, None]
 
 
-@gin.register
+@gin.register("JaxBaseDeTransform")
 class BaseDeTransform:
     def __call__(self, spectra, mask=None):
         spectra = jnp.asarray(spectra)

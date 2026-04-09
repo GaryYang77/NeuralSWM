@@ -443,7 +443,7 @@ def BaseBathyEmbeddings(spec_shape: tuple[int, int] = (24, 30), scale_factor: fl
     return _factory("BaseBathyEmbeddings", spec_shape=spec_shape, scale_factor=scale_factor)
 
 
-@gin.register
+@gin.register("JaxWindEmbeddings")
 def WindEmbeddings(spec_shape: tuple[int, int] = (24, 30), scale_factor: float = 20.0):
     return _factory("WindEmbeddings", spec_shape=spec_shape, scale_factor=scale_factor)
 
@@ -458,12 +458,12 @@ def SdnEmbeddings(spec_shape: tuple[int, int] = (24, 30), scale_factor: float = 
     return _factory("SdnEmbeddings", spec_shape=spec_shape, scale_factor=scale_factor)
 
 
-@gin.register
+@gin.register("JaxSdnEmbeddings2")
 def SdnEmbeddings2(spec_shape: tuple[int, int] = (24, 30), scale_factor: float = 20.0):
     return _factory("SdnEmbeddings2", spec_shape=spec_shape, scale_factor=scale_factor)
 
 
-@gin.register
+@gin.register("JaxWwInterEmbeddings")
 def WwInterEmbeddings(spec_shape: tuple[int, int] = (24, 30), scale_factor: float = 1.0):
     return _factory("WwInterEmbeddings", spec_shape=spec_shape, scale_factor=scale_factor)
 

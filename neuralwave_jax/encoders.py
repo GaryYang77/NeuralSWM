@@ -38,7 +38,7 @@ def _as_array(value: Any):
     return jnp.asarray(value)
 
 
-@gin.register
+@gin.register("JaxBaseEncoder")
 class BaseEncoder(nnx.Module):
     def __init__(
         self,

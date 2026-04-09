@@ -171,7 +171,7 @@ class OutConv(nnx.Module):
         return self.conv(x)
 
 
-@gin.configurable
+@gin.configurable("JaxUNet")
 class UNet(nnx.Module):
     """JAX equivalent of networks.unet_custom.UNet."""
 

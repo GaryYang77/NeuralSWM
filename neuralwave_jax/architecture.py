@@ -287,7 +287,7 @@ def _load_parameterization_from_state_dict(state_dict: Mapping[str, Any], parame
         return
 
 
-@gin.configurable("NeuralWave")
+@gin.configurable("JaxNeuralWave")
 class ModelArchitecture(nnx.Module):
     def __init__(
         self,
