@@ -81,16 +81,24 @@ def _close_loader_sources(*loaders) -> None:
         if loader is None or not hasattr(loader, "dataset"):
             continue
         dataset = loader.dataset
-        if hasattr(dataset, "ds_wave"):
+        close = getattr(dataset, "close", None)
+        if callable(close):
+            close()
+            continue
+        if getattr(dataset, "ds_wave", None) is not None:
             dataset.ds_wave.close()
-        if hasattr(dataset, "ds_wind"):
+        if getattr(dataset, "ds_wind", None) is not None:
             dataset.ds_wind.close()
 
 
 def _close_provider(provider) -> None:
-    if hasattr(provider, "ds_wave"):
+    close = getattr(provider, "close", None)
+    if callable(close):
+        close()
+        return
+    if getattr(provider, "ds_wave", None) is not None:
         provider.ds_wave.close()
-    if hasattr(provider, "ds_wind"):
+    if getattr(provider, "ds_wind", None) is not None:
         provider.ds_wind.close()
 
 
@@ -261,6 +269,8 @@ def _source_summary_from_loader(loader, model, *, freq: np.ndarray, theta_deg: n
             include_stokes=False,
             export_predictions=False,
             export_labels=False,
+            export_param_outputs=True,
+            export_stability=True,
             transfer_stats=transfer_stats,
         )
         pred_swh.append(result["pred_params"]["swh"])
