@@ -278,6 +278,8 @@ def main():
             include_stokes=include_stokes,
             export_predictions=bool(save_spectra_samples),
             export_labels=bool(save_spectra_samples),
+            export_param_outputs=True,
+            export_stability=True,
             transfer_stats=transfer_stats,
         )
 

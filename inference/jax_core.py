@@ -125,6 +125,70 @@ def device_to_host(value: Any, stats: dict[str, int] | None = None):
     return jax.device_get(value)
 
 
+def _export_result(value: Any, *, export_to_host: bool, stats: dict[str, int] | None = None):
+    if value is None:
+        return None
+    if export_to_host:
+        return device_to_host(value, stats)
+    return None
+
+
+def _stack_step_outputs(step_outputs: list[dict[str, jax.Array]]) -> dict[str, jax.Array] | None:
+    if not step_outputs:
+        return None
+    return jtu.tree_map(lambda *leaves: jnp.stack(leaves, axis=1), *step_outputs)
+
+
+def _rollout_param_outputs_stepwise(
+    model,
+    spec_ini: jax.Array,
+    forcings: jax.Array,
+    bathy: jax.Array,
+    spec_label: jax.Array,
+    mask: jax.Array,
+    *,
+    freq: Any,
+    theta_deg: Any,
+    input_norm: Mapping[str, Any] | None = None,
+    include_stokes: bool = False,
+    export_stability: bool = False,
+) -> tuple[dict[str, jax.Array], dict[str, jax.Array], jax.Array | None]:
+    spectra_next = jnp.squeeze(jnp.nan_to_num(spec_ini), axis=1)
+    pred_param_steps: list[dict[str, jax.Array]] = []
+    label_param_steps: list[dict[str, jax.Array]] = []
+    stability_steps: list[jax.Array] = []
+
+    for step in range(forcings.shape[1]):
+        forcing_step = forcings[:, step]
+        bathy_step = bathy[:, step]
+        target_step = jnp.nan_to_num(spec_label[:, step])
+        spectra_next = infer_single_step_compiled(
+            model,
+            spectra_next,
+            forcing_step,
+            bathy_step,
+            target_step,
+            mask,
+            input_norm=input_norm,
+        )
+
+        pred_params = compute_wave_parameters_jax(spectra_next, freq, theta_deg, theta_in_degrees=True)
+        label_params = compute_wave_parameters_jax(target_step, freq, theta_deg, theta_in_degrees=True)
+        if include_stokes:
+            pred_params.update(compute_stokes_drift_vector_jax(spectra_next, freq, theta_deg, bathy_step, theta_in_degrees=True))
+            label_params.update(compute_stokes_drift_vector_jax(target_step, freq, theta_deg, bathy_step, theta_in_degrees=True))
+
+        pred_param_steps.append(pred_params)
+        label_param_steps.append(label_params)
+        if export_stability:
+            stability_steps.append((~jnp.any(jnp.isnan(spectra_next), axis=tuple(range(1, spectra_next.ndim)))).astype(jnp.uint8))
+
+    pred_params = _stack_step_outputs(pred_param_steps)
+    label_params = _stack_step_outputs(label_param_steps)
+    stability = jnp.stack(stability_steps, axis=1) if stability_steps else None
+    return pred_params, label_params, stability
+
+
 def compute_wave_parameters_jax(
     spectra: Any,
     freq: Any,
@@ -281,10 +345,19 @@ def run_batch_inference(
     include_stokes: bool = False,
     export_predictions: bool = False,
     export_labels: bool = False,
+    export_param_outputs: bool | None = None,
+    export_stability: bool | None = None,
     transfer_stats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     spec_ini, forcings, bathy, spec_label, mask, *_ = batch
     prepared_input_norm = align_to_model_device(_prepare_input_norm(input_norm), model)
+
+    if export_param_outputs is None:
+        export_param_outputs = export_predictions or export_labels
+    if export_stability is None:
+        export_stability = export_predictions or export_labels
+
+    use_stepwise_param_export = export_param_outputs and not export_predictions and not export_labels
 
     spec_ini = align_to_model_device(spec_ini, model)
     forcings = align_to_model_device(forcings, model)
@@ -292,30 +365,54 @@ def run_batch_inference(
     spec_label = align_to_model_device(spec_label, model)
     mask = align_to_model_device(mask, model)
 
-    predictions = rollout_batch(
-        model,
-        spectra_init=spec_ini,
-        forcings=forcings,
-        bathy=bathy,
-        targets=spec_label,
-        mask=mask,
-        input_norm=prepared_input_norm,
-    )
-    labels = jnp.nan_to_num(spec_label)
-    pred_params = compute_wave_parameters_jax(predictions, freq, theta_deg, theta_in_degrees=True)
-    label_params = compute_wave_parameters_jax(labels, freq, theta_deg, theta_in_degrees=True)
-    if include_stokes:
-        depth = bathy[..., 0] if bathy.ndim == 5 else bathy
-        pred_params.update(compute_stokes_drift_vector_jax(predictions, freq, theta_deg, depth, theta_in_degrees=True))
-        label_params.update(compute_stokes_drift_vector_jax(labels, freq, theta_deg, depth, theta_in_degrees=True))
+    predictions = None
+    labels = None
+    pred_params = None
+    label_params = None
+    stability = None
+    if use_stepwise_param_export:
+        pred_params, label_params, stability = _rollout_param_outputs_stepwise(
+            model,
+            spec_ini,
+            forcings,
+            bathy,
+            spec_label,
+            mask,
+            freq=freq,
+            theta_deg=theta_deg,
+            input_norm=prepared_input_norm,
+            include_stokes=include_stokes,
+            export_stability=export_stability,
+        )
+    else:
+        predictions = rollout_batch(
+            model,
+            spectra_init=spec_ini,
+            forcings=forcings,
+            bathy=bathy,
+            targets=spec_label,
+            mask=mask,
+            input_norm=prepared_input_norm,
+        )
+        labels = jnp.nan_to_num(spec_label) if (export_labels or export_param_outputs) else None
+        if export_param_outputs:
+            pred_params = compute_wave_parameters_jax(predictions, freq, theta_deg, theta_in_degrees=True)
+            label_params = compute_wave_parameters_jax(labels, freq, theta_deg, theta_in_degrees=True)
+            if include_stokes:
+                depth = bathy[..., 0] if bathy.ndim == 5 else bathy
+                pred_params.update(compute_stokes_drift_vector_jax(predictions, freq, theta_deg, depth, theta_in_degrees=True))
+                label_params.update(compute_stokes_drift_vector_jax(labels, freq, theta_deg, depth, theta_in_degrees=True))
 
-    nan_present = jnp.any(jnp.isnan(predictions), axis=tuple(range(2, predictions.ndim)))
+        if export_stability:
+            nan_present = jnp.any(jnp.isnan(predictions), axis=tuple(range(2, predictions.ndim)))
+            stability = (~nan_present).astype(jnp.uint8)
+
     result = {
-        "predictions": device_to_host(predictions, transfer_stats) if export_predictions else predictions,
-        "labels": device_to_host(labels, transfer_stats) if export_labels else labels,
-        "pred_params": device_to_host(pred_params, transfer_stats),
-        "label_params": device_to_host(label_params, transfer_stats),
-        "stability": device_to_host((~nan_present).astype(jnp.uint8), transfer_stats),
+        "predictions": _export_result(predictions, export_to_host=export_predictions, stats=transfer_stats),
+        "labels": _export_result(labels, export_to_host=export_labels, stats=transfer_stats),
+        "pred_params": _export_result(pred_params, export_to_host=export_param_outputs, stats=transfer_stats),
+        "label_params": _export_result(label_params, export_to_host=export_param_outputs, stats=transfer_stats),
+        "stability": _export_result(stability, export_to_host=export_stability, stats=transfer_stats),
     }
     return result
 

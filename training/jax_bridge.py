@@ -16,6 +16,20 @@ def _is_torch_tensor_like(value: Any) -> bool:
     return module_name == "torch" or module_name.startswith("torch.")
 
 
+def _torch_device_type(value: Any) -> str | None:
+    device = getattr(value, "device", None)
+    return getattr(device, "type", None)
+
+
+def _target_jax_device():
+    backend = jax.default_backend()
+    if backend == "gpu":
+        return jax.devices("gpu")[0]
+    if backend == "tpu":
+        return jax.devices("tpu")[0]
+    return jax.devices("cpu")[0]
+
+
 def contains_torch_tensors(value: Any) -> bool:
     if _is_torch_tensor_like(value):
         return True
@@ -43,10 +57,10 @@ def stage_value(value: Any, *, allow_torch: bool = True):
     if isinstance(value, np.ndarray):
         if value.dtype.kind not in "biufc":
             return value
-        return jax.device_put(value)
+        return jax.device_put(value, _target_jax_device())
 
     if isinstance(value, np.generic):
-        return jax.device_put(np.asarray(value))
+        return jax.device_put(np.asarray(value), _target_jax_device())
 
     if isinstance(value, Mapping):
         return {key: stage_value(item, allow_torch=allow_torch) for key, item in value.items()}
@@ -66,7 +80,12 @@ def stage_value(value: Any, *, allow_torch: bool = True):
     if hasattr(value, "is_contiguous") and callable(value.is_contiguous) and not value.is_contiguous():
         value = value.contiguous()
 
-    if hasattr(value, "__dlpack__") and hasattr(value, "__dlpack_device__"):
+    # Torch CPU tensors should follow the normal device_put path so they land on
+    # the active JAX device instead of staying committed on CPU via DLPack.
+    if _is_torch_tensor_like(value) and _torch_device_type(value) == "cpu":
+        value = value.cpu().numpy()
+
+    if not isinstance(value, np.ndarray) and hasattr(value, "__dlpack__") and hasattr(value, "__dlpack_device__"):
         try:
             return jax.dlpack.from_dlpack(value)
         except (TypeError, ValueError, RuntimeError, BufferError):
@@ -78,7 +97,7 @@ def stage_value(value: Any, *, allow_torch: bool = True):
     if isinstance(value, np.ndarray) and value.dtype.kind not in "biufc":
         return value
 
-    return jax.device_put(value)
+    return jax.device_put(value, _target_jax_device())
 
 
 def stage_batch(batch: Any, *, allow_torch: bool = True):
