@@ -251,6 +251,11 @@ def write_hour_nc(ds_hour, out_path, overwrite=False):
     for c in ds_hour.coords:
         if c in ("time", "reftime"):
             encoding[c] = {"zlib": False}
+    # Remove cfgrib-inherited 'dtype' attr from 'step' to avoid xarray CF decode
+    # errors on newer xarray versions (2025+) that reject this conflicting field.
+    if "step" in ds_hour.coords and "dtype" in ds_hour["step"].attrs:
+        ds_hour = ds_hour.copy()
+        ds_hour["step"].attrs.pop("dtype", None)
     ds_hour.to_netcdf(out_path, format="NETCDF4", encoding=encoding)
 
 

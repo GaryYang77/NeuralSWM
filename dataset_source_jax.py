@@ -196,7 +196,7 @@ class WaveSequenceDataset:
                     break
             if not sample_file:
                 raise FileNotFoundError("No NC spectrum files found.")
-            with xr.open_dataset(sample_file) as ds_spec:
+            with xr.open_dataset(sample_file, decode_timedelta=False) as ds_spec:
                 if 'longitude' in ds_spec.coords: ds_spec = ds_spec.rename({'longitude': 'lon'})
                 if 'latitude' in ds_spec.coords: ds_spec = ds_spec.rename({'latitude': 'lat'})
                 s_lon = ds_spec['lon'].values
@@ -336,7 +336,7 @@ class WaveSequenceDataset:
                             slice_data = ds_crop.sel(time=ts, method='nearest')
                             frame_val = 10 ** slice_data['d2fd'].values
                     else:
-                        with xr.open_dataset(path) as ds:
+                        with xr.open_dataset(path, decode_timedelta=False) as ds:
                             if 'longitude' in ds.coords: ds = ds.rename({'longitude': 'lon'})
                             if 'latitude' in ds.coords: ds = ds.rename({'latitude': 'lat'})
                             ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
@@ -634,7 +634,7 @@ class WaveInferDataset:
                     break
             if not sample_file:
                 raise FileNotFoundError("No NC spectrum files found.")
-            with xr.open_dataset(sample_file) as ds_spec:
+            with xr.open_dataset(sample_file, decode_timedelta=False) as ds_spec:
                 if 'longitude' in ds_spec.coords:
                     ds_spec = ds_spec.rename({'longitude': 'lon'})
                 if 'latitude' in ds_spec.coords:
@@ -743,7 +743,7 @@ class WaveInferDataset:
                             slice_data = ds_crop.sel(time=ts, method='nearest')
                             frame_val = 10 ** slice_data['d2fd'].values
                     else:
-                        with xr.open_dataset(path) as ds:
+                        with xr.open_dataset(path, decode_timedelta=False) as ds:
                             if 'longitude' in ds.coords:
                                 ds = ds.rename({'longitude': 'lon'})
                             if 'latitude' in ds.coords:
@@ -1128,7 +1128,7 @@ class StepWiseDataProvider:
                     break
             if not sample_file:
                 raise FileNotFoundError("No NC spectrum files found.")
-            with xr.open_dataset(sample_file) as ds_spec:
+            with xr.open_dataset(sample_file, decode_timedelta=False) as ds_spec:
                 if 'longitude' in ds_spec.coords:
                     ds_spec = ds_spec.rename({'longitude': 'lon'})
                 if 'latitude' in ds_spec.coords:
@@ -1224,7 +1224,7 @@ class StepWiseDataProvider:
                         slice_data = ds_crop.sel(time=timestamp, method='nearest')
                         frame_val = 10 ** slice_data['d2fd'].values
                 else:
-                    with xr.open_dataset(path) as ds:
+                    with xr.open_dataset(path, decode_timedelta=False) as ds:
                         if 'longitude' in ds.coords:
                             ds = ds.rename({'longitude': 'lon'})
                         if 'latitude' in ds.coords:
