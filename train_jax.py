@@ -92,6 +92,8 @@ def _parse_args():
     parser.add_argument("--checkpoint-dir", type=str, default=None, help="Resume from an existing JAX checkpoint directory")
     parser.add_argument("--spec-norm-path", type=str, default=None, help="Path to per-frequency spectrum normalization NetCDF (freq_mean/freq_std) applied during training loss")
     parser.add_argument("--input-norm-path", type=str, default=None, help="Path to parameterization input normalization stats JSON")
+    parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed training (e.g. '4' or '2,2')")
+    parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
     return parser.parse_args()
 
 
@@ -193,29 +195,68 @@ def main():
         steps_per_epoch=len(train_loader),
     )
 
+    # ---- Distributed vs single-device ----
+    is_distributed = args.mesh_shape.strip() != "1"
+
     if args.checkpoint_dir:
-        restore_checkpoint(model, optimizer, args.checkpoint_dir)
-        logger.info(f"Restored checkpoint from {args.checkpoint_dir}")
+        if not is_distributed:
+            restore_checkpoint(model, optimizer, args.checkpoint_dir)
+            logger.info(f"Restored checkpoint from {args.checkpoint_dir}")
 
     logger.info(describe_jax_runtime(model))
 
-    best_checkpoint_dir = Path(args.save_dir) / "best_checkpoint"
-    history = train_model(
-        train_batches=train_loader,
-        val_batches=val_loader,
-        model=model,
-        optimizer=optimizer,
-        schedule=schedule,
-        epochs=args.epochs,
-        patience=args.patience,
-        checkpoint_dir=best_checkpoint_dir,
-        input_norm=input_norm,
-        spec_norm=spec_norm,
-        eval_spec_norm=None,
-    )
+    if is_distributed:
+        from training.distributed_training import distributed_train_model
+        from utils.distributed import replicate_model, setup_distributed
+        from utils.distributed_checkpoint import (
+            restore_distributed_checkpoint,
+            save_distributed_checkpoint,
+        )
 
-    last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
-    save_checkpoint(model, optimizer, last_checkpoint_dir)
+        mesh, shardings = setup_distributed(args.mesh_shape, args.mesh_axes)
+        batch_shardings = shardings["batch"]
+
+        if args.checkpoint_dir:
+            restore_distributed_checkpoint(model, optimizer, args.checkpoint_dir, mesh)
+            logger.info(f"Restored distributed checkpoint from {args.checkpoint_dir}")
+        else:
+            replicate_model(model, mesh)
+
+        best_checkpoint_dir = Path(args.save_dir) / "best_checkpoint"
+        history = distributed_train_model(
+            mesh=mesh,
+            batch_shardings=batch_shardings,
+            train_batches=train_loader,
+            val_batches=val_loader,
+            model=model,
+            optimizer=optimizer,
+            schedule=schedule,
+            epochs=args.epochs,
+            patience=args.patience,
+            checkpoint_dir=best_checkpoint_dir,
+            input_norm=input_norm,
+            spec_norm=spec_norm,
+            eval_spec_norm=None,
+        )
+        last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
+        save_distributed_checkpoint(model, optimizer, last_checkpoint_dir, mesh)
+    else:
+        best_checkpoint_dir = Path(args.save_dir) / "best_checkpoint"
+        history = train_model(
+            train_batches=train_loader,
+            val_batches=val_loader,
+            model=model,
+            optimizer=optimizer,
+            schedule=schedule,
+            epochs=args.epochs,
+            patience=args.patience,
+            checkpoint_dir=best_checkpoint_dir,
+            input_norm=input_norm,
+            spec_norm=spec_norm,
+            eval_spec_norm=None,
+        )
+        last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
+        save_checkpoint(model, optimizer, last_checkpoint_dir)
 
     history_path = Path(args.save_dir) / "training_history.json"
     with history_path.open("w", encoding="utf-8") as file:

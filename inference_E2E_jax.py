@@ -15,7 +15,7 @@ import xarray as xr
 from tqdm import tqdm
 
 from dataset_source_jax import StepWiseDataProvider
-from inference import align_to_model_device, compute_stokes_drift_vector_jax, compute_wave_parameters_jax, create_inference_model, device_to_host, infer_single_step_compiled
+from inference import align_to_model_device, compute_stokes_drift_vector_jax, compute_wave_parameters_jax, create_inference_model, device_to_host, infer_single_step_compiled, place_step_data
 from utils.jax_runtime import describe_jax_runtime
 from utils.logger import create_logger
 
@@ -162,6 +162,8 @@ def _parse_args():
     parser.add_argument("--save-as", choices=["nc", "npz"], default="npz")
     parser.add_argument("--input-norm-path", type=str, default=None)
     parser.add_argument("--output-params", type=str, default="swh,mwd,mwp")
+    parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed E2E inference (e.g. '4' or '2,2')")
+    parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
     return parser.parse_args()
 
 
@@ -196,13 +198,28 @@ def main():
     resolved_output = _resolve_output_params(_parse_output_params(args.output_params))
     include_stokes = resolved_output is None or "stokes_u" in resolved_output or "stokes_v" in resolved_output
 
+    # ---- Distributed setup ----
+    is_distributed = args.mesh_shape.strip() != "1"
+    step_sh = {}  # step-level shardings (empty → single-device)
+    if is_distributed:
+        from utils.distributed import build_step_shardings, replicate_model, setup_distributed
+        mesh, _shardings = setup_distributed(args.mesh_shape, args.mesh_axes)
+        step_sh = build_step_shardings(mesh)
+        replicate_model(model, mesh)
+
+    # Sharding helpers (None → single-device path via align_to_model_device)
+    spec_sharding = step_sh.get("spectra")
+    forcing_sharding = step_sh.get("forcing")
+    bathy_sharding = step_sh.get("bathy")
+    mask_sharding = step_sh.get("mask")
+
     if args.checkpoint_ini_state:
         spec_next, effective_start = _load_checkpoint_spectrum(args.checkpoint_ini_state)
     else:
         effective_start = pd.Timestamp(args.start_date)
-        spec_next = align_to_model_device(provider.load_initial_spectrum(effective_start), model)
+        spec_next = place_step_data(provider.load_initial_spectrum(effective_start), model, sharding=spec_sharding)
 
-    input_norm = align_to_model_device(input_norm, model)
+    input_norm = place_step_data(input_norm, model, sharding=None)  # always replicated
 
     target_times = pd.date_range(start=effective_start, end=args.end_date, freq="H")[1:]
     checkpoint_times = set()
@@ -214,10 +231,10 @@ def main():
     pbar = tqdm(target_times, desc="JAX E2E Inference", unit="step")
     for step_idx, current_time in enumerate(pbar):
         step_data = provider.load_step_data(current_time)
-        forcing_step = align_to_model_device(step_data["forcings"], model)[:, 0]
-        bathy_step = align_to_model_device(step_data["bathy"], model)[:, 0]
-        target_step = align_to_model_device(step_data["spec_label"], model)[:, 0]
-        mask = align_to_model_device(step_data["mask"], model)
+        forcing_step = place_step_data(step_data["forcings"][:, 0], model, sharding=forcing_sharding)
+        bathy_step = place_step_data(step_data["bathy"][:, 0], model, sharding=bathy_sharding)
+        target_step = place_step_data(step_data["spec_label"][:, 0], model, sharding=spec_sharding)
+        mask = place_step_data(step_data["mask"], model, sharding=mask_sharding)
         spec_next = infer_single_step_compiled(
             model,
             spec_next,

@@ -348,9 +348,10 @@ def run_batch_inference(
     export_param_outputs: bool | None = None,
     export_stability: bool | None = None,
     transfer_stats: dict[str, int] | None = None,
+    batch_shardings: list[Any] | None = None,
 ) -> dict[str, Any]:
     spec_ini, forcings, bathy, spec_label, mask, *_ = batch
-    prepared_input_norm = align_to_model_device(_prepare_input_norm(input_norm), model)
+    prepared_input_norm = _prepare_input_norm(input_norm)
 
     if export_param_outputs is None:
         export_param_outputs = export_predictions or export_labels
@@ -359,11 +360,21 @@ def run_batch_inference(
 
     use_stepwise_param_export = export_param_outputs and not export_predictions and not export_labels
 
-    spec_ini = align_to_model_device(spec_ini, model)
-    forcings = align_to_model_device(forcings, model)
-    bathy = align_to_model_device(bathy, model)
-    spec_label = align_to_model_device(spec_label, model)
-    mask = align_to_model_device(mask, model)
+    if batch_shardings is not None:
+        # Distributed path: stage → shard across mesh
+        from training.jax_bridge import stage_batch
+        from utils.distributed import shard_batch
+        staged = stage_batch((spec_ini, forcings, bathy, spec_label, mask), allow_torch=False)
+        spec_ini, forcings, bathy, spec_label, mask = shard_batch(staged, batch_shardings)
+        prepared_input_norm = stage_value(prepared_input_norm)
+    else:
+        # Single-device path
+        prepared_input_norm = align_to_model_device(prepared_input_norm, model)
+        spec_ini = align_to_model_device(spec_ini, model)
+        forcings = align_to_model_device(forcings, model)
+        bathy = align_to_model_device(bathy, model)
+        spec_label = align_to_model_device(spec_label, model)
+        mask = align_to_model_device(mask, model)
 
     predictions = None
     labels = None
@@ -440,6 +451,28 @@ def create_inference_model(
     return model
 
 
+def place_step_data(data: Any, model: Any, *, sharding: Any = None) -> Any:
+    """Place step data on device: single-device or sharded.
+
+    Parameters
+    ----------
+    data : Any
+        Raw data (numpy, torch tensor, or JAX array).
+    model : Any
+        NNX model (used for single-device target resolution).
+    sharding : NamedSharding, optional
+        If provided, data is placed with this sharding (distributed path).
+        If ``None``, falls back to ``align_to_model_device`` (single-device).
+    """
+    if sharding is not None:
+        arr = stage_value(data)
+        return jtu.tree_map(
+            lambda leaf: jax.device_put(leaf, sharding) if isinstance(leaf, jax.Array) else leaf,
+            arr,
+        )
+    return align_to_model_device(data, model)
+
+
 __all__ = [
     "align_to_model_device",
     "compute_stokes_drift_vector_jax",
@@ -448,6 +481,7 @@ __all__ = [
     "device_to_host",
     "infer_single_step",
     "infer_single_step_compiled",
+    "place_step_data",
     "rollout_batch",
     "run_batch_inference",
 ]

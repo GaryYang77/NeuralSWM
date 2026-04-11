@@ -1,0 +1,128 @@
+#!/bin/bash
+
+# NeuralWave JAX Distributed End-to-End (E2E) Streaming Inference Script
+# Usage: bash scripts/run_infer_e2e_jax_dist.sh [options]
+#
+# This script calls inference_E2E_jax.py with --mesh-shape to enable
+# SPMD distributed inference across multiple devices.
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+cd "$REPO_DIR"
+
+SPECTRUM_DIR="../WaveDataProcess/data/Global_clipped2/wave_spectrum_nc_2023"
+WAVE_NC="../WaveDataProcess/data/ERA5_2023_wave_global.nc"
+WIND_NC="../WaveDataProcess/data/ERA5_2023_wind_global.nc"
+START_DATE='2023-01-01 00:00:00'
+END_DATE='2023-01-31 23:00:00'
+
+CHECKPOINT_DIR="../saved_models_jax/case_c9_allRegions/best_checkpoint"
+CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend"
+CONFIG_DIR=""
+RESULTS_DIR="../infer_results_jax/model_mlpParam_c5_e2e_global_dist"
+
+CHECKPOINT_TIME="2023-01-31 00:00:00"
+CHECKPOINT_INI_STATE=""
+IWP_SAVE_INTERVAL=1
+SAVE_IWP_LABEL=true
+OUTPUT_PARAMS=""
+SAVE_AS="npz"
+INPUT_NORM_PATH=""
+PYTHON_BIN="${PYTHON_BIN:-python}"
+
+# Distributed-specific defaults
+MESH_SHAPE="${MESH_SHAPE:-1,2,2}"
+MESH_AXES=""
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --spectrum-dir)         SPECTRUM_DIR="$2"; shift 2 ;;
+    --wave-nc)              WAVE_NC="$2"; shift 2 ;;
+    --wind-nc)              WIND_NC="$2"; shift 2 ;;
+    --start-date)           START_DATE="$2"; shift 2 ;;
+    --end-date)             END_DATE="$2"; shift 2 ;;
+    --checkpoint-dir)       CHECKPOINT_DIR="$2"; shift 2 ;;
+    --config-name)          CONFIG_NAME="$2"; shift 2 ;;
+    --config-dir)           CONFIG_DIR="$2"; shift 2 ;;
+    --results-dir)          RESULTS_DIR="$2"; shift 2 ;;
+    --checkpoint-time)      CHECKPOINT_TIME="$2"; shift 2 ;;
+    --checkpoint-ini-state) CHECKPOINT_INI_STATE="$2"; shift 2 ;;
+    --iwp-save-interval)    IWP_SAVE_INTERVAL="$2"; shift 2 ;;
+    --save-iwp-label)       SAVE_IWP_LABEL=true; shift ;;
+    --output-params)        OUTPUT_PARAMS="$2"; shift 2 ;;
+    --save-as)              SAVE_AS="$2"; shift 2 ;;
+    --input-norm-path)      INPUT_NORM_PATH="$2"; shift 2 ;;
+    --mesh-shape)           MESH_SHAPE="$2"; shift 2 ;;
+    --mesh-axes)            MESH_AXES="$2"; shift 2 ;;
+    --python-bin)           PYTHON_BIN="$2"; shift 2 ;;
+    -h|--help)
+      echo "NeuralWave JAX Distributed E2E Streaming Inference"
+      echo "Usage: $0 [options]"
+      echo ""
+      echo "Options:"
+      echo "  --spectrum-dir PATH          Directory of spectrum files"
+      echo "  --wave-nc PATH               Path to ERA5 wave NetCDF"
+      echo "  --wind-nc PATH               Path to ERA5 wind NetCDF"
+      echo "  --start-date DATETIME        Start datetime"
+      echo "  --end-date DATETIME          End datetime"
+      echo "  --config-name NAME           JAX gin config name"
+      echo "  --checkpoint-dir PATH        JAX checkpoint directory"
+      echo "  --results-dir PATH           Output directory"
+      echo "  --checkpoint-time LIST       Comma-separated checkpoint timestamps"
+      echo "  --checkpoint-ini-state PATH  Resume spectrum checkpoint"
+      echo "  --iwp-save-interval N        Save IWP every N steps"
+      echo "  --save-iwp-label             Also save label IWP"
+      echo "  --output-params PARAMS       e.g. 'swh,mwd,mwp,stokes'"
+      echo "  --save-as FORMAT             'nc' or 'npz'"
+      echo "  --input-norm-path PATH       Input normalization stats JSON"
+      echo "  --mesh-shape SHAPE           Device mesh shape (default: 4)"
+      echo "  --mesh-axes NAMES            Comma-separated axis names"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1"; exit 1 ;;
+  esac
+done
+
+if [[ -z "$SPECTRUM_DIR" || -z "$WAVE_NC" || -z "$WIND_NC" || -z "$START_DATE" || -z "$END_DATE" || -z "$CONFIG_NAME" || -z "$CHECKPOINT_DIR" || -z "$RESULTS_DIR" ]]; then
+  echo "Error: missing required arguments"; echo "Use --help"; exit 1
+fi
+
+CMD="\"$PYTHON_BIN\" inference_E2E_jax.py"
+CMD="$CMD --spectrum-dir \"$SPECTRUM_DIR\""
+CMD="$CMD --wave-nc \"$WAVE_NC\""
+CMD="$CMD --wind-nc \"$WIND_NC\""
+CMD="$CMD --start-date \"$START_DATE\""
+CMD="$CMD --end-date \"$END_DATE\""
+CMD="$CMD --config-name \"$CONFIG_NAME\""
+CMD="$CMD --checkpoint-dir \"$CHECKPOINT_DIR\""
+CMD="$CMD --results-dir \"$RESULTS_DIR\""
+CMD="$CMD --iwp-save-interval $IWP_SAVE_INTERVAL"
+CMD="$CMD --save-as $SAVE_AS"
+CMD="$CMD --mesh-shape \"$MESH_SHAPE\""
+
+if [[ -n "$CONFIG_DIR" ]]; then CMD="$CMD --config-dir \"$CONFIG_DIR\""; fi
+if [[ -n "$CHECKPOINT_TIME" ]]; then CMD="$CMD --checkpoint-time \"$CHECKPOINT_TIME\""; fi
+if [[ -n "$CHECKPOINT_INI_STATE" ]]; then CMD="$CMD --checkpoint-ini-state \"$CHECKPOINT_INI_STATE\""; fi
+if [[ "$SAVE_IWP_LABEL" == true ]]; then CMD="$CMD --save-iwp-label"; fi
+if [[ -n "$OUTPUT_PARAMS" ]]; then CMD="$CMD --output-params \"$OUTPUT_PARAMS\""; fi
+if [[ -n "$INPUT_NORM_PATH" ]]; then CMD="$CMD --input-norm-path \"$INPUT_NORM_PATH\""; fi
+if [[ -n "$MESH_AXES" ]]; then CMD="$CMD --mesh-axes \"$MESH_AXES\""; fi
+
+echo "=========================================="
+echo "JAX Distributed E2E Inference Config"
+echo "=========================================="
+echo "Spectrum Dir:         $SPECTRUM_DIR"
+echo "Checkpoint Dir:       $CHECKPOINT_DIR"
+echo "Results Dir:          $RESULTS_DIR"
+echo "Mesh Shape:           $MESH_SHAPE"
+echo "Mesh Axes:            ${MESH_AXES:-<auto>}"
+echo "IWP Save Interval:    $IWP_SAVE_INTERVAL"
+echo "Save As:              $SAVE_AS"
+echo "Python Bin:           $PYTHON_BIN"
+echo "=========================================="
+echo "Command: $CMD"
+echo "=========================================="
+
+eval "$CMD"

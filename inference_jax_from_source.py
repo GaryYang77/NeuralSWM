@@ -218,6 +218,8 @@ def _parse_args():
     parser.add_argument("--norm-stats-path", type=str, default=None)
     parser.add_argument("--input-norm-path", type=str, default=None)
     parser.add_argument("--output-params", type=str, default="swh,mwd,mwp")
+    parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed inference (e.g. '4' or '2,2')")
+    parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
     return parser.parse_args()
 
 
@@ -264,6 +266,15 @@ def main():
     include_stokes = resolved_output is None or "stokes_u" in resolved_output or "stokes_v" in resolved_output
     save_spectra_samples = set(_parse_indices(args.save_spectra_samples, total_samples)) if args.save_spectra_samples else None
 
+    # ---- Distributed setup ----
+    is_distributed = args.mesh_shape.strip() != "1"
+    batch_shardings = None
+    if is_distributed:
+        from utils.distributed import replicate_model, setup_distributed
+        mesh, shardings = setup_distributed(args.mesh_shape, args.mesh_axes)
+        batch_shardings = shardings["batch"]
+        replicate_model(model, mesh)
+
     records = []
     transfer_stats = {"host_transfer_count": 0, "host_transfer_bytes": 0}
     pbar = tqdm(range(0, len(sample_indices), args.batch_size), desc="JAX Inference Batches")
@@ -281,6 +292,7 @@ def main():
             export_param_outputs=True,
             export_stability=True,
             transfer_stats=transfer_stats,
+            batch_shardings=batch_shardings,
         )
 
         batch_start = batch_idx

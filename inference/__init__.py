@@ -9,6 +9,7 @@ from .jax_core import (
     device_to_host,
     infer_single_step,
     infer_single_step_compiled,
+    place_step_data,
     rollout_batch,
     run_batch_inference,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "device_to_host",
     "infer_single_step",
     "infer_single_step_compiled",
+    "place_step_data",
     "rollout_batch",
     "run_batch_inference",
 ]
