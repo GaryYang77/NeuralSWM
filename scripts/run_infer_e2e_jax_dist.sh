@@ -89,6 +89,9 @@ if [[ -z "$SPECTRUM_DIR" || -z "$WAVE_NC" || -z "$WIND_NC" || -z "$START_DATE" |
   echo "Error: missing required arguments"; echo "Use --help"; exit 1
 fi
 
+# export CUDA_VISIBLE_DEVICES=0
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
 CMD="\"$PYTHON_BIN\" inference_E2E_jax.py"
 CMD="$CMD --spectrum-dir \"$SPECTRUM_DIR\""
 CMD="$CMD --wave-nc \"$WAVE_NC\""

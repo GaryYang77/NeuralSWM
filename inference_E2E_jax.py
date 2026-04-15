@@ -164,6 +164,7 @@ def _parse_args():
     parser.add_argument("--output-params", type=str, default="swh,mwd,mwp")
     parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed E2E inference (e.g. '4' or '2,2')")
     parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
+    parser.add_argument("--odd-grid-strategy", type=str, choices=["crop", "pad", "none"], default="crop", help="How distributed odd grids should be handled when the mesh requires divisible spatial sizes")
     return parser.parse_args()
 
 
@@ -201,9 +202,43 @@ def main():
     # ---- Distributed setup ----
     is_distributed = args.mesh_shape.strip() != "1"
     step_sh = {}  # step-level shardings (empty → single-device)
+    spatial_plan = None
     if is_distributed:
-        from utils.distributed import build_step_shardings, replicate_model, setup_distributed
+        from utils.distributed import (
+            build_step_shardings,
+            replicate_model,
+            resolve_odd_grid_strategy,
+            setup_distributed,
+            spatial_plan_kind,
+            transform_model_spatial_metadata,
+            transform_spatial_array,
+            transform_spatial_coordinates,
+        )
         mesh, _shardings = setup_distributed(args.mesh_shape, args.mesh_axes)
+        spatial_plan = resolve_odd_grid_strategy(
+            (len(ds_info["lon"]), len(ds_info["lat"])),
+            mesh,
+            args.odd_grid_strategy,
+        )
+        if spatial_plan is not None:
+            ds_info["lon"], ds_info["lat"] = transform_spatial_coordinates(
+                ds_info["lon"],
+                ds_info["lat"],
+                spatial_plan,
+            )
+            transform_model_spatial_metadata(model, spatial_plan)
+            if spatial_plan_kind(spatial_plan) == "crop":
+                logger.info(
+                    "Distributed spatial cropping enabled: original=%s cropped=%s",
+                    spatial_plan.original_shape,
+                    spatial_plan.cropped_shape,
+                )
+            else:
+                logger.info(
+                    "Distributed spatial padding enabled: original=%s padded=%s",
+                    spatial_plan.original_shape,
+                    spatial_plan.padded_shape,
+                )
         step_sh = build_step_shardings(mesh)
         replicate_model(model, mesh)
 
@@ -215,9 +250,14 @@ def main():
 
     if args.checkpoint_ini_state:
         spec_next, effective_start = _load_checkpoint_spectrum(args.checkpoint_ini_state)
+        if spatial_plan is not None:
+            spec_next = transform_spatial_array(spec_next, spatial_plan, (1, 2))
     else:
         effective_start = pd.Timestamp(args.start_date)
-        spec_next = place_step_data(provider.load_initial_spectrum(effective_start), model, sharding=spec_sharding)
+        initial_spectrum = provider.load_initial_spectrum(effective_start)
+        if spatial_plan is not None:
+            initial_spectrum = transform_spatial_array(initial_spectrum, spatial_plan, (1, 2))
+        spec_next = place_step_data(initial_spectrum, model, sharding=spec_sharding)
 
     input_norm = place_step_data(input_norm, model, sharding=None)  # always replicated
 
@@ -231,10 +271,20 @@ def main():
     pbar = tqdm(target_times, desc="JAX E2E Inference", unit="step")
     for step_idx, current_time in enumerate(pbar):
         step_data = provider.load_step_data(current_time)
-        forcing_step = place_step_data(step_data["forcings"][:, 0], model, sharding=forcing_sharding)
-        bathy_step = place_step_data(step_data["bathy"][:, 0], model, sharding=bathy_sharding)
-        target_step = place_step_data(step_data["spec_label"][:, 0], model, sharding=spec_sharding)
-        mask = place_step_data(step_data["mask"], model, sharding=mask_sharding)
+        forcing_input = step_data["forcings"][:, 0]
+        bathy_input = step_data["bathy"][:, 0]
+        target_input = step_data["spec_label"][:, 0]
+        mask_input = step_data["mask"]
+        if spatial_plan is not None:
+            forcing_input = transform_spatial_array(forcing_input, spatial_plan, (1, 2))
+            bathy_input = transform_spatial_array(bathy_input, spatial_plan, (1, 2))
+            target_input = transform_spatial_array(target_input, spatial_plan, (1, 2))
+            mask_input = transform_spatial_array(mask_input, spatial_plan, (2, 3))
+
+        forcing_step = place_step_data(forcing_input, model, sharding=forcing_sharding)
+        bathy_step = place_step_data(bathy_input, model, sharding=bathy_sharding)
+        target_step = place_step_data(target_input, model, sharding=spec_sharding)
+        mask = place_step_data(mask_input, model, sharding=mask_sharding)
         spec_next = infer_single_step_compiled(
             model,
             spec_next,
@@ -253,7 +303,7 @@ def main():
 
         pred_params_host = device_to_host(pred_params, transfer_stats)
         label_params_host = device_to_host(label_params, transfer_stats)
-        mask_host = np.squeeze(np.asarray(step_data["mask"]), axis=(0, 1, -1))
+        mask_host = np.squeeze(np.asarray(mask_input), axis=(0, 1, -1))
         swh_rmse = _rmse_masked(pred_params_host["swh"][0], label_params_host["swh"][0], mask_host)
         mwd_rmse = _circular_rmse_deg_masked(pred_params_host["mwd"][0], label_params_host["mwd"][0], mask_host)
         mwp_rmse = _rmse_masked(pred_params_host["mwp"][0], label_params_host["mwp"][0], mask_host)

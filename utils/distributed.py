@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -25,7 +25,24 @@ import jax.tree_util as jtu
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+from utils.distributed_cropping import (
+    SpatialCropPlan,
+    create_spatial_crop_plan_for_mesh,
+    crop_coordinate_arrays,
+    crop_model_spatial_metadata,
+    crop_spatial_array,
+    crop_training_batch,
+)
+from utils.distributed_padding import (
+    SpatialPaddingPlan,
+    create_spatial_padding_plan_for_mesh,
+    pad_model_spatial_metadata,
+    pad_spatial_array,
+    pad_training_batch,
+)
+
 logger = logging.getLogger(__name__)
+OddGridStrategy = Literal["crop", "pad", "none"]
 
 # ---------------------------------------------------------------------------
 # CPU multi-device simulation (testing only)
@@ -237,6 +254,135 @@ def get_shardings(mesh: Mesh) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Odd-grid strategy helpers
+# ---------------------------------------------------------------------------
+
+
+def _pad_coordinate_array(array: Any, pad_after: int, mode: str):
+    if pad_after <= 0:
+        return array
+    if isinstance(array, jax.Array):
+        return jnp.pad(array, (0, pad_after), mode=mode)
+    return np.pad(np.asarray(array), (0, pad_after), mode=mode)
+
+
+def spatial_plan_kind(spatial_plan: SpatialCropPlan | SpatialPaddingPlan | None) -> str:
+    if spatial_plan is None:
+        return "none"
+    if isinstance(spatial_plan, SpatialCropPlan):
+        return "crop"
+    if isinstance(spatial_plan, SpatialPaddingPlan):
+        return "pad"
+    raise TypeError(f"Unsupported spatial plan type: {type(spatial_plan)!r}")
+
+
+def resolve_odd_grid_strategy(
+    original_shape: tuple[int, int],
+    mesh: Mesh,
+    strategy: OddGridStrategy = "crop",
+) -> SpatialCropPlan | SpatialPaddingPlan | None:
+    """Resolve how odd spatial grids should be handled for a distributed mesh."""
+    normalized = strategy.strip().lower()
+    if normalized not in {"crop", "pad", "none"}:
+        raise ValueError(f"Unsupported odd-grid strategy: {strategy!r}")
+
+    padding_plan = create_spatial_padding_plan_for_mesh(original_shape, mesh)
+    if padding_plan.is_noop:
+        return None
+
+    if normalized == "crop":
+        return create_spatial_crop_plan_for_mesh(original_shape, mesh)
+    if normalized == "pad":
+        raise NotImplementedError(
+            "Odd-grid strategy 'pad' is experimental and unstable. Use 'crop' instead."
+        )
+    raise ValueError(
+        "Grid "
+        f"{tuple(int(v) for v in original_shape)} is not divisible for mesh {mesh.shape}; "
+        "use --odd-grid-strategy crop."
+    )
+
+
+def apply_spatial_transform(
+    batch: tuple[Any, ...],
+    spatial_plan: SpatialCropPlan | SpatialPaddingPlan | None,
+) -> tuple[Any, ...]:
+    """Apply the configured spatial transform to a standard batch tuple."""
+    if spatial_plan is None:
+        return batch
+    if isinstance(spatial_plan, SpatialCropPlan):
+        return crop_training_batch(batch, spatial_plan)
+    if isinstance(spatial_plan, SpatialPaddingPlan):
+        return pad_training_batch(batch, spatial_plan)
+    raise TypeError(f"Unsupported spatial plan type: {type(spatial_plan)!r}")
+
+
+def transform_model_spatial_metadata(
+    model: Any,
+    spatial_plan: SpatialCropPlan | SpatialPaddingPlan | None,
+) -> Any:
+    """Apply the configured spatial transform to model.metadata in-place."""
+    if spatial_plan is None:
+        return model
+    if isinstance(spatial_plan, SpatialCropPlan):
+        return crop_model_spatial_metadata(model, spatial_plan)
+    if isinstance(spatial_plan, SpatialPaddingPlan):
+        return pad_model_spatial_metadata(model, spatial_plan)
+    raise TypeError(f"Unsupported spatial plan type: {type(spatial_plan)!r}")
+
+
+def transform_spatial_array(
+    array: Any,
+    spatial_plan: SpatialCropPlan | SpatialPaddingPlan | None,
+    spatial_axes: tuple[int, int],
+    *,
+    lon_mode: str = "wrap",
+    lat_mode: str = "edge",
+):
+    """Apply the configured spatial transform to a single array."""
+    if spatial_plan is None:
+        return array
+    if isinstance(spatial_plan, SpatialCropPlan):
+        return crop_spatial_array(array, spatial_plan, spatial_axes)
+    if isinstance(spatial_plan, SpatialPaddingPlan):
+        return pad_spatial_array(
+            array,
+            spatial_plan,
+            spatial_axes,
+            lon_mode=lon_mode,
+            lat_mode=lat_mode,
+        )
+    raise TypeError(f"Unsupported spatial plan type: {type(spatial_plan)!r}")
+
+
+def transform_spatial_coordinates(
+    lon: Any,
+    lat: Any,
+    spatial_plan: SpatialCropPlan | SpatialPaddingPlan | None,
+) -> tuple[Any, Any]:
+    """Apply the configured spatial transform to 1D lon/lat coordinates."""
+    if spatial_plan is None:
+        return lon, lat
+    if isinstance(spatial_plan, SpatialCropPlan):
+        return crop_coordinate_arrays(lon, lat, spatial_plan)
+    if isinstance(spatial_plan, SpatialPaddingPlan):
+        return (
+            _pad_coordinate_array(lon, spatial_plan.lon_pad, "wrap"),
+            _pad_coordinate_array(lat, spatial_plan.lat_pad, "edge"),
+        )
+    raise TypeError(f"Unsupported spatial plan type: {type(spatial_plan)!r}")
+
+
+def spatial_plan_original_shape(
+    spatial_plan: SpatialCropPlan | SpatialPaddingPlan | None,
+) -> tuple[int, int] | None:
+    """Return the original shape only when boundary remapping is required."""
+    if isinstance(spatial_plan, SpatialPaddingPlan):
+        return spatial_plan.original_shape
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Batch sharding
 # ---------------------------------------------------------------------------
 
@@ -438,32 +584,35 @@ def build_step_shardings(mesh: Mesh) -> dict[str, NamedSharding]:
     * bathy:            ``[B, Nlon, Nlat]``        (3-D)
     * mask:             ``[B, 1, Nlon, Nlat, 1]``  (5-D, kept as-is)
 
+    E2E streaming inference uses ``B=1`` in practice, so these shardings avoid
+    partitioning the batch dimension and instead shard only spatial axes.
+
     Returns a dict with keys ``"spectra"``, ``"forcing"``, ``"bathy"``,
     ``"mask"``.
     """
     if len(mesh.axis_names) == 1:
         data = mesh.axis_names[0]
         return {
-            "spectra": NamedSharding(mesh, PartitionSpec(data, None, None, None, None)),
-            "forcing": NamedSharding(mesh, PartitionSpec(data, None, None, None)),
-            "bathy": NamedSharding(mesh, PartitionSpec(data, None, None)),
-            "mask": NamedSharding(mesh, PartitionSpec(data, None, None, None, None)),
+            "spectra": NamedSharding(mesh, PartitionSpec(None, data, None, None, None)),
+            "forcing": NamedSharding(mesh, PartitionSpec(None, data, None, None)),
+            "bathy": NamedSharding(mesh, PartitionSpec(None, data, None)),
+            "mask": NamedSharding(mesh, PartitionSpec(None, None, data, None, None)),
         }
     elif len(mesh.axis_names) == 2:
-        data, spatial = mesh.axis_names
+        _, spatial = mesh.axis_names
         return {
-            "spectra": NamedSharding(mesh, PartitionSpec(data, spatial, None, None, None)),
-            "forcing": NamedSharding(mesh, PartitionSpec(data, spatial, None, None)),
-            "bathy": NamedSharding(mesh, PartitionSpec(data, spatial, None)),
-            "mask": NamedSharding(mesh, PartitionSpec(data, None, spatial, None, None)),
+            "spectra": NamedSharding(mesh, PartitionSpec(None, spatial, None, None, None)),
+            "forcing": NamedSharding(mesh, PartitionSpec(None, spatial, None, None)),
+            "bathy": NamedSharding(mesh, PartitionSpec(None, spatial, None)),
+            "mask": NamedSharding(mesh, PartitionSpec(None, None, spatial, None, None)),
         }
     elif len(mesh.axis_names) == 3:
-        data, lon_ax, lat_ax = mesh.axis_names
+        _, lon_ax, lat_ax = mesh.axis_names
         return {
-            "spectra": NamedSharding(mesh, PartitionSpec(data, lon_ax, lat_ax, None, None)),
-            "forcing": NamedSharding(mesh, PartitionSpec(data, lon_ax, lat_ax, None)),
-            "bathy": NamedSharding(mesh, PartitionSpec(data, lon_ax, lat_ax)),
-            "mask": NamedSharding(mesh, PartitionSpec(data, None, lon_ax, lat_ax, None)),
+            "spectra": NamedSharding(mesh, PartitionSpec(None, lon_ax, lat_ax, None, None)),
+            "forcing": NamedSharding(mesh, PartitionSpec(None, lon_ax, lat_ax, None)),
+            "bathy": NamedSharding(mesh, PartitionSpec(None, lon_ax, lat_ax)),
+            "mask": NamedSharding(mesh, PartitionSpec(None, None, lon_ax, lat_ax, None)),
         }
     else:
         raise ValueError(f"Unsupported mesh rank {len(mesh.axis_names)}")

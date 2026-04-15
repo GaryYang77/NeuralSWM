@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 from flax import nnx
+from jax.sharding import NamedSharding, PartitionSpec
 
 from neuralwave_jax.architecture import create_jax_model_from_gin
 from training.jax_bridge import stage_value
@@ -44,6 +45,10 @@ def _array_on_reference_device(value: Any, reference: Any) -> jax.Array:
     array = _as_jax_array(value)
     if not isinstance(reference, jax.Array):
         return array
+    sharding = getattr(reference, "sharding", None)
+    if isinstance(sharding, NamedSharding):
+        replicated = NamedSharding(sharding.mesh, PartitionSpec())
+        return jax.device_put(array, replicated)
     try:
         target_device = next(iter(reference.devices()))
     except (AttributeError, StopIteration, TypeError):

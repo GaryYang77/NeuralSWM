@@ -105,6 +105,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# export CUDA_VISIBLE_DEVICES=0
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
 CMD="\"$PYTHON_BIN\" train_jax.py"
 CMD+=" --data-mode source"
 CMD+=" --spectrum-dir \"$SPECTRUM_DIR\""

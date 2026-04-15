@@ -94,6 +94,7 @@ def _parse_args():
     parser.add_argument("--input-norm-path", type=str, default=None, help="Path to parameterization input normalization stats JSON")
     parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed training (e.g. '4' or '2,2')")
     parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
+    parser.add_argument("--odd-grid-strategy", type=str, choices=["crop", "pad", "none"], default="crop", help="How distributed odd grids should be handled when the mesh requires divisible spatial sizes")
     return parser.parse_args()
 
 
@@ -207,10 +208,12 @@ def main():
 
     if is_distributed:
         from training.distributed_training import distributed_train_model
-        from utils.distributed import replicate_model, setup_distributed
-        from utils.distributed_padding import (
-            create_spatial_padding_plan_for_mesh,
-            pad_model_spatial_metadata,
+        from utils.distributed import (
+            replicate_model,
+            resolve_odd_grid_strategy,
+            setup_distributed,
+            spatial_plan_kind,
+            transform_model_spatial_metadata,
         )
         from utils.distributed_checkpoint import (
             restore_distributed_checkpoint,
@@ -219,22 +222,33 @@ def main():
 
         mesh, shardings = setup_distributed(args.mesh_shape, args.mesh_axes)
         batch_shardings = shardings["batch"]
-        padding_plan = create_spatial_padding_plan_for_mesh((len(lon), len(lat)), mesh)
-        if not padding_plan.is_noop:
-            pad_model_spatial_metadata(model, padding_plan)
-            logger.info(
-                "Distributed spatial padding enabled: original=%s padded=%s",
-                padding_plan.original_shape,
-                padding_plan.padded_shape,
-            )
+        spatial_plan = resolve_odd_grid_strategy(
+            (len(lon), len(lat)),
+            mesh,
+            args.odd_grid_strategy,
+        )
+        if spatial_plan is not None:
+            transform_model_spatial_metadata(model, spatial_plan)
+            if spatial_plan_kind(spatial_plan) == "crop":
+                logger.info(
+                    "Distributed spatial cropping enabled: original=%s cropped=%s",
+                    spatial_plan.original_shape,
+                    spatial_plan.cropped_shape,
+                )
+            else:
+                logger.info(
+                    "Distributed spatial padding enabled: original=%s padded=%s",
+                    spatial_plan.original_shape,
+                    spatial_plan.padded_shape,
+                )
         else:
-            logger.info("Distributed spatial padding not required for grid=%s", (len(lon), len(lat)))
+            logger.info("Distributed spatial transform not required for grid=%s", (len(lon), len(lat)))
 
         if args.checkpoint_dir:
             restore_distributed_checkpoint(model, optimizer, args.checkpoint_dir, mesh)
             logger.info(f"Restored distributed checkpoint from {args.checkpoint_dir}")
-            if not padding_plan.is_noop:
-                pad_model_spatial_metadata(model, padding_plan)
+            if spatial_plan is not None:
+                transform_model_spatial_metadata(model, spatial_plan)
                 replicate_model(model, mesh)
         else:
             replicate_model(model, mesh)
@@ -254,7 +268,7 @@ def main():
             input_norm=input_norm,
             spec_norm=spec_norm,
             eval_spec_norm=None,
-            padding_plan=padding_plan,
+            spatial_plan=spatial_plan,
         )
         last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
         save_distributed_checkpoint(model, optimizer, last_checkpoint_dir, mesh)

@@ -220,6 +220,7 @@ def _parse_args():
     parser.add_argument("--output-params", type=str, default="swh,mwd,mwp")
     parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed inference (e.g. '4' or '2,2')")
     parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
+    parser.add_argument("--odd-grid-strategy", type=str, choices=["crop", "pad", "none"], default="crop", help="How distributed odd grids should be handled when the mesh requires divisible spatial sizes")
     return parser.parse_args()
 
 
@@ -269,20 +270,56 @@ def main():
     # ---- Distributed setup ----
     is_distributed = args.mesh_shape.strip() != "1"
     batch_shardings = None
+    spatial_plan = None
     if is_distributed:
-        from utils.distributed import replicate_model, setup_distributed
+        from utils.distributed import (
+            apply_spatial_transform,
+            replicate_model,
+            resolve_odd_grid_strategy,
+            setup_distributed,
+            spatial_plan_kind,
+            transform_model_spatial_metadata,
+            transform_spatial_coordinates,
+        )
         mesh, shardings = setup_distributed(args.mesh_shape, args.mesh_axes)
         batch_shardings = shardings["batch"]
+        spatial_plan = resolve_odd_grid_strategy(
+            (len(ds_info["lon"]), len(ds_info["lat"])),
+            mesh,
+            args.odd_grid_strategy,
+        )
+        if spatial_plan is not None:
+            ds_info["lon"], ds_info["lat"] = transform_spatial_coordinates(
+                ds_info["lon"],
+                ds_info["lat"],
+                spatial_plan,
+            )
+            transform_model_spatial_metadata(model, spatial_plan)
+            if spatial_plan_kind(spatial_plan) == "crop":
+                logger.info(
+                    "Distributed spatial cropping enabled: original=%s cropped=%s",
+                    spatial_plan.original_shape,
+                    spatial_plan.cropped_shape,
+                )
+            else:
+                logger.info(
+                    "Distributed spatial padding enabled: original=%s padded=%s",
+                    spatial_plan.original_shape,
+                    spatial_plan.padded_shape,
+                )
         replicate_model(model, mesh)
+    else:
+        apply_spatial_transform = None
 
     records = []
     transfer_stats = {"host_transfer_count": 0, "host_transfer_bytes": 0}
     pbar = tqdm(range(0, len(sample_indices), args.batch_size), desc="JAX Inference Batches")
     for batch_idx, batch in zip(pbar, infer_loader):
-        batch_times = batch[6]
+        prepared_batch = batch if spatial_plan is None else apply_spatial_transform(batch, spatial_plan)
+        batch_times = prepared_batch[6]
         result = run_batch_inference(
             model,
-            batch,
+            prepared_batch,
             freq=ds_info["freq"],
             theta_deg=ds_info["theta"],
             input_norm=input_norm,
@@ -298,7 +335,7 @@ def main():
         batch_start = batch_idx
         batch_end = min(batch_start + len(result["stability"]), len(sample_indices))
         batch_indices = sample_indices[batch_start:batch_end]
-        mask_np = np.squeeze(np.asarray(batch[4]), axis=(1, -1))
+        mask_np = np.squeeze(np.asarray(prepared_batch[4]), axis=(1, -1))
         actual_times = _normalize_batch_times(batch_times, len(batch_indices))
         mask_exp = np.broadcast_to(mask_np[:, None, :, :], result["pred_params"]["swh"].shape)
 
@@ -318,7 +355,7 @@ def main():
             }
         )
         if save_spectra_samples:
-            _save_sample_spectra(result, batch, batch_indices, batch_times, ds_info, args.results_dir, save_spectra_samples)
+            _save_sample_spectra(result, prepared_batch, batch_indices, batch_times, ds_info, args.results_dir, save_spectra_samples)
 
     output_path = _save_wave_parameters_dataset(records, ds_info, args.results_dir, resolved_output)
     metrics = {

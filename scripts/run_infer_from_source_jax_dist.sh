@@ -103,6 +103,9 @@ if [[ -z "$RESULTS_DIR" ]]; then
   RESULTS_DIR="infer_results_jax/${CONFIG_NAME}${POSTFIX}/inference_window"
 fi
 
+# export CUDA_VISIBLE_DEVICES=0
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
 CMD="\"$PYTHON_BIN\" inference_jax_from_source.py"
 CMD="$CMD --spectrum-dir \"$SPECTRUM_DIR\""
 CMD="$CMD --wave-nc \"$WAVE_NC\""
