@@ -259,10 +259,33 @@ def shard_batch(
             arr = element
             if isinstance(arr, np.ndarray):
                 arr = jnp.asarray(arr)
-            sharded.append(jax.device_put(arr, batch_shardings[i]))
+            sharding = align_named_sharding_to_array(batch_shardings[i], arr)
+            sharded.append(jax.device_put(arr, sharding))
         else:
             sharded.append(element)
     return tuple(sharded)
+
+
+def align_named_sharding_to_array(sharding: NamedSharding, array: Any) -> NamedSharding:
+    """Trim or extend trailing replicated axes so the sharding matches *array*."""
+    ndim = getattr(array, "ndim", None)
+    if ndim is None:
+        return sharding
+
+    spec = tuple(sharding.spec)
+    if ndim < len(spec):
+        trailing = spec[ndim:]
+        if any(axis is not None for axis in trailing):
+            raise ValueError(
+                f"Cannot align sharding spec {spec} to ndim={ndim}; trailing axes {trailing} are not fully replicated"
+            )
+        spec = spec[:ndim]
+    elif ndim > len(spec):
+        spec = spec + (None,) * (ndim - len(spec))
+
+    if spec == tuple(sharding.spec):
+        return sharding
+    return NamedSharding(sharding.mesh, PartitionSpec(*spec))
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +434,8 @@ def build_step_shardings(mesh: Mesh) -> dict[str, NamedSharding]:
     After squeezing the time dimension, E2E step tensors are:
 
     * spectra / target: ``[B, Nlon, Nlat, D, F]``  (5-D)
-    * forcing / bathy:  ``[B, Nlon, Nlat, C]``     (4-D)
+    * forcing:          ``[B, Nlon, Nlat, C]``     (4-D)
+    * bathy:            ``[B, Nlon, Nlat]``        (3-D)
     * mask:             ``[B, 1, Nlon, Nlat, 1]``  (5-D, kept as-is)
 
     Returns a dict with keys ``"spectra"``, ``"forcing"``, ``"bathy"``,
@@ -422,7 +446,7 @@ def build_step_shardings(mesh: Mesh) -> dict[str, NamedSharding]:
         return {
             "spectra": NamedSharding(mesh, PartitionSpec(data, None, None, None, None)),
             "forcing": NamedSharding(mesh, PartitionSpec(data, None, None, None)),
-            "bathy": NamedSharding(mesh, PartitionSpec(data, None, None, None)),
+            "bathy": NamedSharding(mesh, PartitionSpec(data, None, None)),
             "mask": NamedSharding(mesh, PartitionSpec(data, None, None, None, None)),
         }
     elif len(mesh.axis_names) == 2:
@@ -430,7 +454,7 @@ def build_step_shardings(mesh: Mesh) -> dict[str, NamedSharding]:
         return {
             "spectra": NamedSharding(mesh, PartitionSpec(data, spatial, None, None, None)),
             "forcing": NamedSharding(mesh, PartitionSpec(data, spatial, None, None)),
-            "bathy": NamedSharding(mesh, PartitionSpec(data, spatial, None, None)),
+            "bathy": NamedSharding(mesh, PartitionSpec(data, spatial, None)),
             "mask": NamedSharding(mesh, PartitionSpec(data, None, spatial, None, None)),
         }
     elif len(mesh.axis_names) == 3:
@@ -438,7 +462,7 @@ def build_step_shardings(mesh: Mesh) -> dict[str, NamedSharding]:
         return {
             "spectra": NamedSharding(mesh, PartitionSpec(data, lon_ax, lat_ax, None, None)),
             "forcing": NamedSharding(mesh, PartitionSpec(data, lon_ax, lat_ax, None)),
-            "bathy": NamedSharding(mesh, PartitionSpec(data, lon_ax, lat_ax, None)),
+            "bathy": NamedSharding(mesh, PartitionSpec(data, lon_ax, lat_ax)),
             "mask": NamedSharding(mesh, PartitionSpec(data, None, lon_ax, lat_ax, None)),
         }
     else:

@@ -35,6 +35,7 @@ from training.jax_training import (
     train_step,
 )
 from utils.distributed import shard_batch
+from utils.distributed_padding import pad_training_batch
 from utils.distributed_checkpoint import save_distributed_checkpoint
 from utils.logger import create_logger
 
@@ -59,6 +60,7 @@ def distributed_train_epoch(
     show_progress: bool = True,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
+    padding_plan: Any = None,
 ) -> dict[str, Any]:
     """Run one training epoch with SPMD batch sharding.
 
@@ -82,11 +84,14 @@ def distributed_train_epoch(
     for batch in iterable:
         # Stage to numpy/jax (removes torch tensors) then shard across mesh
         staged = stage_batch(_training_batch(batch), allow_torch=False)
+        if padding_plan is not None:
+            staged = pad_training_batch(staged, padding_plan)
         sharded = shard_batch(staged, batch_shardings)
 
         metrics = train_step(
             model, optimizer, sharded,
             input_norm=input_norm, spec_norm=spec_norm,
+            original_spatial_shape=None if padding_plan is None else padding_plan.original_shape,
         )
         batch_loss = _metric_to_float(metrics["loss"])
         batch_grad_norm = _metric_to_float(metrics["grad_norm"])
@@ -129,6 +134,7 @@ def distributed_eval_epoch(
     show_progress: bool = True,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
+    padding_plan: Any = None,
 ) -> dict[str, Any]:
     """Run one validation epoch with SPMD batch sharding."""
     total_loss = 0.0
@@ -146,11 +152,14 @@ def distributed_eval_epoch(
 
     for batch in iterable:
         staged = stage_batch(_training_batch(batch), allow_torch=False)
+        if padding_plan is not None:
+            staged = pad_training_batch(staged, padding_plan)
         sharded = shard_batch(staged, batch_shardings)
 
         metrics = eval_step(
             model, sharded,
             input_norm=input_norm, spec_norm=spec_norm,
+            original_spatial_shape=None if padding_plan is None else padding_plan.original_shape,
         )
         batch_loss = _metric_to_float(metrics["loss"])
         total_loss += batch_loss
@@ -194,6 +203,7 @@ def distributed_train_model(
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     eval_spec_norm: Mapping[str, Any] | None = None,
+    padding_plan: Any = None,
 ) -> dict[str, list[Any]]:
     """Distributed version of ``training.jax_training.train_model()``.
 
@@ -234,6 +244,7 @@ def distributed_train_model(
             show_progress=show_progress,
             input_norm=input_norm,
             spec_norm=spec_norm,
+            padding_plan=padding_plan,
         )
         train_duration = time.perf_counter() - train_start
 
@@ -246,6 +257,7 @@ def distributed_train_model(
             show_progress=show_progress,
             input_norm=input_norm,
             spec_norm=eval_spec_norm,
+            padding_plan=padding_plan,
         )
         val_duration = time.perf_counter() - val_start
 

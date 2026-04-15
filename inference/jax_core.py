@@ -15,6 +15,7 @@ from flax import nnx
 
 from neuralwave_jax.architecture import create_jax_model_from_gin
 from training.jax_bridge import stage_value
+from utils.distributed_padding import make_boundary_condition
 from training.jax_training import restore_model_checkpoint
 
 
@@ -86,9 +87,14 @@ def _extract_env_step(forcing_step: jax.Array, bathy_step: jax.Array, input_norm
     return environments
 
 
-def _make_boundary_condition(target_step: jax.Array) -> jax.Array:
-    boundary_condition = jnp.array(target_step, copy=True)
-    return boundary_condition.at[:, 1:-1, 1:-1, :, :].set(0.0)
+def _make_boundary_condition(
+    target_step: jax.Array,
+    original_spatial_shape: tuple[int, int] | None = None,
+) -> jax.Array:
+    return make_boundary_condition(
+        target_step,
+        original_spatial_shape=original_spatial_shape,
+    )
 
 
 def _make_step_mask(mask: jax.Array, boundary_condition: jax.Array) -> jax.Array:
@@ -152,6 +158,7 @@ def _rollout_param_outputs_stepwise(
     input_norm: Mapping[str, Any] | None = None,
     include_stokes: bool = False,
     export_stability: bool = False,
+    original_spatial_shape: tuple[int, int] | None = None,
 ) -> tuple[dict[str, jax.Array], dict[str, jax.Array], jax.Array | None]:
     spectra_next = jnp.squeeze(jnp.nan_to_num(spec_ini), axis=1)
     pred_param_steps: list[dict[str, jax.Array]] = []
@@ -170,6 +177,7 @@ def _rollout_param_outputs_stepwise(
             target_step,
             mask,
             input_norm=input_norm,
+            original_spatial_shape=original_spatial_shape,
         )
 
         pred_params = compute_wave_parameters_jax(spectra_next, freq, theta_deg, theta_in_degrees=True)
@@ -287,9 +295,13 @@ def infer_single_step(
     mask: jax.Array,
     *,
     input_norm: Mapping[str, Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ):
     environments = _extract_env_step(forcing_step, bathy_step, input_norm)
-    boundary_condition = _make_boundary_condition(target_step)
+    boundary_condition = _make_boundary_condition(
+        target_step,
+        original_spatial_shape=original_spatial_shape,
+    )
     step_mask = _make_step_mask(mask, boundary_condition)
     return model(
         spectra=spectra,
@@ -312,6 +324,7 @@ def rollout_batch(
     mask: jax.Array,
     *,
     input_norm: Mapping[str, Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ):
     spectra_next = jnp.squeeze(jnp.nan_to_num(spectra_init), axis=1)
     forcing_steps = jnp.swapaxes(forcings, 0, 1)
@@ -328,6 +341,7 @@ def rollout_batch(
             target_step,
             mask,
             input_norm=input_norm,
+            original_spatial_shape=original_spatial_shape,
         )
         return spectra_step, spectra_step
 
@@ -349,6 +363,7 @@ def run_batch_inference(
     export_stability: bool | None = None,
     transfer_stats: dict[str, int] | None = None,
     batch_shardings: list[Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     spec_ini, forcings, bathy, spec_label, mask, *_ = batch
     prepared_input_norm = _prepare_input_norm(input_norm)
@@ -394,6 +409,7 @@ def run_batch_inference(
             input_norm=prepared_input_norm,
             include_stokes=include_stokes,
             export_stability=export_stability,
+            original_spatial_shape=original_spatial_shape,
         )
     else:
         predictions = rollout_batch(
@@ -404,6 +420,7 @@ def run_batch_inference(
             targets=spec_label,
             mask=mask,
             input_norm=prepared_input_norm,
+            original_spatial_shape=original_spatial_shape,
         )
         labels = jnp.nan_to_num(spec_label) if (export_labels or export_param_outputs) else None
         if export_param_outputs:

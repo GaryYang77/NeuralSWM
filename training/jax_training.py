@@ -20,6 +20,7 @@ from flax import nnx
 from tqdm import tqdm
 
 from training.jax_bridge import stage_batch, stage_value
+from utils.distributed_padding import make_boundary_condition
 from utils.logger import create_logger
 
 
@@ -152,9 +153,14 @@ def _extract_env_step(forcing_step: jax.Array, bathy_step: jax.Array, input_norm
     return environments
 
 # TODO: If boundary is lat-periodic, remember to handle the wrap-around.
-def _make_boundary_condition(target_step: jax.Array) -> jax.Array:
-    boundary_condition = jnp.array(target_step, copy=True)
-    return boundary_condition.at[:, 1:-1, 1:-1, :, :].set(0.0)
+def _make_boundary_condition(
+    target_step: jax.Array,
+    original_spatial_shape: tuple[int, int] | None = None,
+) -> jax.Array:
+    return make_boundary_condition(
+        target_step,
+        original_spatial_shape=original_spatial_shape,
+    )
 
 
 def _make_step_mask(mask: jax.Array, boundary_condition: jax.Array) -> jax.Array:
@@ -164,7 +170,7 @@ def _make_step_mask(mask: jax.Array, boundary_condition: jax.Array) -> jax.Array
 
 
 def _loss_mask(sparse_mask: jax.Array) -> jax.Array:
-    return _squeeze_spatial_mask(sparse_mask)[..., None, None]
+    return _squeeze_spatial_mask(sparse_mask)[:, None, ..., None, None]
 
 
 def rollout_model(
@@ -176,6 +182,7 @@ def rollout_model(
     mask: jax.Array,
     *,
     input_norm: Mapping[str, Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     spectra_next = jnp.squeeze(jnp.nan_to_num(spectra_init), axis=1)
     targets = jnp.nan_to_num(targets)
@@ -187,7 +194,10 @@ def rollout_model(
     def step_fn(carry, xs):
         forcing_step, bathy_step, target_step = xs
         environments = _extract_env_step(forcing_step, bathy_step, input_norm)
-        boundary_condition = _make_boundary_condition(target_step)
+        boundary_condition = _make_boundary_condition(
+            target_step,
+            original_spatial_shape=original_spatial_shape,
+        )
         step_mask = _make_step_mask(mask, boundary_condition)
         spectra_next = model(
             spectra=carry,
@@ -207,6 +217,7 @@ def compute_loss(
     *,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     spec_ini, forcings, bathy, targets, mask, sparse_mask, *rest = batch
     del rest
@@ -220,6 +231,7 @@ def compute_loss(
         targets=targets,
         mask=mask,
         input_norm=prepared_input_norm,
+        original_spatial_shape=original_spatial_shape,
     )
 
     prepared_spec_norm = _prepare_spec_norm(spec_norm)
@@ -246,9 +258,16 @@ def train_step(
     *,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ):
     def loss_fn(current_model):
-        return compute_loss(current_model, batch, input_norm=input_norm, spec_norm=spec_norm)
+        return compute_loss(
+            current_model,
+            batch,
+            input_norm=input_norm,
+            spec_norm=spec_norm,
+            original_spatial_shape=original_spatial_shape,
+        )
 
     (loss, aux), grads = nnx.value_and_grad(loss_fn, has_aux=True)(model)
     grad_norm = optax.tree.norm(grads)
@@ -268,8 +287,15 @@ def eval_step(
     *,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ):
-    loss, aux = compute_loss(model, batch, input_norm=input_norm, spec_norm=spec_norm)
+    loss, aux = compute_loss(
+        model,
+        batch,
+        input_norm=input_norm,
+        spec_norm=spec_norm,
+        original_spatial_shape=original_spatial_shape,
+    )
     return {
         "loss": loss,
         "predictions": aux["predictions"],
@@ -307,6 +333,7 @@ def train_epoch(
     show_progress: bool = True,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ):
     total_loss = 0.0
     total_grad_norm = 0.0
@@ -324,7 +351,14 @@ def train_epoch(
 
     for batch in iterable:
         staged_batch = stage_batch(_training_batch(batch), allow_torch=False)
-        metrics = train_step(model, optimizer, staged_batch, input_norm=input_norm, spec_norm=spec_norm)
+        metrics = train_step(
+            model,
+            optimizer,
+            staged_batch,
+            input_norm=input_norm,
+            spec_norm=spec_norm,
+            original_spatial_shape=original_spatial_shape,
+        )
         batch_loss = _metric_to_float(metrics["loss"])
         batch_grad_norm = _metric_to_float(metrics["grad_norm"])
         total_loss += batch_loss
@@ -364,6 +398,7 @@ def eval_epoch(
     show_progress: bool = True,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ):
     total_loss = 0.0
     num_batches = 0
@@ -380,7 +415,13 @@ def eval_epoch(
 
     for batch in iterable:
         staged_batch = stage_batch(_training_batch(batch), allow_torch=False)
-        metrics = eval_step(model, staged_batch, input_norm=input_norm, spec_norm=spec_norm)
+        metrics = eval_step(
+            model,
+            staged_batch,
+            input_norm=input_norm,
+            spec_norm=spec_norm,
+            original_spatial_shape=original_spatial_shape,
+        )
         batch_loss = _metric_to_float(metrics["loss"])
         total_loss += batch_loss
         num_batches += 1
@@ -474,6 +515,7 @@ def train_model(
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     eval_spec_norm: Mapping[str, Any] | None = None,
+    original_spatial_shape: tuple[int, int] | None = None,
 ):
     history = {
         "train_loss": [],
@@ -503,6 +545,7 @@ def train_model(
             show_progress=show_progress,
             input_norm=input_norm,
             spec_norm=spec_norm,
+            original_spatial_shape=original_spatial_shape,
         )
         train_duration = time.perf_counter() - train_start
 
@@ -515,6 +558,7 @@ def train_model(
             show_progress=show_progress,
             input_norm=input_norm,
             spec_norm=eval_spec_norm,
+            original_spatial_shape=original_spatial_shape,
         )
         val_duration = time.perf_counter() - val_start
         lr = current_learning_rate(schedule, optimizer)

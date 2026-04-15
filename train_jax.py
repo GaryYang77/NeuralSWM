@@ -208,6 +208,10 @@ def main():
     if is_distributed:
         from training.distributed_training import distributed_train_model
         from utils.distributed import replicate_model, setup_distributed
+        from utils.distributed_padding import (
+            create_spatial_padding_plan_for_mesh,
+            pad_model_spatial_metadata,
+        )
         from utils.distributed_checkpoint import (
             restore_distributed_checkpoint,
             save_distributed_checkpoint,
@@ -215,10 +219,23 @@ def main():
 
         mesh, shardings = setup_distributed(args.mesh_shape, args.mesh_axes)
         batch_shardings = shardings["batch"]
+        padding_plan = create_spatial_padding_plan_for_mesh((len(lon), len(lat)), mesh)
+        if not padding_plan.is_noop:
+            pad_model_spatial_metadata(model, padding_plan)
+            logger.info(
+                "Distributed spatial padding enabled: original=%s padded=%s",
+                padding_plan.original_shape,
+                padding_plan.padded_shape,
+            )
+        else:
+            logger.info("Distributed spatial padding not required for grid=%s", (len(lon), len(lat)))
 
         if args.checkpoint_dir:
             restore_distributed_checkpoint(model, optimizer, args.checkpoint_dir, mesh)
             logger.info(f"Restored distributed checkpoint from {args.checkpoint_dir}")
+            if not padding_plan.is_noop:
+                pad_model_spatial_metadata(model, padding_plan)
+                replicate_model(model, mesh)
         else:
             replicate_model(model, mesh)
 
@@ -237,6 +254,7 @@ def main():
             input_norm=input_norm,
             spec_norm=spec_norm,
             eval_spec_norm=None,
+            padding_plan=padding_plan,
         )
         last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
         save_distributed_checkpoint(model, optimizer, last_checkpoint_dir, mesh)
