@@ -1,58 +1,39 @@
-# NeuralWave
+# NeuralWave-JAX
 
-**NeuralWave** is a hybrid physics-AI framework for ocean wave modeling. It couples a differentiable numerical wave propagation physics core with deep neural networks to simulate the spatiotemporal evolution of full directional wave spectra. 
+This branch is the JAX rewrite of NeuralWave, a hybrid physics-AI framework for ocean wave modeling. The goal of this branch is to migrate the original NeuralWave workflow to JAX while preserving the physical modeling logic, numerical behavior, and end-to-end training and inference capability of the original system.
 
-By embedding physical constraints—such as dispersion-governed propagation and energy conservation—into the training loop, NeuralWave preserves the fidelity of swell transport while leveraging the efficiency of deep learning for complex source-term parameterization (e.g., wind input, nonlinear interactions, and dissipation).
+The branch includes JAX implementations of the major NeuralWave components used in day-to-day workflows, including data loading, model execution, training, source-data inference, and end-to-end streaming inference. The rewrite was validated step by step during the migration process, with tests added at each stage to check both correctness and consistency against the intended behavior.
 
-## 🌟 Key Features
+## Quick Start
 
-- **Physics-AI Hybrid Architecture**: Seamlessly integrates the [WADEN](https://github.com/GaryYang77/waden.git) differentiable wave propagation engine with neural network parameterizations.
-- **Full Spectral Evolution**: Predicts and evolves complete directional wave spectra, not just integrated bulk wave parameters.
-- **End-to-End Online Training**: Neural source terms are trained directly through the solver's forward integration for optimal physical consistency.
-- **High Performance**: Hardware-accelerated with GPU support, CUDA prefetching, TF32, and advanced model compilation.
-- **Multiple Architectures**: Supports flexible model architectures including MLP, CNN, and U-Net.
-
-## 🚀 Quick Start
-
-### 1. Installation
-
-Clone the repository and install the required dependencies:
+Install the JAX branch dependencies:
 
 ```bash
 git clone https://github.com/GaryYang77/NeuralWave.git
 cd NeuralWave
 python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements_jax.txt
 ```
 
-### 2. Running Examples
+Run the provided JAX examples with the demo data in examples/data:
 
-We provide out-of-the-box shell scripts in the `examples/` directory utilizing demo data to help you get started immediately.
-
-**Train a model from source data:**
 ```bash
-bash examples/demo_train_from_source.sh
+bash examples/demo_train_jax_from_source.sh
+bash examples/demo_infer_from_source_jax.sh
+bash examples/demo_infer_e2e_jax.sh
 ```
 
-**Run standard inference:**
+Example outputs will be written to examples/outputs.
+
+## Test Reproduction
+
+You can run the full migration validation suite with:
+
 ```bash
-bash examples/demo_infer_from_source.sh
+pytest tests/ -q
 ```
 
-**Run end-to-end streaming inference:**
-```bash
-bash examples/demo_infer_e2e.sh
-```
-
-*Sample outputs will be generated in `examples/outputs/`.*
-
-## 📁 Repository Structure
-
-- `neuralwave/`: Core neural network modules and architectures.
-- `waden/` & `waden_hpc/`: Differentiable wave physics and HPC-optimized propagation cores.
-- `model_configs/`: Gin configuration files defining model architectures and training hyper-parameters.
-- `examples/`: Ready-to-use demo scripts and sample data for quick testing.
+This test suite is the accumulated validation set built throughout the full JAX rewrite process. It covers the major migration stages from the initial infrastructure work to the final integration tasks, and serves as the main reproducibility evidence for the rigor and correctness of the rewrite. On a single GPU, the full suite takes about 30 minutes in total.
 
 ## Contact
 
