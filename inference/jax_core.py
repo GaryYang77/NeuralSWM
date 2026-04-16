@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -288,6 +288,109 @@ def compute_stokes_drift_vector_jax(
     theta_sin = jnp.sin(theta_rad).reshape((1,) * (spectra.ndim - 2) + (theta.shape[0], 1))
     u_st = jnp.sum(spectra * weight * theta_cos, axis=(-2, -1))
     v_st = jnp.sum(spectra * weight * theta_sin, axis=(-2, -1))
+    return {"stokes_u": u_st, "stokes_v": v_st}
+
+
+# ---------------------------------------------------------------------------
+#  Stokes drift weight cache (mirrors Torch _precompute_stokes_weights)
+# ---------------------------------------------------------------------------
+
+class StokesCache(NamedTuple):
+    """Pre-computed Stokes drift weights (NumPy arrays, host-side).
+
+    Created once at the start of E2E inference to avoid repeating the
+    expensive Newton iteration for wavenumber every step.
+    """
+    weight_full: np.ndarray   # [1, W, H, 1, F]
+    cos_term: np.ndarray      # [1, 1, 1, D, 1]
+    sin_term: np.ndarray      # [1, 1, 1, D, 1]
+
+
+def _wavenumber_from_omega_np(
+    omega: np.ndarray,
+    depth: np.ndarray,
+    *,
+    g: float = 9.81,
+    iters: int = 50,
+) -> np.ndarray:
+    """Newton iteration for wavenumber (NumPy, host-side, executed once)."""
+    omega_exp = omega.reshape((1,) * depth.ndim + omega.shape)
+    depth_exp = depth[..., np.newaxis]
+    k = (omega_exp ** 2) / g
+    for _ in range(iters):
+        tanh_kd = np.tanh(k * depth_exp)
+        f = g * k * tanh_kd - omega_exp ** 2
+        df = g * tanh_kd + g * k * depth_exp * (1.0 - tanh_kd ** 2)
+        k = k - f / (df + 1e-16)
+    return k
+
+
+def precompute_stokes_weights(
+    freq: np.ndarray,
+    theta_deg: np.ndarray,
+    depth_2d: np.ndarray,
+    *,
+    g: float = 9.81,
+) -> StokesCache:
+    """Pre-compute Stokes drift integration weights.
+
+    Performs the full Newton iteration for wavenumber **once** so that each
+    E2E step only needs a cheap matrix multiply via ``fast_stokes_drift``.
+
+    Parameters
+    ----------
+    freq : (F,) float32
+    theta_deg : (D,) float32  in degrees
+    depth_2d : (W, H) float32  bathymetry (positive = ocean depth)
+    g : gravity constant
+
+    Returns
+    -------
+    StokesCache
+    """
+    freq = np.asarray(freq, dtype=np.float32)
+    theta_deg = np.asarray(theta_deg, dtype=np.float32)
+    depth_2d = np.asarray(depth_2d, dtype=np.float32)
+
+    theta_rad = np.deg2rad(theta_deg)
+    dtheta = float(np.abs(theta_rad[1] - theta_rad[0]))
+    df = np.diff(freq, prepend=freq[0:1])
+    omega = 2.0 * np.pi * freq  # (F,)
+
+    # Newton solve on (W, H) depth grid → k shape (W, H, F)
+    k = _wavenumber_from_omega_np(omega, depth_2d, g=g, iters=50)
+
+    # weight_full: (1, W, H, 1, F)
+    depth_exp = depth_2d[..., np.newaxis]                     # (W, H, 1)
+    omega_b = omega.reshape((1,) * depth_2d.ndim + omega.shape)  # (1, 1, F)
+    df_b = df.reshape((1,) * depth_2d.ndim + df.shape)           # (1, 1, F)
+    denominator = omega_b * np.tanh(2.0 * k * depth_exp) + 1e-16
+    weight_full = (2.0 * g * k / denominator) * k * df_b * dtheta
+    weight_full = weight_full[np.newaxis, :, :, np.newaxis, :]   # (1, W, H, 1, F)
+
+    cos_term = np.cos(theta_rad).reshape(1, 1, 1, -1, 1).astype(np.float32)
+    sin_term = np.sin(theta_rad).reshape(1, 1, 1, -1, 1).astype(np.float32)
+
+    return StokesCache(weight_full=weight_full, cos_term=cos_term, sin_term=sin_term)
+
+
+def fast_stokes_drift(
+    spectra_np: np.ndarray,
+    cache: StokesCache,
+) -> dict[str, np.ndarray]:
+    """Fast per-step Stokes drift using cached weights (no Newton iteration).
+
+    Parameters
+    ----------
+    spectra_np : (1, W, H, D, F) float32  host-side NumPy array
+    cache : StokesCache from ``precompute_stokes_weights``
+
+    Returns
+    -------
+    dict with ``stokes_u`` and ``stokes_v``, each (1, W, H).
+    """
+    u_st = np.sum(spectra_np * cache.weight_full * cache.cos_term, axis=(-2, -1))
+    v_st = np.sum(spectra_np * cache.weight_full * cache.sin_term, axis=(-2, -1))
     return {"stokes_u": u_st, "stokes_v": v_st}
 
 

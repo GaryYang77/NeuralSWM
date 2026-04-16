@@ -1,11 +1,22 @@
 # -*- coding: utf-8 -*-
-"""CLI entrypoint for Gate 5 JAX streaming E2E inference."""
+"""CLI entrypoint for JAX streaming E2E inference.
+
+Supports a three-layer concurrent pipeline (mirrors the Torch implementation):
+
+    Prefetch Thread  : [Load_0]       [Load_2]
+    Main Thread (XLA):       [Infer_0][D2H]    [Infer_1][D2H]
+    PostProc Pool    :                     [RMSE+IWP+Save_0]
+
+Controlled via ``--num-workers``, ``--max-outstanding``, ``--no-prefetch``,
+``--no-async``, and ``--eval`` CLI flags.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import threading
 from pathlib import Path
 
 import jax.numpy as jnp
@@ -15,13 +26,30 @@ import xarray as xr
 from tqdm import tqdm
 
 from dataset_source_jax import StepWiseDataProvider
-from inference import align_to_model_device, compute_stokes_drift_vector_jax, compute_wave_parameters_jax, create_inference_model, device_to_host, infer_single_step_compiled, place_step_data
+from inference import (
+    align_to_model_device,
+    compute_stokes_drift_vector_jax,
+    compute_wave_parameters_jax,
+    create_inference_model,
+    device_to_host,
+    infer_single_step_compiled,
+    place_step_data,
+)
+from inference.jax_core import fast_stokes_drift, precompute_stokes_weights, StokesCache
+from inference.jax_streaming import AsyncPostProcessor, EvalMonitor, StepDataPrefetcher
 from utils.jax_runtime import describe_jax_runtime
 from utils.logger import create_logger
 
 
 logger = create_logger()
 
+# NC (HDF5) write operations are not thread-safe; this lock serialises them.
+_nc_write_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+#  Helpers (unchanged from Gate 5)
+# ---------------------------------------------------------------------------
 
 def _default_theta_deg() -> np.ndarray:
     return np.arange(7.5, 352.5 + 15, 15, dtype=np.float32)
@@ -88,6 +116,10 @@ def _circular_rmse_deg_masked(pred_deg: np.ndarray, label_deg: np.ndarray, mask:
     return float(np.sqrt(np.mean(delta_deg[valid] ** 2)))
 
 
+# ---------------------------------------------------------------------------
+#  I/O helpers (thread-safe where noted)
+# ---------------------------------------------------------------------------
+
 def _save_checkpoint_spectrum(spec_next: np.ndarray, timestamp: pd.Timestamp, ds_info: dict[str, np.ndarray], results_dir: str) -> Path:
     if spec_next.ndim == 5:
         spec_next = spec_next[0]
@@ -102,7 +134,8 @@ def _save_checkpoint_spectrum(spec_next: np.ndarray, timestamp: pd.Timestamp, ds
     )
     dataset.attrs["timestamp"] = str(timestamp)
     output_path = Path(results_dir) / "checkpoint_spectra" / f"DWS_{timestamp.strftime('%Y%m%d_%H')}.nc"
-    dataset.to_netcdf(output_path)
+    with _nc_write_lock:
+        dataset.to_netcdf(output_path)
     return output_path
 
 
@@ -130,7 +163,8 @@ def _save_iwp(dataset_dict: dict[str, np.ndarray], mask: np.ndarray, timestamp: 
         coords={"lon": ds_info["lon"], "lat": ds_info["lat"]},
     )
     output_path = Path(results_dir) / "integral_parameters" / prefix / f"IWP_{timestamp.strftime('%Y%m%d_%H')}.nc"
-    dataset.to_netcdf(output_path)
+    with _nc_write_lock:
+        dataset.to_netcdf(output_path)
     return output_path
 
 
@@ -144,8 +178,88 @@ def _setup_directories(results_dir: str) -> None:
         os.makedirs(os.path.join(results_dir, subdir), exist_ok=True)
 
 
+# ---------------------------------------------------------------------------
+#  Post-processing (one step) – safe to call from worker threads
+# ---------------------------------------------------------------------------
+
+def _postprocess_one_step(
+    *,
+    pred_params_host: dict[str, np.ndarray],
+    label_params_host: dict[str, np.ndarray],
+    spec_pred_np: np.ndarray | None,
+    mask_host: np.ndarray,
+    current_time: pd.Timestamp,
+    step_idx: int,
+    total_steps: int,
+    has_nan: bool,
+    ds_info: dict[str, np.ndarray],
+    results_dir: str,
+    resolved_output: set[str] | None,
+    iwp_save_interval: int,
+    save_iwp_label: bool,
+    save_as: str,
+    save_checkpoint: bool,
+    stokes_cache: StokesCache | None,
+) -> dict:
+    """Single-step post-processing: RMSE + optional Stokes + file saves.
+
+    Designed to be submitted to ``AsyncPostProcessor``; all inputs are
+    host-side NumPy arrays (no device references).
+    """
+    swh_rmse = _rmse_masked(pred_params_host["swh"][0], label_params_host["swh"][0], mask_host)
+    mwd_rmse = _circular_rmse_deg_masked(pred_params_host["mwd"][0], label_params_host["mwd"][0], mask_host)
+    mwp_rmse = _rmse_masked(pred_params_host["mwp"][0], label_params_host["mwp"][0], mask_host)
+
+    should_save_iwp = iwp_save_interval > 0 and (step_idx % iwp_save_interval == 0 or step_idx == total_steps - 1)
+
+    # Stokes drift via cached weights (cheap matrix multiply, no Newton)
+    if should_save_iwp and stokes_cache is not None and spec_pred_np is not None:
+        stokes = fast_stokes_drift(spec_pred_np, stokes_cache)
+        pred_params_host = {**pred_params_host, "stokes_u": stokes["stokes_u"], "stokes_v": stokes["stokes_v"]}
+
+    if should_save_iwp:
+        _save_iwp(
+            {key: value[0] if value.ndim > 2 else value for key, value in pred_params_host.items()},
+            mask_host,
+            current_time,
+            ds_info,
+            results_dir,
+            "prediction",
+            resolved_output,
+            save_as,
+        )
+        if save_iwp_label:
+            _save_iwp(
+                {key: value[0] if value.ndim > 2 else value for key, value in label_params_host.items()},
+                mask_host,
+                current_time,
+                ds_info,
+                results_dir,
+                "label",
+                resolved_output,
+                save_as,
+            )
+
+    if save_checkpoint and spec_pred_np is not None:
+        _save_checkpoint_spectrum(spec_pred_np, current_time, ds_info, results_dir)
+
+    return {
+        "time": str(current_time),
+        "step": step_idx,
+        "swh_rmse_m": swh_rmse,
+        "mwd_rmse_deg": mwd_rmse,
+        "mwp_rmse_s": mwp_rmse,
+        "has_nan": has_nan,
+    }
+
+
+# ---------------------------------------------------------------------------
+#  Argument parser
+# ---------------------------------------------------------------------------
+
 def _parse_args():
     parser = argparse.ArgumentParser(description="NeuralWave JAX E2E inference")
+    # ---- model / data ----
     parser.add_argument("--config-name", type=str, default="model_mlpParam_c5_sdnEmb2_NNTend")
     parser.add_argument("--config-dir", type=str, default=None)
     parser.add_argument("--checkpoint-dir", type=str, required=True)
@@ -155,6 +269,7 @@ def _parse_args():
     parser.add_argument("--start-date", type=str, required=True)
     parser.add_argument("--end-date", type=str, required=True)
     parser.add_argument("--results-dir", type=str, required=True)
+    # ---- E2E specific ----
     parser.add_argument("--checkpoint-time", type=str, default=None)
     parser.add_argument("--checkpoint-ini-state", type=str, default=None)
     parser.add_argument("--iwp-save-interval", type=int, default=24)
@@ -162,11 +277,22 @@ def _parse_args():
     parser.add_argument("--save-as", choices=["nc", "npz"], default="npz")
     parser.add_argument("--input-norm-path", type=str, default=None)
     parser.add_argument("--output-params", type=str, default="swh,mwd,mwp")
+    # ---- distributed ----
     parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed E2E inference (e.g. '4' or '2,2')")
     parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
     parser.add_argument("--odd-grid-strategy", type=str, choices=["crop", "pad", "none"], default="crop", help="How distributed odd grids should be handled when the mesh requires divisible spatial sizes")
+    # ---- threading pipeline ----
+    parser.add_argument("--num-workers", type=int, default=4, help="Post-processing thread pool workers")
+    parser.add_argument("--max-outstanding", type=int, default=8, help="Max queued post-processing tasks (back-pressure)")
+    parser.add_argument("--no-prefetch", action="store_true", help="Disable data prefetch thread")
+    parser.add_argument("--no-async", action="store_true", help="Disable async post-processing (serial fallback)")
+    parser.add_argument("--eval", dest="eval_mode", action="store_true", help="Enable runtime timing / congestion monitor")
     return parser.parse_args()
 
+
+# ---------------------------------------------------------------------------
+#  Main
+# ---------------------------------------------------------------------------
 
 def main():
     args = _parse_args()
@@ -203,6 +329,7 @@ def main():
     is_distributed = args.mesh_shape.strip() != "1"
     step_sh = {}  # step-level shardings (empty → single-device)
     spatial_plan = None
+    spatial_transform_fn = None  # used by prefetcher
     if is_distributed:
         from utils.distributed import (
             build_step_shardings,
@@ -239,6 +366,17 @@ def main():
                     spatial_plan.original_shape,
                     spatial_plan.padded_shape,
                 )
+
+            # Capture spatial_plan for prefetcher transform closure
+            _sp = spatial_plan
+
+            def spatial_transform_fn(step_data: dict) -> dict:
+                step_data["forcings"] = transform_spatial_array(step_data["forcings"], _sp, (2, 3))
+                step_data["bathy"] = transform_spatial_array(step_data["bathy"], _sp, (2, 3))
+                step_data["spec_label"] = transform_spatial_array(step_data["spec_label"], _sp, (2, 3))
+                step_data["mask"] = transform_spatial_array(step_data["mask"], _sp, (2, 3))
+                return step_data
+
         step_sh = build_step_shardings(mesh)
         replicate_model(model, mesh)
 
@@ -266,21 +404,69 @@ def main():
     if args.checkpoint_time:
         checkpoint_times = {pd.Timestamp(item.strip()) for item in args.checkpoint_time.split(",") if item.strip()}
 
-    metrics_history = []
+    # ---- Pre-compute Stokes weights (one-time Newton iteration) ----
+    stokes_cache: StokesCache | None = None
+    if include_stokes:
+        init_bathy_2d = np.asarray(provider.load_step_data(target_times[0])["bathy"][0, 0, :, :], dtype=np.float32)
+        stokes_cache = precompute_stokes_weights(ds_info["freq"], ds_info["theta"], init_bathy_2d)
+        logger.info("Stokes drift weights cached (Newton iteration done once)")
+
+    # ---- Instantiate threading pipeline components ----
+    enable_prefetch = not args.no_prefetch
+    enable_async = not args.no_async
+
+    prefetcher: StepDataPrefetcher | None = None
+    if enable_prefetch:
+        prefetcher = StepDataPrefetcher(
+            provider, target_times,
+            spatial_transform_fn=spatial_transform_fn,
+        )
+        prefetcher.start()
+        logger.info("Prefetch thread started (queue maxsize=2)")
+
+    postprocessor: AsyncPostProcessor | None = None
+    if enable_async:
+        postprocessor = AsyncPostProcessor(
+            max_workers=args.num_workers,
+            max_outstanding=args.max_outstanding,
+        )
+        logger.info(
+            "Async post-processor started (workers=%d, max_outstanding=%d)",
+            args.num_workers, args.max_outstanding,
+        )
+
+    eval_monitor: EvalMonitor | None = None
+    if args.eval_mode:
+        eval_monitor = EvalMonitor()
+        logger.info("Eval monitor enabled")
+
+    # ---- Main inference loop ----
+    total_steps = len(target_times)
+    metrics_history: list[dict] = []
     transfer_stats = {"host_transfer_count": 0, "host_transfer_bytes": 0}
     pbar = tqdm(target_times, desc="JAX E2E Inference", unit="step")
+
     for step_idx, current_time in enumerate(pbar):
-        step_data = provider.load_step_data(current_time)
+        if eval_monitor is not None:
+            eval_monitor.start_step()
+
+        # --- A. Data loading (prefetched or synchronous) ---
+        if prefetcher is not None:
+            step_data = prefetcher.get()
+        else:
+            step_data = provider.load_step_data(current_time)
+            if spatial_plan is not None and spatial_transform_fn is not None:
+                step_data = spatial_transform_fn(step_data)
+
         forcing_input = step_data["forcings"][:, 0]
         bathy_input = step_data["bathy"][:, 0]
         target_input = step_data["spec_label"][:, 0]
         mask_input = step_data["mask"]
-        if spatial_plan is not None:
-            forcing_input = transform_spatial_array(forcing_input, spatial_plan, (1, 2))
-            bathy_input = transform_spatial_array(bathy_input, spatial_plan, (1, 2))
-            target_input = transform_spatial_array(target_input, spatial_plan, (1, 2))
-            mask_input = transform_spatial_array(mask_input, spatial_plan, (2, 3))
 
+        if eval_monitor is not None:
+            eval_monitor.end_stage("pre")
+
+        # --- B. Inference (JAX async dispatch) ---
         forcing_step = place_step_data(forcing_input, model, sharding=forcing_sharding)
         bathy_step = place_step_data(bathy_input, model, sharding=bathy_sharding)
         target_step = place_step_data(target_input, model, sharding=spec_sharding)
@@ -295,65 +481,114 @@ def main():
             input_norm=input_norm,
         )
 
+        # Wave parameters on device (cheap follow-up to inference JIT)
         pred_params = compute_wave_parameters_jax(spec_next, ds_info["freq"], ds_info["theta"], theta_in_degrees=True)
         label_params = compute_wave_parameters_jax(target_step, ds_info["freq"], ds_info["theta"], theta_in_degrees=True)
-        if include_stokes:
-            pred_params.update(compute_stokes_drift_vector_jax(spec_next, ds_info["freq"], ds_info["theta"], bathy_step, theta_in_degrees=True))
-            label_params.update(compute_stokes_drift_vector_jax(target_step, ds_info["freq"], ds_info["theta"], bathy_step, theta_in_degrees=True))
 
+        # --- C. Device → Host transfer (synchronisation point) ---
         pred_params_host = device_to_host(pred_params, transfer_stats)
         label_params_host = device_to_host(label_params, transfer_stats)
-        mask_host = np.squeeze(np.asarray(mask_input), axis=(0, 1, -1))
-        swh_rmse = _rmse_masked(pred_params_host["swh"][0], label_params_host["swh"][0], mask_host)
-        mwd_rmse = _circular_rmse_deg_masked(pred_params_host["mwd"][0], label_params_host["mwd"][0], mask_host)
-        mwp_rmse = _rmse_masked(pred_params_host["mwp"][0], label_params_host["mwp"][0], mask_host)
         has_nan = bool(device_to_host(jnp.any(jnp.isnan(spec_next)), transfer_stats))
-        pbar.set_postfix(swh_rmse=f"{swh_rmse:.3f}m", mwd_rmse=f"{mwd_rmse:.2f}°", mwp_rmse=f"{mwp_rmse:.3f}s")
 
-        should_save_iwp = args.iwp_save_interval > 0 and (step_idx % args.iwp_save_interval == 0 or step_idx == len(target_times) - 1)
-        if should_save_iwp:
-            _save_iwp(
-                {key: value[0] for key, value in pred_params_host.items()},
-                mask_host,
-                current_time,
-                ds_info,
-                args.results_dir,
-                "prediction",
-                resolved_output,
-                args.save_as,
-            )
-            if args.save_iwp_label:
-                _save_iwp(
-                    {key: value[0] for key, value in label_params_host.items()},
-                    mask_host,
-                    current_time,
-                    ds_info,
-                    args.results_dir,
-                    "label",
-                    resolved_output,
-                    args.save_as,
-                )
+        # spec_next host copy: only if checkpoint or Stokes needed
+        save_checkpoint = current_time in checkpoint_times
+        need_spec_host = save_checkpoint or (stokes_cache is not None)
+        spec_pred_np = np.asarray(device_to_host(spec_next, transfer_stats)) if need_spec_host else None
 
-        if current_time in checkpoint_times:
-            spec_next_host = device_to_host(spec_next, transfer_stats)
-            _save_checkpoint_spectrum(spec_next_host, current_time, ds_info, args.results_dir)
+        mask_host = np.squeeze(np.asarray(mask_input), axis=(0, 1, -1))
 
-        metrics_history.append(
-            {
-                "time": str(current_time),
-                "step": step_idx,
-                "swh_rmse_m": swh_rmse,
-                "mwd_rmse_deg": mwd_rmse,
-                "mwp_rmse_s": mwp_rmse,
-                "has_nan": has_nan,
-            }
+        if eval_monitor is not None:
+            eval_monitor.end_stage("infer")
+
+        # --- D. Post-processing (async or synchronous) ---
+        postproc_kwargs = dict(
+            pred_params_host=pred_params_host,
+            label_params_host=label_params_host,
+            spec_pred_np=spec_pred_np,
+            mask_host=mask_host,
+            current_time=current_time,
+            step_idx=step_idx,
+            total_steps=total_steps,
+            has_nan=has_nan,
+            ds_info=ds_info,
+            results_dir=args.results_dir,
+            resolved_output=resolved_output,
+            iwp_save_interval=args.iwp_save_interval,
+            save_iwp_label=args.save_iwp_label,
+            save_as=args.save_as,
+            save_checkpoint=save_checkpoint,
+            stokes_cache=stokes_cache,
         )
+
+        if postprocessor is not None:
+            postprocessor.submit(_postprocess_one_step, **postproc_kwargs)
+            completed = postprocessor.try_collect()
+            if completed:
+                metrics_history.extend(completed)
+            postfix = {}
+            if completed:
+                last = completed[-1]
+                postfix.update(swh=f"{last['swh_rmse_m']:.3f}m", mwd=f"{last['mwd_rmse_deg']:.2f}°", mwp=f"{last['mwp_rmse_s']:.3f}s")
+            if eval_monitor is not None:
+                avgs = eval_monitor.get_averages()
+                snapshot = postprocessor.get_snapshot()
+                postfix.update(
+                    pre_s=f"{avgs.get('pre', 0):.2f}",
+                    infer_s=f"{avgs.get('infer', 0):.2f}",
+                    post_s=f"{avgs.get('post', 0):.2f}",
+                    q=f"{snapshot['outstanding']}/{snapshot['max_outstanding']}",
+                    run=f"{snapshot['running']}/{args.num_workers}",
+                )
+                if step_idx > 0 and step_idx % 50 == 0:
+                    logger.info(
+                        "[EVAL] step=%d/%d avg(s): pre=%.3f infer=%.3f post=%.3f | "
+                        "postproc outstanding=%d/%d running=%d/%d",
+                        step_idx, total_steps,
+                        avgs.get("pre", 0), avgs.get("infer", 0), avgs.get("post", 0),
+                        snapshot["outstanding"], snapshot["max_outstanding"],
+                        snapshot["running"], args.num_workers,
+                    )
+            if postfix:
+                pbar.set_postfix(**postfix)
+        else:
+            result = _postprocess_one_step(**postproc_kwargs)
+            metrics_history.append(result)
+            pbar.set_postfix(
+                swh=f"{result['swh_rmse_m']:.3f}m",
+                mwd=f"{result['mwd_rmse_deg']:.2f}°",
+                mwp=f"{result['mwp_rmse_s']:.3f}s",
+            )
+
+        if eval_monitor is not None:
+            eval_monitor.end_stage("post")
+
+    # ---- Cleanup ----
+    if postprocessor is not None:
+        logger.info("Draining post-processing queue...")
+        postprocessor.drain()
+        # Collect remaining results
+        remaining = postprocessor.try_collect()
+        if remaining:
+            metrics_history.extend(remaining)
+        postprocessor.shutdown()
+
+    if prefetcher is not None:
+        prefetcher.close()
+
+    if eval_monitor is not None:
+        avgs = eval_monitor.get_averages()
+        logger.info("[EVAL] Final stage mean per-step time (s):")
+        for stage, avg in avgs.items():
+            logger.info("  %-12s: %.4f", stage, avg)
+
+    # Ensure all metrics are collected (sort by step in case of async reordering)
+    metrics_history.sort(key=lambda m: m["step"])
 
     metrics_summary = {
         "steps": len(metrics_history),
-        "swh_rmse_m": float(np.nanmean([item["swh_rmse_m"] for item in metrics_history])),
-        "mwd_rmse_deg": float(np.nanmean([item["mwd_rmse_deg"] for item in metrics_history])),
-        "mwp_rmse_s": float(np.nanmean([item["mwp_rmse_s"] for item in metrics_history])),
+        "swh_rmse_m": float(np.nanmean([item["swh_rmse_m"] for item in metrics_history])) if metrics_history else float("nan"),
+        "mwd_rmse_deg": float(np.nanmean([item["mwd_rmse_deg"] for item in metrics_history])) if metrics_history else float("nan"),
+        "mwp_rmse_s": float(np.nanmean([item["mwp_rmse_s"] for item in metrics_history])) if metrics_history else float("nan"),
         "host_transfer_count": transfer_stats["host_transfer_count"],
         "host_transfer_bytes": transfer_stats["host_transfer_bytes"],
         "nan_steps": int(sum(1 for item in metrics_history if item["has_nan"])),

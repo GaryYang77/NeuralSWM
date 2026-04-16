@@ -36,6 +36,13 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 MESH_SHAPE="${MESH_SHAPE:-1,2,2}"
 MESH_AXES=""
 
+# Threading pipeline
+NUM_WORKERS=4               # post-processing thread pool workers
+MAX_OUTSTANDING=8           # max queued post-processing tasks (backpressure)
+NO_PREFETCH=false           # disable data prefetch thread
+NO_ASYNC=false              # disable async post-processing
+EVAL=false                  # enable runtime timing/congestion monitor
+
 while [[ $# -gt 0 ]]; do
   case $1 in
     --spectrum-dir)         SPECTRUM_DIR="$2"; shift 2 ;;
@@ -57,6 +64,11 @@ while [[ $# -gt 0 ]]; do
     --mesh-shape)           MESH_SHAPE="$2"; shift 2 ;;
     --mesh-axes)            MESH_AXES="$2"; shift 2 ;;
     --python-bin)           PYTHON_BIN="$2"; shift 2 ;;
+    --num-workers)          NUM_WORKERS="$2"; shift 2 ;;
+    --max-outstanding)      MAX_OUTSTANDING="$2"; shift 2 ;;
+    --no-prefetch)          NO_PREFETCH=true; shift ;;
+    --no-async)             NO_ASYNC=true; shift ;;
+    --eval)                 EVAL=true; shift ;;
     -h|--help)
       echo "NeuralWave JAX Distributed E2E Streaming Inference"
       echo "Usage: $0 [options]"
@@ -79,6 +91,13 @@ while [[ $# -gt 0 ]]; do
       echo "  --input-norm-path PATH       Input normalization stats JSON"
       echo "  --mesh-shape SHAPE           Device mesh shape (default: 4)"
       echo "  --mesh-axes NAMES            Comma-separated axis names"
+      echo ""
+      echo "Threading pipeline options:"
+      echo "  --num-workers N              Post-processing thread pool workers (default: 4)"
+      echo "  --max-outstanding N          Max queued post-processing tasks (default: 8)"
+      echo "  --no-prefetch                Disable data prefetch thread"
+      echo "  --no-async                   Disable async post-processing (serial fallback)"
+      echo "  --eval                       Enable runtime timing/congestion monitor"
       exit 0
       ;;
     *) echo "Unknown option: $1"; exit 1 ;;
@@ -113,6 +132,13 @@ if [[ -n "$OUTPUT_PARAMS" ]]; then CMD="$CMD --output-params \"$OUTPUT_PARAMS\""
 if [[ -n "$INPUT_NORM_PATH" ]]; then CMD="$CMD --input-norm-path \"$INPUT_NORM_PATH\""; fi
 if [[ -n "$MESH_AXES" ]]; then CMD="$CMD --mesh-axes \"$MESH_AXES\""; fi
 
+# Threading pipeline
+CMD="$CMD --num-workers $NUM_WORKERS"
+CMD="$CMD --max-outstanding $MAX_OUTSTANDING"
+if [[ "$NO_PREFETCH" == true ]]; then CMD="$CMD --no-prefetch"; fi
+if [[ "$NO_ASYNC" == true ]]; then CMD="$CMD --no-async"; fi
+if [[ "$EVAL" == true ]]; then CMD="$CMD --eval"; fi
+
 echo "=========================================="
 echo "JAX Distributed E2E Inference Config"
 echo "=========================================="
@@ -124,6 +150,12 @@ echo "Mesh Axes:            ${MESH_AXES:-<auto>}"
 echo "IWP Save Interval:    $IWP_SAVE_INTERVAL"
 echo "Save As:              $SAVE_AS"
 echo "Python Bin:           $PYTHON_BIN"
+echo "------------------------------------------"
+echo "Num Workers:          $NUM_WORKERS"
+echo "Max Outstanding:      $MAX_OUTSTANDING"
+echo "No Prefetch:          $NO_PREFETCH"
+echo "No Async:             $NO_ASYNC"
+echo "Eval Monitor:         $EVAL"
 echo "=========================================="
 echo "Command: $CMD"
 echo "=========================================="
