@@ -14,7 +14,7 @@ START_DATE="2022-01-02 00:00:00"
 END_DATE="2022-01-02 12:00:00"
 
 CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend_sampling"
-CHECKPOINT_DIR="./examples/outputs/demo_train_jax_validation/best_checkpoint"
+CHECKPOINT_DIR="./examples/outputs/demo_train_jax/best_checkpoint"
 RESULTS_DIR="./examples/outputs/demo_infer_e2e_jax"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"

@@ -45,7 +45,7 @@ from physics_jax.tendencies import (
 
 
 SPEC_SHAPE = (24, 30)
-STANDARD_CONFIG_DIR = Path(__file__).resolve().parents[1] / "standard_configs_jax"
+STANDARD_CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
 
 _BASE_METADATA = {
     "gravity": 9.806,

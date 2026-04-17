@@ -38,6 +38,9 @@ done
 
 mkdir -p "$SAVE_DIR"
 
+# export CUDA_VISIBLE_DEVICES=0
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
 echo "Running distributed JAX demo training (mesh=$MESH_SHAPE)..."
 "$PYTHON_BIN" train_jax.py \
   --data-mode source \

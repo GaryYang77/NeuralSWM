@@ -1,39 +1,75 @@
-# NeuralWave-JAX
+# NeuralSWM
 
-This branch is the JAX rewrite of NeuralWave, a hybrid physics-AI framework for ocean wave modeling. The goal of this branch is to migrate the original NeuralWave workflow to JAX while preserving the physical modeling logic, numerical behavior, and end-to-end training and inference capability of the original system.
+**NeuralSWM** is a hybrid physics-AI framework for ocean wave modeling, implemented in [JAX](https://github.com/google/jax) / [Flax NNX](https://github.com/google/flax). It combines data-driven neural parameterizations with a differentiable surface wave dynamics solver, enabling end-to-end training and inference on spectral wave models.
 
-The branch includes JAX implementations of the major NeuralWave components used in day-to-day workflows, including data loading, model execution, training, source-data inference, and end-to-end streaming inference. The rewrite was validated step by step during the migration process, with tests added at each stage to check both correctness and consistency against the intended behavior.
+NeuralSWM is the continuation of the [NeuralWave](https://github.com/GaryYang77/NeuralWave) project. The original NeuralWave codebase was implemented in PyTorch; this repository carries forward all core modeling logic and physics as the designated JAX implementation. All future development of the JAX version — including architecture improvements, new physics modules, and inference optimizations — takes place in this repository. The branch [``jax_version``](https://github.com/GaryYang77/NeuralWave/tree/jax_version) of NeuralWave is no longer maintained.
+
+The framework covers the full modeling pipeline: raw ERA5 data ingestion, wave spectrum normalization, neural model training (single-device and distributed SPMD), source-term inference, and end-to-end streaming inference.
+
+## Requirements
+
+- Python 3.10+
+- JAX 0.4.30+ (CPU or CUDA 12)
+- See [requirements.txt](requirements.txt) for the full dependency list
+
+> **Windows note**: JAX CUDA is not supported on Windows. Use CPU mode locally or deploy on Linux/WSL for GPU training.
+
+## Installation
+
+```bash
+git clone https://github.com/GaryYang77/NeuralSWM.git
+cd NeuralSWM
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+```
 
 ## Quick Start
 
-Install the JAX branch dependencies:
+Run the provided examples end-to-end with the demo dataset in `examples/data/`:
 
 ```bash
-git clone https://github.com/GaryYang77/NeuralWave.git
-cd NeuralWave
-python -m venv .venv
-pip install -r requirements_jax.txt
-```
-
-Run the provided JAX examples with the demo data in examples/data:
-
-```bash
+# 1. Train a JAX model from raw ERA5 source data
 bash examples/demo_train_jax_from_source.sh
+
+# 2. Run source-term inference with a trained checkpoint
 bash examples/demo_infer_from_source_jax.sh
+
+# 3. Run full end-to-end streaming inference
 bash examples/demo_infer_e2e_jax.sh
 ```
 
-Example outputs will be written to examples/outputs.
+Outputs are written to `examples/outputs/`.
 
-## Test Reproduction
+## Repository Structure
 
-You can run the full migration validation suite with:
-
-```bash
-pytest tests/ -q
+```
+configs/               JAX gin configuration files
+dataloader_source_jax.py
+dataset_source_jax.py
+train_jax.py           Training entry point
+inference_jax_from_source.py
+inference_E2E_jax.py
+networks_jax/          Flax NNX network modules + PyTorch weight conversion
+neuralwave_jax/        Core model architecture (gin-configurable)
+physics_jax/           Differentiable wave physics (flux, integrator, tendencies)
+inference/             JAX inference core and streaming pipeline
+training/              Training loop, optimizer, distributed SPMD
+utils/                 Distributed helpers, logging, normalization utilities
+configs/               Standard gin configs
+examples/              Demo shell scripts and sample data
 ```
 
-This test suite is the accumulated validation set built throughout the full JAX rewrite process. It covers the major migration stages from the initial infrastructure work to the final integration tasks, and serves as the main reproducibility evidence for the rigor and correctness of the rewrite. On a single GPU, the full suite takes about 30 minutes in total.
+## PyTorch Checkpoint Interoperability
+
+NeuralSWM can load weights from PyTorch checkpoints trained with the original NeuralWave framework. Use `networks_jax/conversion.py` and `neuralwave_jax.architecture.load_converted_weights` to transfer parameters into a JAX model:
+
+```python
+from neuralwave_jax.architecture import create_jax_model_from_gin, load_converted_weights
+
+model = create_jax_model_from_gin("configs/model_mlpParam_c5_sdnEmb2_NNTend_sampling.gin")
+model = load_converted_weights(model, "path/to/torch_checkpoint.pt")
+```
 
 ## Contact
 

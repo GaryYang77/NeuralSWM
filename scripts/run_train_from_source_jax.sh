@@ -45,7 +45,7 @@ print_help() {
     echo "  --wind-nc PATH             ERA5 wind NetCDF path"
     echo "  --start-date STRING        Start datetime"
     echo "  --end-date STRING          End datetime"
-    echo "  --config-name NAME         JAX gin config name under standard_configs_jax"
+    echo "  --config-name NAME         JAX gin config name under configs/"
     echo "  --config-dir PATH          Optional JAX gin config directory override"
     echo "  --save-dir PATH            Directory to save JAX checkpoints"
     echo "  --lead-time N              Lead time (default: 3)"

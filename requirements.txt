@@ -1,15 +1,44 @@
-dask
-gin_config
-integrators
-matplotlib
-numpy
-omegaconf
-pandas
-scikit_learn
-scipy
-seaborn
-torch
-tqdm
+# NeuralWave-JAX Dependencies
+# Base: Python 3.10+
+#
+# Note: On Windows, JAX CUDA is not yet supported.
+# Use `pip install jax` for CPU-only, or install on Linux/WSL for GPU support.
+# For GPU: pip install jax[cuda12]
+
+# Core JAX stack
+jax==0.6.2
+jaxlib==0.6.2
+
+# Neural network framework (Flax NNX)
+flax==0.10.7
+
+# Optimizer library
+optax==0.2.8
+
+# Checkpointing
+# Note: orbax-checkpoint>=0.11 requires uvloop (not available on Windows).
+# Use 0.6.x on Windows; upgrade to latest on Linux for production.
+orbax-checkpoint==0.11.33
+
+# Configuration
+gin-config>=0.5.0
+
+# Type annotations for JAX arrays
+jaxtyping>=0.2.28
+
+# Testing
+pytest>=7.0
+absl-py>=1.4.0
+
+# Numerical / Scientific
+numpy>=1.24
+scipy>=1.10
+
+# I/O & Visualization (shared with PyTorch version)
 xarray
-cfgrib
 netCDF4
+matplotlib
+pandas==2.3.3
+tqdm
+seaborn
+scikit-learn

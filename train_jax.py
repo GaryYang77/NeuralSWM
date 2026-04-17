@@ -67,7 +67,7 @@ def _load_input_norm(path: str | None):
 
 def _parse_args():
     parser = argparse.ArgumentParser(description="NeuralWave JAX training")
-    parser.add_argument("--config-name", type=str, default="model_mlpParam_c5_sdnEmb2_NNTend", help="JAX gin config name under standard_configs_jax")
+    parser.add_argument("--config-name", type=str, default="model_mlpParam_c5_sdnEmb2_NNTend", help="JAX gin config name under configs/")
     parser.add_argument("--config-dir", type=str, default=None, help="Directory containing JAX gin configs")
     parser.add_argument("--data-mode", type=str, choices=["processed", "source"], default="processed", help="Training data mode")
     parser.add_argument("--data-path", type=str, default="./data/E2EWaveDataset_train.nc", help="Processed NetCDF training dataset")

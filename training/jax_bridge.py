@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Torch/JAX batch staging helpers for Gate 4 training."""
+"""JAX batch staging helpers — numpy/jax.Array only pipeline."""
 
 from __future__ import annotations
 
@@ -7,27 +7,13 @@ from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 
 def _is_torch_tensor_like(value: Any) -> bool:
+    """Duck-type check for torch tensors without importing torch."""
     module_name = getattr(type(value), "__module__", "")
     return module_name == "torch" or module_name.startswith("torch.")
-
-
-def _torch_device_type(value: Any) -> str | None:
-    device = getattr(value, "device", None)
-    return getattr(device, "type", None)
-
-
-def _target_jax_device():
-    backend = jax.default_backend()
-    if backend == "gpu":
-        return jax.devices("gpu")[0]
-    if backend == "tpu":
-        return jax.devices("tpu")[0]
-    return jax.devices("cpu")[0]
 
 
 def contains_torch_tensors(value: Any) -> bool:
@@ -43,11 +29,30 @@ def contains_torch_tensors(value: Any) -> bool:
 
 
 def assert_no_torch_tensors(value: Any, *, context: str = "batch") -> None:
+    """Raise if *value* contains any torch.Tensor (safety guard)."""
     if contains_torch_tensors(value):
-        raise TypeError(f"{context} contains torch.Tensor; Gate 4.5 JAX-native pipeline expects numpy.ndarray or jax.Array inputs")
+        raise TypeError(
+            f"{context} contains torch.Tensor; the JAX-native pipeline "
+            "expects numpy.ndarray or jax.Array inputs only."
+        )
 
 
-def stage_value(value: Any, *, allow_torch: bool = True):
+def _target_jax_device():
+    backend = jax.default_backend()
+    if backend == "gpu":
+        return jax.devices("gpu")[0]
+    if backend == "tpu":
+        return jax.devices("tpu")[0]
+    return jax.devices("cpu")[0]
+
+
+def stage_value(value: Any, *, allow_torch: bool = False):
+    """Recursively stage *value* onto the active JAX device.
+
+    Accepts numpy.ndarray and jax.Array inputs.  Torch tensors are rejected
+    when *allow_torch* is False (default).  Use ``allow_torch=True`` only in
+    legacy interop code paths (e.g. checkpoint conversion utilities).
+    """
     if value is None or isinstance(value, (bool, int, float, str, bytes)):
         return value
 
@@ -71,36 +76,29 @@ def stage_value(value: Any, *, allow_torch: bool = True):
     if isinstance(value, list):
         return [stage_value(item, allow_torch=allow_torch) for item in value]
 
-    if not allow_torch and _is_torch_tensor_like(value):
-        raise TypeError("torch.Tensor is not allowed in this staging path")
+    if _is_torch_tensor_like(value):
+        if not allow_torch:
+            raise TypeError(
+                f"Unexpected torch.Tensor in JAX pipeline. "
+                "Use allow_torch=True only in checkpoint conversion paths."
+            )
+        # Lazy torch interop: convert to numpy without importing torch at module level.
+        if hasattr(value, "detach"):
+            value = value.detach()
+        if hasattr(value, "cpu"):
+            value = value.cpu()
+        if hasattr(value, "numpy"):
+            value = value.numpy()
 
-    if hasattr(value, "detach"):
-        value = value.detach()
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind not in "biufc":
+            return value
+        return jax.device_put(value, _target_jax_device())
 
-    if hasattr(value, "is_contiguous") and callable(value.is_contiguous) and not value.is_contiguous():
-        value = value.contiguous()
-
-    # Torch CPU tensors should follow the normal device_put path so they land on
-    # the active JAX device instead of staying committed on CPU via DLPack.
-    if _is_torch_tensor_like(value) and _torch_device_type(value) == "cpu":
-        value = value.cpu().numpy()
-
-    if not isinstance(value, np.ndarray) and hasattr(value, "__dlpack__") and hasattr(value, "__dlpack_device__"):
-        try:
-            return jax.dlpack.from_dlpack(value)
-        except (TypeError, ValueError, RuntimeError, BufferError):
-            pass
-
-    if hasattr(value, "cpu") and hasattr(value, "numpy"):
-        value = value.cpu().numpy()
-
-    if isinstance(value, np.ndarray) and value.dtype.kind not in "biufc":
-        return value
-
-    return jax.device_put(value, _target_jax_device())
+    raise TypeError(f"Unsupported input type for staging: {type(value)}")
 
 
-def stage_batch(batch: Any, *, allow_torch: bool = True):
+def stage_batch(batch: Any, *, allow_torch: bool = False):
     return stage_value(batch, allow_torch=allow_torch)
 
 
