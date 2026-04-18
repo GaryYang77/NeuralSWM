@@ -31,6 +31,7 @@ NUM_WORKERS=8
 SPEC_NORM_PATH="../WaveDataProcess/normalization_params/freq_wise_norm_SouthChinaSea_2022.nc"
 INPUT_NORM_PATH=""
 CHECKPOINT_DIR=""
+CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 
 SEED=16
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -60,6 +61,7 @@ print_help() {
     echo "  --spec-norm-path PATH      Per-frequency spectrum normalization NetCDF"
     echo "  --input-norm-path PATH     Parameterization input normalization JSON"
     echo "  --checkpoint-dir PATH      Resume from existing JAX checkpoint dir"
+    echo "  --checkpoint-level LEVEL   Integrator rematerialization level (default: per_phase)"
     echo "  --seed N                   Global seed (default: 16)"
     echo "  --python-bin PATH          Python executable (default: python)"
     echo "  -h, --help                 Show this help message"
@@ -107,6 +109,8 @@ while [[ $# -gt 0 ]]; do
             INPUT_NORM_PATH="$2"; shift 2 ;;
         --checkpoint-dir)
             CHECKPOINT_DIR="$2"; shift 2 ;;
+        --checkpoint-level)
+            CHECKPOINT_LEVEL="$2"; shift 2 ;;
         --seed)
             SEED="$2"; shift 2 ;;
         --python-bin)
@@ -136,6 +140,7 @@ CMD+=" --patience $PATIENCE"
 CMD+=" --train-split-ratio $TRAIN_SPLIT_RATIO"
 CMD+=" --num-workers $NUM_WORKERS"
 CMD+=" --seed $SEED"
+CMD+=" --checkpoint-level \"$CHECKPOINT_LEVEL\""
 
 if [[ -n "$CONFIG_DIR" ]]; then
     CMD+=" --config-dir \"$CONFIG_DIR\""
@@ -176,6 +181,7 @@ echo "Workers: $NUM_WORKERS"
 echo "Spec Norm Path: ${SPEC_NORM_PATH:-<none>}"
 echo "Input Norm Path: ${INPUT_NORM_PATH:-<none>}"
 echo "Checkpoint Dir: ${CHECKPOINT_DIR:-<none>}"
+echo "Checkpoint Level: $CHECKPOINT_LEVEL"
 echo "Seed: $SEED"
 echo "Python Bin: $PYTHON_BIN"
 echo "=========================================="

@@ -17,6 +17,9 @@ CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend_sampling"
 SAVE_DIR="./examples/outputs/demo_train_jax"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
+# Phase 1 default: per-phase rematerialization cuts activation memory while
+# remaining numerically identical to the non-checkpointed forward path.
+CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 LEAD_TIME=3
 BATCH_SIZE=1
 EPOCHS=1
@@ -29,6 +32,7 @@ SEED=42
 while [[ $# -gt 0 ]]; do
   case $1 in
     --save-dir) SAVE_DIR="$2"; shift 2 ;;
+    --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -36,6 +40,7 @@ done
 mkdir -p "$SAVE_DIR"
 
 echo "Running JAX demo training..."
+echo "Checkpoint level: $CHECKPOINT_LEVEL"
 "$PYTHON_BIN" train_jax.py \
   --data-mode source \
   --spectrum-dir "$SPECTRUM_DIR" \
@@ -52,6 +57,7 @@ echo "Running JAX demo training..."
   --patience "$PATIENCE" \
   --train-split-ratio "$TRAIN_SPLIT" \
   --num-workers "$NUM_WORKERS" \
-  --seed "$SEED"
+  --seed "$SEED" \
+  --checkpoint-level "$CHECKPOINT_LEVEL"
 
 echo "Done. Checkpoints should be under: $SAVE_DIR"

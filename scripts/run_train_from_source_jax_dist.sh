@@ -34,6 +34,7 @@ NUM_WORKERS=8
 SPEC_NORM_PATH="../WaveDataProcess/normalization_params/freq_wise_norm_SouthChinaSea_2022.nc"
 INPUT_NORM_PATH=""
 CHECKPOINT_DIR=""
+CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 
 SEED=16
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -67,6 +68,7 @@ print_help() {
     echo "  --spec-norm-path PATH      Per-frequency spectrum normalization NetCDF"
     echo "  --input-norm-path PATH     Parameterization input normalization JSON"
     echo "  --checkpoint-dir PATH      Resume from existing JAX checkpoint dir"
+    echo "  --checkpoint-level LEVEL   Integrator rematerialization level (default: per_phase)"
     echo "  --seed N                   Global seed (default: 16)"
     echo "  --mesh-shape SHAPE         Device mesh shape, e.g. '4' or '2,2' (default: 4)"
     echo "  --mesh-axes NAMES          Comma-separated axis names (auto-derived if omitted)"
@@ -96,6 +98,7 @@ while [[ $# -gt 0 ]]; do
         --spec-norm-path)   SPEC_NORM_PATH="$2"; shift 2 ;;
         --input-norm-path)  INPUT_NORM_PATH="$2"; shift 2 ;;
         --checkpoint-dir)   CHECKPOINT_DIR="$2"; shift 2 ;;
+        --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
         --seed)             SEED="$2"; shift 2 ;;
         --mesh-shape)       MESH_SHAPE="$2"; shift 2 ;;
         --mesh-axes)        MESH_AXES="$2"; shift 2 ;;
@@ -126,6 +129,7 @@ CMD+=" --patience $PATIENCE"
 CMD+=" --train-split-ratio $TRAIN_SPLIT_RATIO"
 CMD+=" --num-workers $NUM_WORKERS"
 CMD+=" --seed $SEED"
+CMD+=" --checkpoint-level \"$CHECKPOINT_LEVEL\""
 CMD+=" --mesh-shape \"$MESH_SHAPE\""
 
 if [[ -n "$CONFIG_DIR" ]]; then CMD+=" --config-dir \"$CONFIG_DIR\""; fi
@@ -150,6 +154,7 @@ echo "Lead Time:       $LEAD_TIME"
 echo "Batch Size:      $BATCH_SIZE"
 echo "Epochs:          $EPOCHS"
 echo "Learning Rate:   $LEARNING_RATE"
+echo "Checkpoint Lvl:  $CHECKPOINT_LEVEL"
 echo "Mesh Shape:      $MESH_SHAPE"
 echo "Mesh Axes:       ${MESH_AXES:-<auto>}"
 echo "Python Bin:      $PYTHON_BIN"

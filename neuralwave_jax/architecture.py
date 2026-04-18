@@ -32,7 +32,7 @@ from neuralwave_jax.parameterizations import (
 from neuralwave_jax.transforms import BaseDeTransform, BaseEnTransform
 from neuralwave_jax.typing import BoundaryCondition, EnvironmentDataDict, FieldSpectra, Freqs, Lon, Lat, MetadataDict, Theta, ValidMask
 from physics_jax.boundary import apply_boundary_condition, update_absorb_boundary
-from physics_jax.integrator import model_advance
+from physics_jax.integrator import CHECKPOINT_NONE, model_advance
 from physics_jax.physics import compute_group_velocity, solve_wavenumber
 from physics_jax.tendencies import (
     k_tendency,
@@ -310,6 +310,7 @@ class ModelArchitecture(nnx.Module):
         k_transport_min_samples: int = 1,
         k_transport_num_intra_batch_block: int | None = None,
         k_transport_default_rng_seed: int = 1,
+        checkpoint_level: str = CHECKPOINT_NONE,
     ):
         self.config = config
         self.metadata = deepcopy(config.get("metadata", {}))
@@ -331,6 +332,7 @@ class ModelArchitecture(nnx.Module):
         self.k_transport_min_samples = k_transport_min_samples
         self.k_transport_num_intra_batch_block = k_transport_num_intra_batch_block
         self.k_transport_default_rng_seed = k_transport_default_rng_seed
+        self.checkpoint_level = checkpoint_level
 
     def set_wave_environment(self, lon: Lon, lat: Lat, theta: Theta, freq: Freqs) -> ModelArchitecture:
         metadata = deepcopy(self.config.get("metadata", {}))
@@ -415,6 +417,7 @@ class ModelArchitecture(nnx.Module):
         else:
             integrator_kwargs["k_tendency_fn"] = k_tendency
 
+        integrator_kwargs["checkpoint_level"] = self.checkpoint_level
         return integrator_kwargs
 
     def __call__(
@@ -476,7 +479,11 @@ class ModelArchitecture(nnx.Module):
 
 
 # Below are helper functions for building and creating JAX models
-def build_standard_jax_model(config_name: str, rng_seed: int = 0) -> ModelArchitecture:
+def build_standard_jax_model(
+    config_name: str,
+    rng_seed: int = 0,
+    checkpoint_level: str = CHECKPOINT_NONE,
+) -> ModelArchitecture:
     standard_cfg = _STANDARD_MODEL_CONFIGS.get(config_name)
     if standard_cfg is None:
         raise KeyError(f"Unsupported standard config: {config_name}")
@@ -503,6 +510,7 @@ def build_standard_jax_model(config_name: str, rng_seed: int = 0) -> ModelArchit
         k_transport_min_samples=standard_cfg.get("k_transport_min_samples", 1),
         k_transport_num_intra_batch_block=standard_cfg.get("k_transport_num_intra_batch_block"),
         k_transport_default_rng_seed=rng_seed + 4,
+        checkpoint_level=checkpoint_level,
     )
 
 

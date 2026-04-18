@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Pure JAX operator-splitting integrators for NeuralWave."""
+"""Pure JAX operator-splitting integrators for NeuralWave.
+
+Supports configurable gradient rematerialization (``jax.checkpoint``) to reduce
+peak activation memory during training, enabling single-GPU global-domain runs.
+"""
 
 import math
 from typing import Callable, Optional
@@ -16,6 +20,19 @@ TendencyFn = Callable[..., jax.Array]
 BoundaryFn = Callable[[jax.Array], jax.Array]
 ApplyBoundaryFn = Callable[[jax.Array, jax.Array, jax.Array], jax.Array]
 StotAdvanceFn = Callable[..., jax.Array]
+
+CHECKPOINT_NONE = "none"
+"""No rematerialization — fastest forward, highest memory."""
+
+CHECKPOINT_PER_STEP = "per_step"
+"""Rematerialize each full integrator step — moderate savings."""
+
+CHECKPOINT_PER_PHASE = "per_phase"
+"""Rematerialize each physics phase — maximum memory reduction (~50-70%)."""
+
+_VALID_CHECKPOINT_LEVELS = frozenset(
+    {CHECKPOINT_NONE, CHECKPOINT_PER_STEP, CHECKPOINT_PER_PHASE}
+)
 
 
 def _gcd(a: int, b: int) -> int:
@@ -96,6 +113,352 @@ def simple_stot_integrator(
     return jnp.where(mask_expanded, updated_spectra, spectra)
 
 
+# ---------------------------------------------------------------------------
+# Per-phase functions for operator-splitting integrator
+# ---------------------------------------------------------------------------
+
+
+def _phase_spectral_half_step(
+    spectra: jax.Array,
+    should_integrate_th: jax.Array,
+    should_integrate_k: jax.Array,
+    dt_th: float,
+    dt_k: float,
+    th_tendency_fn: TendencyFn,
+    k_tendency_fn: TendencyFn,
+    physics_metadata: dict,
+    depth: jax.Array,
+    DdDx: jax.Array,
+    DdDy: jax.Array,
+) -> jax.Array:
+    """Apply theta and wavenumber half-step updates on interior points.
+
+    Implements the spectral refraction half-step of the Strang splitting
+    scheme (WW3 Manual v6.07, §3.3.2).
+
+    Parameters
+    ----------
+    spectra : jax.Array
+        Wave action spectra, shape ``(B, H, W, D, F)``.
+    should_integrate_th : jax.Array
+        Scalar boolean — whether to apply the theta half-step.
+    should_integrate_k : jax.Array
+        Scalar boolean — whether to apply the wavenumber half-step.
+    dt_th : float
+        Theta refraction time step [s].
+    dt_k : float
+        Wavenumber refraction time step [s].
+    th_tendency_fn : TendencyFn
+        Theta tendency calculator.
+    k_tendency_fn : TendencyFn
+        Wavenumber tendency calculator.
+    physics_metadata : dict
+        Sanitized physics metadata.
+    depth : jax.Array
+        Bathymetry, ``(B, H, W, 1, 1)``.
+    DdDx, DdDy : jax.Array
+        Depth gradients, ``(B, H, W, 1, 1)``.
+
+    Returns
+    -------
+    jax.Array
+        Updated spectra, shape ``(B, H, W, D, F)``.
+    """
+    th_tend = th_tendency_fn(
+        spectra, dt=dt_th, metadata=physics_metadata,
+        depth=depth, DdDx=DdDx, DdDy=DdDy,
+    )
+    update_th = jnp.where(
+        should_integrate_th, 0.5 * dt_th * th_tend, jnp.zeros_like(th_tend),
+    )
+    spectra = _update_interior(spectra, update_th)
+
+    k_tend = k_tendency_fn(
+        spectra, dt=dt_k, metadata=physics_metadata,
+        depth=depth, DdDx=DdDx, DdDy=DdDy,
+    )
+    update_k = jnp.where(
+        should_integrate_k, 0.5 * dt_k * k_tend, jnp.zeros_like(k_tend),
+    )
+    return _update_interior(spectra, update_k)
+
+
+def _phase_spatial_single_direction(
+    spectra: jax.Array,
+    should_integrate_first: jax.Array,
+    should_integrate_second: jax.Array,
+    dt_first: float,
+    dt_second: float,
+    first_tendency_fn: TendencyFn,
+    second_tendency_fn: TendencyFn,
+    physics_metadata: dict,
+    land_mask: jax.Array,
+    boundary_condition: jax.Array,
+    mask: jax.Array,
+    boundary_update_func: BoundaryFn,
+    apply_boundary_func: ApplyBoundaryFn,
+) -> jax.Array:
+    """Execute one spatial propagation path (first-then-second direction).
+
+    Parameters
+    ----------
+    spectra : jax.Array
+        Spectra, ``(B, H, W, D, F)``.
+    should_integrate_first, should_integrate_second : jax.Array
+        Scalar booleans controlling whether each direction is active.
+    dt_first, dt_second : float
+        Time step sizes [s] for each direction.
+    first_tendency_fn, second_tendency_fn : TendencyFn
+        Tendency calculators for first and second directions.
+    physics_metadata : dict
+        Sanitized physics metadata.
+    land_mask : jax.Array
+        Ocean mask, ``(B, H, W, 1, 1)``; True where sea.
+    boundary_condition : jax.Array
+        External boundary spectra, ``(B, H, W, D, F)``.
+    mask : jax.Array
+        Sea/land mask, ``(B, H, W)``.
+    boundary_update_func : BoundaryFn
+        Boundary refresh (e.g. absorb zeros at edges).
+    apply_boundary_func : ApplyBoundaryFn
+        Boundary condition injection.
+
+    Returns
+    -------
+    jax.Array
+        Spectra after two-direction propagation, ``(B, H, W, D, F)``.
+    """
+    spectra = apply_boundary_func(spectra, boundary_condition, mask)
+    tend_1 = first_tendency_fn(
+        spectra, dt=dt_first, metadata=physics_metadata, land_mask=land_mask,
+    )
+    update_1 = jnp.where(
+        should_integrate_first, dt_first * tend_1, jnp.zeros_like(tend_1),
+    )
+    spectra = boundary_update_func(jnp.clip(spectra + update_1, min=0.0))
+
+    spectra = apply_boundary_func(spectra, boundary_condition, mask)
+    tend_2 = second_tendency_fn(
+        spectra, dt=dt_second, metadata=physics_metadata, land_mask=land_mask,
+    )
+    update_2 = jnp.where(
+        should_integrate_second, dt_second * tend_2, jnp.zeros_like(tend_2),
+    )
+    return boundary_update_func(jnp.clip(spectra + update_2, min=0.0))
+
+
+def _phase_spatial_propagation(
+    spectra: jax.Array,
+    yfirst_current: jax.Array,
+    should_integrate_x: jax.Array,
+    should_integrate_y: jax.Array,
+    dt_x: float,
+    dt_y: float,
+    x_tendency_fn: TendencyFn,
+    y_tendency_fn: TendencyFn,
+    physics_metadata: dict,
+    land_mask: jax.Array,
+    boundary_condition: jax.Array,
+    mask: jax.Array,
+    boundary_update_func: BoundaryFn,
+    apply_boundary_func: ApplyBoundaryFn,
+) -> jax.Array:
+    """Dual-path spatial propagation with alternating Y/X-first order.
+
+    Computes both Y-then-X and X-then-Y orderings and selects via
+    ``jnp.where`` to eliminate data-dependent branching (XLA-friendly).
+    Alternating the propagation order across steps removes the operator-
+    splitting direction bias (WW3 Manual v6.07, §3.3.1).
+
+    Parameters
+    ----------
+    spectra : jax.Array
+        Spectra, ``(B, H, W, D, F)``.
+    yfirst_current : jax.Array
+        Scalar boolean — True if Y should be propagated before X.
+    should_integrate_x, should_integrate_y : jax.Array
+        Scalar booleans.
+    dt_x, dt_y : float
+        Time step sizes [s] for X and Y propagation.
+    x_tendency_fn, y_tendency_fn : TendencyFn
+        Tendency calculators.
+    physics_metadata : dict
+        Sanitized physics metadata.
+    land_mask : jax.Array
+        Ocean mask, ``(B, H, W, 1, 1)``.
+    boundary_condition : jax.Array
+        External boundary spectra, ``(B, H, W, D, F)``.
+    mask : jax.Array
+        Sea/land mask, ``(B, H, W)``.
+    boundary_update_func : BoundaryFn
+        Boundary refresh.
+    apply_boundary_func : ApplyBoundaryFn
+        Boundary condition injection.
+
+    Returns
+    -------
+    jax.Array
+        Spectra after spatial propagation, ``(B, H, W, D, F)``.
+    """
+    common = dict(
+        physics_metadata=physics_metadata,
+        land_mask=land_mask,
+        boundary_condition=boundary_condition,
+        mask=mask,
+        boundary_update_func=boundary_update_func,
+        apply_boundary_func=apply_boundary_func,
+    )
+    spectra_y_first = _phase_spatial_single_direction(
+        spectra,
+        should_integrate_first=should_integrate_y,
+        should_integrate_second=should_integrate_x,
+        dt_first=dt_y, dt_second=dt_x,
+        first_tendency_fn=y_tendency_fn,
+        second_tendency_fn=x_tendency_fn,
+        **common,
+    )
+    spectra_x_first = _phase_spatial_single_direction(
+        spectra,
+        should_integrate_first=should_integrate_x,
+        should_integrate_second=should_integrate_y,
+        dt_first=dt_x, dt_second=dt_y,
+        first_tendency_fn=x_tendency_fn,
+        second_tendency_fn=y_tendency_fn,
+        **common,
+    )
+    return jnp.where(yfirst_current, spectra_y_first, spectra_x_first)
+
+
+def _phase_source_integration(
+    spectra: jax.Array,
+    should_integrate_stot: jax.Array,
+    stot: jax.Array,
+    dt_stot: float,
+    physics_metadata: dict,
+    mask: jax.Array,
+    boundary_condition: jax.Array,
+    stot_advance: StotAdvanceFn,
+    boundary_update_func: BoundaryFn,
+    apply_boundary_func: ApplyBoundaryFn,
+) -> jax.Array:
+    """Conditionally integrate source/sink terms.
+
+    Parameters
+    ----------
+    spectra : jax.Array
+        Spectra, ``(B, H, W, D, F)``.
+    should_integrate_stot : jax.Array
+        Scalar boolean — whether to apply source terms this sub-step.
+    stot : jax.Array
+        Source term, same shape as *spectra*.
+    dt_stot : float
+        Source integration time step [s].
+    physics_metadata : dict
+        Sanitized physics metadata.
+    mask : jax.Array
+        Sea/land mask, ``(B, H, W)``.
+    boundary_condition : jax.Array
+        External boundary spectra.
+    stot_advance : StotAdvanceFn
+        Source-term integrator function.
+    boundary_update_func : BoundaryFn
+        Boundary refresh.
+    apply_boundary_func : ApplyBoundaryFn
+        Boundary condition injection.
+
+    Returns
+    -------
+    jax.Array
+        Updated spectra, ``(B, H, W, D, F)``.
+    """
+    def _integrate(s: jax.Array) -> jax.Array:
+        s = boundary_update_func(s)
+        s = apply_boundary_func(s, boundary_condition, mask)
+        s = stot_advance(s, stot, dt=dt_stot, metadata=physics_metadata, mask=mask)
+        return jnp.clip(s, min=0.0)
+
+    return jax.lax.cond(should_integrate_stot, _integrate, lambda s: s, spectra)
+
+
+# ---------------------------------------------------------------------------
+# Integration schedule
+# ---------------------------------------------------------------------------
+
+
+def _prepare_integration_schedule(
+    dt_global: int,
+    dt_x: int,
+    dt_y: int,
+    dt_th: int,
+    dt_k: int,
+    dt_stot: int,
+    dtype,
+    yfirst_initial: bool,
+) -> dict:
+    """Compute the sub-step schedule and per-component execution masks.
+
+    Determines the minimum common time step (GCD of all active component
+    time steps), the total number of sub-steps, and boolean masks indicating
+    which components should execute at each sub-step.
+
+    Parameters
+    ----------
+    dt_global : int
+        Global integration time step [s].
+    dt_x, dt_y, dt_th, dt_k, dt_stot : int
+        Component time steps [s]; 0 means the component is disabled.
+    dtype
+        Floating-point dtype for mask computation.
+    yfirst_initial : bool
+        Initial Y-first flag for alternating spatial order.
+
+    Returns
+    -------
+    dict
+        Keys: ``num_steps``, ``should_integrate_*`` boolean masks of shape
+        ``(num_steps,)``, and ``yfirst_per_step`` boolean array.
+    """
+    active_dts = [int(dt) for dt in [dt_x, dt_y, dt_th, dt_k, dt_stot] if dt > 0]
+    if not active_dts:
+        return {"num_steps": 0}
+
+    dt_min = active_dts[0]
+    for dt_val in active_dts[1:]:
+        dt_min = _gcd(dt_min, dt_val)
+    num_steps = int(round(dt_global / dt_min))
+
+    should_x = _compute_should_mask(num_steps, dt_min, dt_x, dtype)
+    should_y = _compute_should_mask(num_steps, dt_min, dt_y, dtype)
+    should_th = _compute_should_mask(num_steps, dt_min, dt_th, dtype)
+    should_k = _compute_should_mask(num_steps, dt_min, dt_k, dtype)
+    should_stot = _compute_should_mask(num_steps, dt_min, dt_stot, dtype)
+
+    prior_x = jnp.concatenate([
+        jnp.zeros((1,), dtype=jnp.int32),
+        jnp.cumsum(should_x[:-1].astype(jnp.int32)),
+    ])
+    prior_y = jnp.concatenate([
+        jnp.zeros((1,), dtype=jnp.int32),
+        jnp.cumsum(should_y[:-1].astype(jnp.int32)),
+    ])
+    yfirst_per_step = ((prior_x + prior_y) % 2 == 0) == yfirst_initial
+
+    return {
+        "num_steps": num_steps,
+        "should_integrate_x": should_x,
+        "should_integrate_y": should_y,
+        "should_integrate_th": should_th,
+        "should_integrate_k": should_k,
+        "should_integrate_stot": should_stot,
+        "yfirst_per_step": yfirst_per_step,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main integrator
+# ---------------------------------------------------------------------------
+
+
 @gin.configurable("JaxModelAdvance")
 def model_advance(
     spectra: jax.Array,
@@ -111,155 +474,150 @@ def model_advance(
     stot_advance: StotAdvanceFn = simple_stot_integrator,
     boundary_update_func: BoundaryFn = update_absorb_boundary,
     apply_boundary_func: ApplyBoundaryFn = apply_boundary_condition,
+    checkpoint_level: str = CHECKPOINT_NONE,
 ) -> jax.Array:
-    """Integrate wave spectra with operator splitting using jax.lax.fori_loop."""
-    yfirst_initial = metadata.get("yfirst", True)
+    """Integrate wave spectra one global time step using operator splitting.
+
+    Uses a Strang splitting scheme per sub-step::
+
+        θ half → k half → spatial(X/Y) → θ half → k half → source
+
+    The total number of sub-steps is ``dt_global / gcd(active_dts)``.
+    ``jax.lax.scan`` drives the loop; each sub-step (or each physics phase
+    within it) can be wrapped with ``jax.checkpoint`` for gradient
+    rematerialization, controlled by *checkpoint_level*.
+
+    References: WW3 Manual v6.07, §3.3.
+
+    Parameters
+    ----------
+    spectra : jax.Array
+        Initial wave action spectra, ``(B, H, W, D, F)``.
+    stot : jax.Array
+        Source/sink term, same shape as *spectra*.
+    depth : jax.Array
+        Bathymetry, ``(B, H, W, 1, 1)``; positive where sea.
+    metadata : dict
+        Physics metadata (grid spacings, wavenumber, Cg, coordinate type,
+        time step configuration, etc.).
+    mask : jax.Array
+        Sea/land mask, ``(B, H, W)``; True where sea.
+    boundary_condition : jax.Array
+        External lateral boundary spectra, ``(B, H, W, D, F)``.
+    x_tendency_fn : TendencyFn
+        Longitude propagation tendency calculator.
+    y_tendency_fn : TendencyFn
+        Latitude propagation tendency calculator.
+    th_tendency_fn : TendencyFn
+        Direction refraction tendency calculator.
+    k_tendency_fn : TendencyFn
+        Wavenumber refraction tendency calculator.
+    stot_advance : StotAdvanceFn
+        Source-term integrator.
+    boundary_update_func : BoundaryFn
+        Boundary refresh callback (e.g. absorb zeros at edges).
+    apply_boundary_func : ApplyBoundaryFn
+        Boundary condition injection callback.
+    checkpoint_level : str
+        Gradient rematerialization strategy.  One of ``"none"`` (default,
+        no rematerialization), ``"per_step"`` (rematerialize each full
+        integrator sub-step), or ``"per_phase"`` (rematerialize each
+        physics phase — maximum memory savings, recommended for global
+        training).
+
+    Returns
+    -------
+    jax.Array
+        Updated spectra after one global time step, ``(B, H, W, D, F)``.
+
+    Raises
+    ------
+    ValueError
+        If *checkpoint_level* is not a recognised value.
+    """
+    if checkpoint_level not in _VALID_CHECKPOINT_LEVELS:
+        raise ValueError(
+            f"checkpoint_level must be one of {sorted(_VALID_CHECKPOINT_LEVELS)}, "
+            f"got {checkpoint_level!r}")
+
     dt_global = metadata.get("dt_global", 3600)
     dt_x = metadata.get("dt_x", 1800)
     dt_y = metadata.get("dt_y", 1800)
     dt_th = metadata.get("dt_th", 600)
     dt_k = metadata.get("dt_k", 600)
     dt_stot = metadata.get("dt_stot", 300)
+    yfirst_initial = metadata.get("yfirst", True)
 
-    land_mask = depth > 0
+    land_mask = depth > 0  # (B, H, W, 1, 1)
     DdDx, DdDy = _compute_depth_gradients(depth, metadata)
     physics_metadata = _sanitize_physics_fields(metadata, land_mask)
 
-    active_dts = [int(dt) for dt in [dt_x, dt_y, dt_th, dt_k, dt_stot] if dt > 0]
-    if not active_dts:
+    schedule = _prepare_integration_schedule(
+        dt_global, dt_x, dt_y, dt_th, dt_k, dt_stot, spectra.dtype, yfirst_initial)
+    num_steps = schedule["num_steps"]
+    if num_steps == 0:
         return spectra
 
-    dt_min = active_dts[0]
-    for dt_value in active_dts[1:]:
-        dt_min = _gcd(dt_min, dt_value)
-    num_steps = int(round(dt_global / dt_min))
+    # --- Phase closures (capture pre-computed state, checkpoint-friendly) ---
 
-    should_integrate_x = _compute_should_mask(num_steps, dt_min, dt_x, spectra.dtype)
-    should_integrate_y = _compute_should_mask(num_steps, dt_min, dt_y, spectra.dtype)
-    should_integrate_th = _compute_should_mask(num_steps, dt_min, dt_th, spectra.dtype)
-    should_integrate_k = _compute_should_mask(num_steps, dt_min, dt_k, spectra.dtype)
-    should_integrate_stot = _compute_should_mask(num_steps, dt_min, dt_stot, spectra.dtype)
+    def _spectral_half(spectra_in: jax.Array, step_idx: jax.Array) -> jax.Array:
+        return _phase_spectral_half_step(
+            spectra_in,
+            should_integrate_th=schedule["should_integrate_th"][step_idx],
+            should_integrate_k=schedule["should_integrate_k"][step_idx],
+            dt_th=dt_th, dt_k=dt_k,
+            th_tendency_fn=th_tendency_fn, k_tendency_fn=k_tendency_fn,
+            physics_metadata=physics_metadata, depth=depth, DdDx=DdDx, DdDy=DdDy)
 
-    prior_x_steps = jnp.concatenate(
-        [jnp.zeros((1,), dtype=jnp.int32), jnp.cumsum(should_integrate_x[:-1].astype(jnp.int32))]
-    )
-    prior_y_steps = jnp.concatenate(
-        [jnp.zeros((1,), dtype=jnp.int32), jnp.cumsum(should_integrate_y[:-1].astype(jnp.int32))]
-    )
+    def _spatial(spectra_in: jax.Array, step_idx: jax.Array) -> jax.Array:
+        return _phase_spatial_propagation(
+            spectra_in,
+            yfirst_current=schedule["yfirst_per_step"][step_idx],
+            should_integrate_x=schedule["should_integrate_x"][step_idx],
+            should_integrate_y=schedule["should_integrate_y"][step_idx],
+            dt_x=dt_x, dt_y=dt_y,
+            x_tendency_fn=x_tendency_fn, y_tendency_fn=y_tendency_fn,
+            physics_metadata=physics_metadata, land_mask=land_mask,
+            boundary_condition=boundary_condition, mask=mask,
+            boundary_update_func=boundary_update_func,
+            apply_boundary_func=apply_boundary_func)
 
-    def spatial_y_then_x(spectra_state: jax.Array, step_idx: int) -> jax.Array:
-        spectra_pre_y = apply_boundary_func(spectra_state, boundary_condition, mask)
-        y_tend = y_tendency_fn(spectra_pre_y, dt=dt_y, metadata=physics_metadata, land_mask=land_mask)
-        update_y = jnp.where(should_integrate_y[step_idx], dt_y * y_tend, jnp.zeros_like(y_tend))
-        spectra_after_y = boundary_update_func(jnp.clip(spectra_pre_y + update_y, min=0.0))
+    def _source(spectra_in: jax.Array, step_idx: jax.Array) -> jax.Array:
+        return _phase_source_integration(
+            spectra_in,
+            should_integrate_stot=schedule["should_integrate_stot"][step_idx],
+            stot=stot, dt_stot=dt_stot, physics_metadata=physics_metadata,
+            mask=mask, boundary_condition=boundary_condition,
+            stot_advance=stot_advance, boundary_update_func=boundary_update_func,
+            apply_boundary_func=apply_boundary_func)
 
-        spectra_pre_x_after_y = apply_boundary_func(spectra_after_y, boundary_condition, mask)
-        x_tend_after_y = x_tendency_fn(
-            spectra_pre_x_after_y,
-            dt=dt_x,
-            metadata=physics_metadata,
-            land_mask=land_mask,
-        )
-        update_x_after_y = jnp.where(should_integrate_x[step_idx], dt_x * x_tend_after_y, jnp.zeros_like(x_tend_after_y))
-        return boundary_update_func(jnp.clip(spectra_pre_x_after_y + update_x_after_y, min=0.0))
+    if checkpoint_level == CHECKPOINT_PER_PHASE:
+        _spectral_half = jax.checkpoint(_spectral_half)
+        _spatial = jax.checkpoint(_spatial)
+        _source = jax.checkpoint(_source)
 
-    def spatial_x_then_y(spectra_state: jax.Array, step_idx: int) -> jax.Array:
-        spectra_pre_x = apply_boundary_func(spectra_state, boundary_condition, mask)
-        x_tend = x_tendency_fn(spectra_pre_x, dt=dt_x, metadata=physics_metadata, land_mask=land_mask)
-        update_x = jnp.where(should_integrate_x[step_idx], dt_x * x_tend, jnp.zeros_like(x_tend))
-        spectra_after_x = boundary_update_func(jnp.clip(spectra_pre_x + update_x, min=0.0))
+    def _step_body(spectra_carry: jax.Array, step_idx: jax.Array) -> tuple[jax.Array, None]:
+        s = _spectral_half(spectra_carry, step_idx)
+        s = _spatial(s, step_idx)
+        s = _spectral_half(s, step_idx)
+        s = _source(s, step_idx)
+        return s, None
 
-        spectra_pre_y_after_x = apply_boundary_func(spectra_after_x, boundary_condition, mask)
-        y_tend_after_x = y_tendency_fn(
-            spectra_pre_y_after_x,
-            dt=dt_y,
-            metadata=physics_metadata,
-            land_mask=land_mask,
-        )
-        update_y_after_x = jnp.where(should_integrate_y[step_idx], dt_y * y_tend_after_x, jnp.zeros_like(y_tend_after_x))
-        return boundary_update_func(jnp.clip(spectra_pre_y_after_x + update_y_after_x, min=0.0))
+    if checkpoint_level == CHECKPOINT_PER_STEP:
+        _step_body = jax.checkpoint(_step_body)
 
-    def step_fn(step_idx: int, spectra_state: jax.Array) -> jax.Array:
-        th_tend_1 = th_tendency_fn(
-            spectra_state,
-            dt=dt_th,
-            metadata=physics_metadata,
-            depth=depth,
-            DdDx=DdDx,
-            DdDy=DdDy,
-        )
-        update_th_1 = jnp.where(
-            should_integrate_th[step_idx],
-            0.5 * dt_th * th_tend_1,
-            jnp.zeros_like(th_tend_1),
-        )
-        spectra_state = _update_interior(spectra_state, update_th_1)
+    step_indices = jnp.arange(num_steps, dtype=jnp.int32)
+    spectra, _ = jax.lax.scan(_step_body, spectra, step_indices)
 
-        k_tend_1 = k_tendency_fn(
-            spectra_state,
-            dt=dt_k,
-            metadata=physics_metadata,
-            depth=depth,
-            DdDx=DdDx,
-            DdDy=DdDy,
-        )
-        update_k_1 = jnp.where(
-            should_integrate_k[step_idx],
-            0.5 * dt_k * k_tend_1,
-            jnp.zeros_like(k_tend_1),
-        )
-        spectra_state = _update_interior(spectra_state, update_k_1)
-
-        yfirst_current = ((prior_x_steps[step_idx] + prior_y_steps[step_idx]) % 2 == 0) == yfirst_initial
-        spectra_y_first = spatial_y_then_x(spectra_state, step_idx)
-        spectra_x_first = spatial_x_then_y(spectra_state, step_idx)
-        spectra_state = jnp.where(yfirst_current, spectra_y_first, spectra_x_first)
-
-        th_tend_2 = th_tendency_fn(
-            spectra_state,
-            dt=dt_th,
-            metadata=physics_metadata,
-            depth=depth,
-            DdDx=DdDx,
-            DdDy=DdDy,
-        )
-        update_th_2 = jnp.where(
-            should_integrate_th[step_idx],
-            0.5 * dt_th * th_tend_2,
-            jnp.zeros_like(th_tend_2),
-        )
-        spectra_state = _update_interior(spectra_state, update_th_2)
-
-        k_tend_2 = k_tendency_fn(
-            spectra_state,
-            dt=dt_k,
-            metadata=physics_metadata,
-            depth=depth,
-            DdDx=DdDx,
-            DdDy=DdDy,
-        )
-        update_k_2 = jnp.where(
-            should_integrate_k[step_idx],
-            0.5 * dt_k * k_tend_2,
-            jnp.zeros_like(k_tend_2),
-        )
-        spectra_state = _update_interior(spectra_state, update_k_2)
-
-        def integrate_stot(current_spectra: jax.Array) -> jax.Array:
-            updated = boundary_update_func(current_spectra)
-            updated = apply_boundary_func(updated, boundary_condition, mask)
-            updated = stot_advance(updated, stot, dt=dt_stot, metadata=physics_metadata, mask=mask)
-            return jnp.clip(updated, min=0.0)
-
-        return jax.lax.cond(should_integrate_stot[step_idx], integrate_stot, lambda value: value, spectra_state)
-
-    spectra = jax.lax.fori_loop(0, num_steps, step_fn, spectra)
     spectra = boundary_update_func(spectra)
     spectra = apply_boundary_func(spectra, boundary_condition, mask)
     return jnp.clip(spectra, min=0.0)
 
 
 __all__ = [
+    "CHECKPOINT_NONE",
+    "CHECKPOINT_PER_PHASE",
+    "CHECKPOINT_PER_STEP",
     "model_advance",
     "simple_stot_integrator",
 ]

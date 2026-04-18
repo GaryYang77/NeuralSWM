@@ -10,7 +10,7 @@ from .boundary import (
 	update_simple_boundary,
 )
 from .flux import calculate_flux, first_order_flux, get_stencils, quickest_flux, theta_flux, wavenumber_flux
-from .integrator import model_advance, simple_stot_integrator
+from .integrator import CHECKPOINT_NONE, CHECKPOINT_PER_PHASE, CHECKPOINT_PER_STEP, model_advance, simple_stot_integrator
 from .physics import calculate_depth_dispersion_derivative, compute_group_velocity, solve_wavenumber
 from .tendencies import (
 	k_tendency,
@@ -26,6 +26,9 @@ from .tendencies import (
 )
 
 __all__ = [
+	"CHECKPOINT_NONE",
+	"CHECKPOINT_PER_PHASE",
+	"CHECKPOINT_PER_STEP",
 	"calculate_depth_dispersion_derivative",
 	"calculate_flux",
 	"compute_group_velocity",

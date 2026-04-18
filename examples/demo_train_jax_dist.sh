@@ -18,6 +18,9 @@ CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend_sampling"
 SAVE_DIR="./examples/outputs/demo_train_jax_dist"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
+# Phase 1 default: per-phase rematerialization is the recommended global
+# training setting because it materially lowers activation memory.
+CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 MESH_SHAPE="${MESH_SHAPE:-2}"
 LEAD_TIME=3
 BATCH_SIZE=2
@@ -31,6 +34,7 @@ SEED=42
 while [[ $# -gt 0 ]]; do
   case $1 in
     --save-dir) SAVE_DIR="$2"; shift 2 ;;
+    --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
     --mesh-shape) MESH_SHAPE="$2"; shift 2 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
@@ -42,6 +46,7 @@ mkdir -p "$SAVE_DIR"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
 echo "Running distributed JAX demo training (mesh=$MESH_SHAPE)..."
+echo "Checkpoint level: $CHECKPOINT_LEVEL"
 "$PYTHON_BIN" train_jax.py \
   --data-mode source \
   --spectrum-dir "$SPECTRUM_DIR" \
@@ -59,6 +64,7 @@ echo "Running distributed JAX demo training (mesh=$MESH_SHAPE)..."
   --train-split-ratio "$TRAIN_SPLIT" \
   --num-workers "$NUM_WORKERS" \
   --seed "$SEED" \
+  --checkpoint-level "$CHECKPOINT_LEVEL" \
   --mesh-shape "$MESH_SHAPE"
 
 echo "Done. Checkpoints at: $SAVE_DIR"

@@ -14,6 +14,7 @@ import xarray as xr
 from dataloader_source_jax import create_dataloaders, create_npy_dataloaders
 from dataloader_source_jax import create_train_val_dataloaders_from_source
 from neuralwave_jax.architecture import create_jax_model_from_gin
+from physics_jax.integrator import CHECKPOINT_NONE, CHECKPOINT_PER_PHASE, CHECKPOINT_PER_STEP
 from training.jax_training import create_optimizer, restore_checkpoint, save_checkpoint, set_global_seed, train_model
 from utils.jax_runtime import describe_jax_runtime
 from utils.logger import create_logger
@@ -90,6 +91,13 @@ def _parse_args():
     parser.add_argument("--num-workers", type=int, default=8, help="Dataloader workers")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--checkpoint-dir", type=str, default=None, help="Resume from an existing JAX checkpoint directory")
+    parser.add_argument(
+        "--checkpoint-level",
+        type=str,
+        choices=[CHECKPOINT_NONE, CHECKPOINT_PER_STEP, CHECKPOINT_PER_PHASE],
+        default=CHECKPOINT_NONE,
+        help="Phase 1 rematerialization level for the physics integrator",
+    )
     parser.add_argument("--spec-norm-path", type=str, default=None, help="Path to per-frequency spectrum normalization NetCDF (freq_mean/freq_std) applied during training loss")
     parser.add_argument("--input-norm-path", type=str, default=None, help="Path to parameterization input normalization stats JSON")
     parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed training (e.g. '4' or '2,2')")
@@ -181,12 +189,14 @@ def main():
         logger.info(f"Loaded input normalization params from {args.input_norm_path}")
 
     model = create_jax_model_from_gin(args.config_name, args.config_dir)
+    model.checkpoint_level = args.checkpoint_level
     model.set_wave_environment(
         lon=np.asarray(lon, dtype=np.float32),
         lat=np.asarray(lat, dtype=np.float32),
         theta=np.asarray(theta, dtype=np.float32),
         freq=np.asarray(freq, dtype=np.float32),
     )
+    logger.info("Using integrator checkpoint_level=%s", args.checkpoint_level)
 
     optimizer, schedule = create_optimizer(
         model,
