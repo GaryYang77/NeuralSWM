@@ -107,8 +107,12 @@ def _quickest_tvd_limiter(
     target_dim: int,
     mode: str,
     eps: float,
+    N_stencils: Optional[Tuple[jax.Array, jax.Array, jax.Array, jax.Array]] = None,
 ) -> jax.Array:
-    N_im2, N_im1, N_i, N_ip1 = get_stencils(N, target_dim, pad_left=2, pad_right=1, mode=mode)
+    if N_stencils is None:
+        N_im2, N_im1, N_i, N_ip1 = get_stencils(N, target_dim, pad_left=2, pad_right=1, mode=mode)
+    else:
+        N_im2, N_im1, N_i, N_ip1 = N_stencils
 
     is_positive = Cg_b >= 0
     N_c = jnp.where(is_positive, N_im1, N_i)
@@ -151,8 +155,12 @@ def _theta_tvd_limiter(
     target_dim: int,
     mode: str,
     eps: float,
+    N_stencils: Optional[Tuple[jax.Array, jax.Array, jax.Array, jax.Array]] = None,
 ) -> jax.Array:
-    N_im2, N_im1, N_i, N_ip1 = get_stencils(N, target_dim, pad_left=2, pad_right=1, mode=mode)
+    if N_stencils is None:
+        N_im2, N_im1, N_i, N_ip1 = get_stencils(N, target_dim, pad_left=2, pad_right=1, mode=mode)
+    else:
+        N_im2, N_im1, N_i, N_ip1 = N_stencils
 
     is_positive = Cg_b >= 0
     N_c = jnp.where(is_positive, N_im1, N_i)
@@ -197,12 +205,32 @@ def _handle_land_boundaries(
     land_mask: jax.Array,
     target_dim: int,
     mode: str,
+    N_stencils: Optional[Tuple[jax.Array, jax.Array, jax.Array, jax.Array]] = None,
+    Cg_stencils: Optional[Tuple[jax.Array, jax.Array]] = None,
 ) -> Tuple[jax.Array, jax.Array]:
+    if N_stencils is None:
+        N_im1, N_i = get_stencils(N, target_dim, pad_left=1, pad_right=0, mode=mode)
+    else:
+        _, N_im1, N_i, _ = N_stencils
+
     land_mask = land_mask.astype(jnp.float32)
     lm_im1, lm_i, lm_ip1 = get_stencils(land_mask, target_dim, pad_left=1, pad_right=1, mode=mode)
     neighbor_land_mask = _broadcast_like(((lm_i == 0) | (lm_im1 == 0) | (lm_ip1 == 0)), N)
 
-    FLN_minus_1order, _ = first_order_flux(N, Cg, land_mask, target_dim)
+    if Cg_stencils is None:
+        Cg_i, Cg_ip1 = get_stencils(Cg, target_dim, pad_left=0, pad_right=1, mode=mode)
+    else:
+        Cg_i, Cg_ip1 = Cg_stencils
+
+    # Reuse the already extracted stencils so the land fallback does not rerun
+    # a second padding/slicing pass through the full field.
+    land2sea_mask = _broadcast_like((lm_i == 0) & (lm_ip1 == 1), Cg_i)
+    Cg_eff = jnp.where(land2sea_mask, Cg_ip1, Cg_i)
+    Cg_eff_im1 = get_stencils(Cg_eff, target_dim, pad_left=1, pad_right=0, mode=mode)[0]
+    Cg_b_1order = 0.5 * (Cg_eff_im1 + Cg_eff)
+    N_upwind = jnp.where(Cg_b_1order >= 0, N_im1, N_i)
+    FLN_minus_1order = Cg_b_1order * N_upwind
+
     FLN_minus = jnp.where(neighbor_land_mask, FLN_minus_1order, Cg_b * Nb)
     FLN_plus = get_stencils(FLN_minus, target_dim, pad_left=0, pad_right=1, mode=mode)[1]
 
@@ -225,7 +253,8 @@ def quickest_flux(
     mode = "circular" if target_dim in [1, 3] else "replicate"
 
     N_im2, N_im1, N_i, N_ip1 = get_stencils(N, target_dim, pad_left=2, pad_right=1, mode=mode)
-    Cg_im1, Cg_i = get_stencils(Cg, target_dim, pad_left=1, pad_right=0, mode=mode)
+    Cg_im1, Cg_i, Cg_ip1 = get_stencils(Cg, target_dim, pad_left=1, pad_right=1, mode=mode)
+    N_stencils = (N_im2, N_im1, N_i, N_ip1)
 
     Dgrid_expanded = _broadcast_like(Dgrid, N_i)
     safe_Dgrid = jnp.clip(Dgrid_expanded, min=eps)
@@ -239,10 +268,20 @@ def quickest_flux(
 
     Nb = 0.5 * ((1 + CFL) * N_im1 + (1 - CFL) * N_i)
     Nb = Nb - (1 - CFL ** 2) / 6.0 * CU * (Dgrid_expanded ** 2)
-    Nb = _quickest_tvd_limiter(N, Cg_b, Nb, CFL, target_dim, mode, eps)
+    Nb = _quickest_tvd_limiter(N, Cg_b, Nb, CFL, target_dim, mode, eps, N_stencils=N_stencils)
 
     if land_mask is not None:
-        return _handle_land_boundaries(N, Cg, Cg_b, Nb, land_mask, target_dim, mode)
+        return _handle_land_boundaries(
+            N,
+            Cg,
+            Cg_b,
+            Nb,
+            land_mask,
+            target_dim,
+            mode,
+            N_stencils=N_stencils,
+            Cg_stencils=(Cg_i, Cg_ip1),
+        )
 
     FLN_minus = Cg_b * Nb
     FLN_plus = get_stencils(FLN_minus, target_dim, pad_left=0, pad_right=1, mode=mode)[1]
@@ -263,7 +302,8 @@ def theta_flux(
     mode = "circular" if target_dim in [1, 3] else "replicate"
 
     N_im2, N_im1, N_i, N_ip1 = get_stencils(N, target_dim, pad_left=2, pad_right=1, mode=mode)
-    Cg_im1, Cg_i = get_stencils(Cg, target_dim, pad_left=1, pad_right=0, mode=mode)
+    Cg_im1, Cg_i, Cg_ip1 = get_stencils(Cg, target_dim, pad_left=1, pad_right=1, mode=mode)
+    N_stencils = (N_im2, N_im1, N_i, N_ip1)
 
     Dgrid_expanded = _broadcast_like(Dgrid, N_i)
     safe_Dgrid = jnp.clip(Dgrid_expanded, min=eps)
@@ -277,10 +317,20 @@ def theta_flux(
 
     Nb = 0.5 * ((1 + CFL) * N_im1 + (1 - CFL) * N_i)
     Nb = Nb - (1 - CFL ** 2) / 6.0 * CU * (Dgrid_expanded ** 2)
-    Nb = _theta_tvd_limiter(N, Cg_b, Nb, CFL, target_dim, mode, eps)
+    Nb = _theta_tvd_limiter(N, Cg_b, Nb, CFL, target_dim, mode, eps, N_stencils=N_stencils)
 
     if land_mask is not None:
-        return _handle_land_boundaries(N, Cg, Cg_b, Nb, land_mask, target_dim, mode)
+        return _handle_land_boundaries(
+            N,
+            Cg,
+            Cg_b,
+            Nb,
+            land_mask,
+            target_dim,
+            mode,
+            N_stencils=N_stencils,
+            Cg_stencils=(Cg_i, Cg_ip1),
+        )
 
     FLN_minus = Cg_b * Nb
     FLN_plus = get_stencils(FLN_minus, target_dim, pad_left=0, pad_right=1, mode=mode)[1]
