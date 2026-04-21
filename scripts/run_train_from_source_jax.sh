@@ -20,6 +20,7 @@ CONFIG_DIR=""
 SAVE_DIR="../saved_models_jax/case_c9"
 
 LEAD_TIME=3
+SAMPLE_INTERVAL=1
 BATCH_SIZE=8
 EPOCHS=200
 LEARNING_RATE=5e-4
@@ -50,6 +51,7 @@ print_help() {
     echo "  --config-dir PATH          Optional JAX gin config directory override"
     echo "  --save-dir PATH            Directory to save JAX checkpoints"
     echo "  --lead-time N              Lead time (default: 3)"
+    echo "  --sample-interval N        Hours between sample start times (default: 1)"
     echo "  --batch-size N             Batch size (default: 8)"
     echo "  --epochs N                 Epochs (default: 200)"
     echo "  --learning-rate FLOAT      Learning rate (default: 5e-4)"
@@ -87,6 +89,8 @@ while [[ $# -gt 0 ]]; do
             SAVE_DIR="$2"; shift 2 ;;
         --lead-time)
             LEAD_TIME="$2"; shift 2 ;;
+        --sample-interval)
+            SAMPLE_INTERVAL="$2"; shift 2 ;;
         --batch-size)
             BATCH_SIZE="$2"; shift 2 ;;
         --epochs)
@@ -131,6 +135,7 @@ CMD+=" --start-date \"$START_DATE\""
 CMD+=" --end-date \"$END_DATE\""
 CMD+=" --config-name \"$CONFIG_NAME\""
 CMD+=" --lead-time $LEAD_TIME"
+CMD+=" --sample-interval $SAMPLE_INTERVAL"
 CMD+=" --batch-size $BATCH_SIZE"
 CMD+=" --epochs $EPOCHS"
 CMD+=" --learning-rate $LEARNING_RATE"
@@ -170,6 +175,7 @@ echo "Config Name: $CONFIG_NAME"
 echo "Config Dir: ${CONFIG_DIR:-<default>}"
 echo "Save Dir: $SAVE_DIR"
 echo "Lead Time: $LEAD_TIME"
+echo "Sample Interval: $SAMPLE_INTERVAL"
 echo "Batch Size: $BATCH_SIZE"
 echo "Epochs: $EPOCHS"
 echo "Learning Rate: $LEARNING_RATE"

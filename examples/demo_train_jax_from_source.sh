@@ -21,6 +21,7 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 # remaining numerically identical to the non-checkpointed forward path.
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 LEAD_TIME=3
+SAMPLE_INTERVAL=6
 BATCH_SIZE=1
 EPOCHS=1
 LR=5e-4
@@ -33,6 +34,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --save-dir) SAVE_DIR="$2"; shift 2 ;;
     --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
+    --sample-interval) SAMPLE_INTERVAL="$2"; shift 2 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -41,6 +43,7 @@ mkdir -p "$SAVE_DIR"
 
 echo "Running JAX demo training..."
 echo "Checkpoint level: $CHECKPOINT_LEVEL"
+echo "Sample interval: $SAMPLE_INTERVAL"
 "$PYTHON_BIN" train_jax.py \
   --data-mode source \
   --spectrum-dir "$SPECTRUM_DIR" \
@@ -51,6 +54,7 @@ echo "Checkpoint level: $CHECKPOINT_LEVEL"
   --config-name "$CONFIG_NAME" \
   --save-dir "$SAVE_DIR" \
   --lead-time "$LEAD_TIME" \
+  --sample-interval "$SAMPLE_INTERVAL" \
   --batch-size "$BATCH_SIZE" \
   --epochs "$EPOCHS" \
   --learning-rate "$LR" \

@@ -688,14 +688,23 @@ def create_train_val_dataloaders_from_source(
     norm_stats_path=None,
     sparse_mask_path=None,
     seed: int | None = None,
+    sample_interval: int = 1,
 ):
     time_index = pd.date_range(start=start_date, end=end_date, freq="h")
     total_samples = len(time_index) - lead_time
     if total_samples <= 0:
         raise ValueError("time range too short for given lead_time")
+    if sample_interval <= 0:
+        raise ValueError("sample_interval must be a positive integer")
 
-    all_indices = np.arange(total_samples, dtype=np.int64)
-    split_idx = int(total_samples * train_split_ratio)
+    all_indices = np.arange(0, total_samples, sample_interval, dtype=np.int64)
+    logger.info(
+        "Sample interval=%s: %s hourly slots -> %s sampled slots",
+        sample_interval,
+        total_samples,
+        len(all_indices),
+    )
+    split_idx = int(len(all_indices) * train_split_ratio)
     train_idx = all_indices[:split_idx]
     val_idx = all_indices[split_idx:]
 
@@ -743,6 +752,7 @@ def create_train_val_dataloaders_from_multisource(
     seed: int | None = None,
     region_order: list[str] | None = None,
     region_batch_sizes: dict[str, int] | None = None,
+    sample_interval: int = 1,
 ):
     if not isinstance(spectrum_dirs, dict) or not spectrum_dirs:
         raise ValueError("spectrum_dirs must be a non-empty dict: region -> spectrum_root_dir")
@@ -751,9 +761,17 @@ def create_train_val_dataloaders_from_multisource(
     total_samples = len(time_index) - lead_time
     if total_samples <= 0:
         raise ValueError("time range too short for given lead_time")
+    if sample_interval <= 0:
+        raise ValueError("sample_interval must be a positive integer")
 
-    all_indices = np.arange(total_samples, dtype=np.int64)
-    split_idx = int(total_samples * train_split_ratio)
+    all_indices = np.arange(0, total_samples, sample_interval, dtype=np.int64)
+    logger.info(
+        "Sample interval=%s: %s hourly slots -> %s sampled slots",
+        sample_interval,
+        total_samples,
+        len(all_indices),
+    )
+    split_idx = int(len(all_indices) * train_split_ratio)
     train_idx = all_indices[:split_idx]
     val_idx = all_indices[split_idx:]
 
@@ -813,6 +831,9 @@ def _make_cache_dir(args) -> str:
     if spectrum_part is None and hasattr(args, "spectrum_dirs"):
         spectrum_part = "|".join(f"{key}:{args.spectrum_dirs[key]}" for key in sorted(args.spectrum_dirs.keys()))
     key = f"{spectrum_part}|{args.wave_nc}|{args.wind_nc}|{args.start_date}|{args.end_date}|lead{args.lead_time}"
+    sample_interval = getattr(args, "sample_interval", 1)
+    if sample_interval > 1:
+        key += f"|si{sample_interval}"
     region_batch_sizes = getattr(args, "region_batch_sizes", None)
     if region_batch_sizes:
         mapping_str = "|".join(f"{key}:{region_batch_sizes[key]}" for key in sorted(region_batch_sizes.keys()))

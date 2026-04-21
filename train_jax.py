@@ -81,6 +81,15 @@ def _parse_args():
     parser.add_argument("--end-date", type=str, default=None, help="Training window end datetime for source mode")
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to save JAX checkpoints and history")
     parser.add_argument("--lead-time", type=int, default=3, help="Lead time for rollout training")
+    parser.add_argument(
+        "--sample-interval",
+        type=int,
+        default=1,
+        help=(
+            "Interval in hours between sample start times for source-mode training. "
+            "Each sampled sequence still keeps hourly-continuous lead_time steps."
+        ),
+    )
     parser.add_argument("--batch-size", type=int, default=8, help="Batch size")
     parser.add_argument("--epochs", type=int, default=50, help="Number of epochs")
     parser.add_argument("--learning-rate", type=float, default=5e-4, help="Initial learning rate")
@@ -140,6 +149,7 @@ def _create_loaders(args):
             start_date=args.start_date,
             end_date=args.end_date,
             lead_time=args.lead_time,
+            sample_interval=args.sample_interval,
             batch_size=args.batch_size,
             train_split_ratio=args.train_split_ratio,
             num_workers=args.num_workers,
