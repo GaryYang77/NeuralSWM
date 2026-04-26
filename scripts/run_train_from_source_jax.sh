@@ -33,6 +33,8 @@ SPEC_NORM_PATH="../WaveDataProcess/normalization_params/freq_wise_norm_SouthChin
 INPUT_NORM_PATH=""
 CHECKPOINT_DIR=""
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
+CACHE_ROOT=""
+NO_SOURCE_CACHE=false
 
 SEED=16
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -64,6 +66,8 @@ print_help() {
     echo "  --input-norm-path PATH     Parameterization input normalization JSON"
     echo "  --checkpoint-dir PATH      Resume from existing JAX checkpoint dir"
     echo "  --checkpoint-level LEVEL   Integrator rematerialization level (default: per_phase)"
+    echo "  --cache-root PATH          Source-data cache root override"
+    echo "  --no-source-cache          Disable source-data cache reuse/build"
     echo "  --seed N                   Global seed (default: 16)"
     echo "  --python-bin PATH          Python executable (default: python)"
     echo "  -h, --help                 Show this help message"
@@ -115,6 +119,10 @@ while [[ $# -gt 0 ]]; do
             CHECKPOINT_DIR="$2"; shift 2 ;;
         --checkpoint-level)
             CHECKPOINT_LEVEL="$2"; shift 2 ;;
+        --cache-root)
+            CACHE_ROOT="$2"; shift 2 ;;
+        --no-source-cache)
+            NO_SOURCE_CACHE=true; shift ;;
         --seed)
             SEED="$2"; shift 2 ;;
         --python-bin)
@@ -162,6 +170,12 @@ fi
 if [[ -n "$CHECKPOINT_DIR" ]]; then
     CMD+=" --checkpoint-dir \"$CHECKPOINT_DIR\""
 fi
+if [[ -n "$CACHE_ROOT" ]]; then
+    CMD+=" --cache-root \"$CACHE_ROOT\""
+fi
+if [[ "$NO_SOURCE_CACHE" == true ]]; then
+    CMD+=" --no-source-cache"
+fi
 
 echo "=========================================="
 echo "Neural Wave JAX Training (Source) Config"
@@ -188,6 +202,8 @@ echo "Spec Norm Path: ${SPEC_NORM_PATH:-<none>}"
 echo "Input Norm Path: ${INPUT_NORM_PATH:-<none>}"
 echo "Checkpoint Dir: ${CHECKPOINT_DIR:-<none>}"
 echo "Checkpoint Level: $CHECKPOINT_LEVEL"
+echo "Cache Root: ${CACHE_ROOT:-<default>}"
+echo "Source Cache: $([[ "$NO_SOURCE_CACHE" == true ]] && echo disabled || echo enabled)"
 echo "Seed: $SEED"
 echo "Python Bin: $PYTHON_BIN"
 echo "=========================================="

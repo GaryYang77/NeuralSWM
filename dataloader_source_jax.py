@@ -35,6 +35,12 @@ def _close_dataset(dataset) -> None:
         close()
 
 
+def _close_loader_dataset(loader) -> None:
+    dataset = getattr(loader, "dataset", None)
+    if dataset is not None:
+        _close_dataset(dataset)
+
+
 def _max_process_workers(dataset) -> int | None:
     max_workers = getattr(dataset, "max_process_workers", None)
     if callable(max_workers):
@@ -474,11 +480,12 @@ class CachedBatchDataset:
         label_b = np.asarray(data["label"], dtype=np.float32)
         mask_b = np.asarray(data["mask"], dtype=bool)
         sparse_b = np.asarray(data["sparse"], dtype=bool)
+        time_b = np.asarray(data["time_info"]) if "time_info" in data else None
         region_b = np.asarray(data["region"], dtype=np.int64) if self.has_region and "region" in data else None
         result = (spec_b, forc_b, bathy_b, label_b, mask_b, sparse_b)
         if self.has_region:
-            return result + (region_b, None)
-        return result + (None,)
+            return result + (region_b, time_b)
+        return result + (time_b,)
 
 
 class RegionBatchSampler:
@@ -826,21 +833,34 @@ def _resolve_cache_root(cache_root: str | None) -> str:
     return str((script_dir.parent / "cache_from_source").resolve())
 
 
-def _make_cache_dir(args) -> str:
+def _cache_signature(args) -> str:
     spectrum_part = getattr(args, "spectrum_dir", None)
     if spectrum_part is None and hasattr(args, "spectrum_dirs"):
-        spectrum_part = "|".join(f"{key}:{args.spectrum_dirs[key]}" for key in sorted(args.spectrum_dirs.keys()))
-    key = f"{spectrum_part}|{args.wave_nc}|{args.wind_nc}|{args.start_date}|{args.end_date}|lead{args.lead_time}"
-    sample_interval = getattr(args, "sample_interval", 1)
-    if sample_interval > 1:
-        key += f"|si{sample_interval}"
-    region_batch_sizes = getattr(args, "region_batch_sizes", None)
-    if region_batch_sizes:
-        mapping_str = "|".join(f"{key}:{region_batch_sizes[key]}" for key in sorted(region_batch_sizes.keys()))
-        key += f"|rbs[{mapping_str}]"
-    elif getattr(args, "batch_size", 8) != 8:
-        key += f"|bs{args.batch_size}"
-    key_hash = hashlib.md5(key.encode("utf-8")).hexdigest()[:10]
+        spectrum_part = {key: args.spectrum_dirs[key] for key in sorted(args.spectrum_dirs.keys())}
+
+    cache_spec = {
+        "cache_version": 2,
+        "spectrum": spectrum_part,
+        "wave_nc": getattr(args, "wave_nc", None),
+        "wind_nc": getattr(args, "wind_nc", None),
+        "start_date": getattr(args, "start_date", None),
+        "end_date": getattr(args, "end_date", None),
+        "lead_time": getattr(args, "lead_time", None),
+        "sample_interval": getattr(args, "sample_interval", 1),
+        "batch_size": getattr(args, "batch_size", None),
+        "train_split_ratio": getattr(args, "train_split_ratio", None),
+        "seed": getattr(args, "seed", None),
+        "rescale_forcings": getattr(args, "rescale_forcings", None),
+        "norm_stats_path": getattr(args, "norm_stats_path", None),
+        "sparse_mask_path": getattr(args, "sparse_mask_path", None),
+        "region_order": getattr(args, "region_order", None),
+        "region_batch_sizes": getattr(args, "region_batch_sizes", None),
+    }
+    return json.dumps(cache_spec, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+
+
+def _make_cache_dir(args) -> str:
+    key_hash = hashlib.md5(_cache_signature(args).encode("utf-8")).hexdigest()[:10]
     base_root = _resolve_cache_root(getattr(args, "cache_root", None))
     return os.path.join(base_root, key_hash)
 
@@ -851,10 +871,10 @@ def _write_cache_batchwise(split_name: str, loader, cache_root: str) -> int:
     count = 0
     for batch_idx, batch in enumerate(loader):
         if len(batch) == 7:
-            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, _ = batch
+            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, time_b = batch
             region_b = None
         else:
-            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, region_b, _ = batch
+            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, region_b, time_b = batch
         save_kwargs = {
             "spec": np.asarray(_host_array(spec_b)),
             "forcings": np.asarray(_host_array(forc_b)),
@@ -863,6 +883,8 @@ def _write_cache_batchwise(split_name: str, loader, cache_root: str) -> int:
             "mask": np.asarray(_host_array(mask_b)),
             "sparse": np.asarray(_host_array(sparse_b)),
         }
+        if time_b is not None:
+            save_kwargs["time_info"] = np.asarray(_host_array(time_b))
         if region_b is not None:
             save_kwargs["region"] = np.asarray(_host_array(region_b), dtype=np.int64)
         np.savez(os.path.join(split_dir, f"batch_{batch_idx}.npz"), **save_kwargs)
@@ -883,6 +905,7 @@ def maybe_prepare_cache(args, train_loader, val_loader):
             region_lons = {name: np.asarray(getattr(ds_obj, "region_lon_map", {}).get(name, []), dtype=float).tolist() for name in getattr(ds_obj, "region_names", [])}
             region_lats = {name: np.asarray(getattr(ds_obj, "region_lat_map", {}).get(name, []), dtype=float).tolist() for name in getattr(ds_obj, "region_names", [])}
         meta = {
+            "cache_signature": _cache_signature(args),
             "spec_lon": np.asarray(getattr(ds_obj, "spec_lon", []), dtype=float).tolist(),
             "spec_lat": np.asarray(getattr(ds_obj, "spec_lat", []), dtype=float).tolist(),
             "num_batches": num_batches,
@@ -894,24 +917,47 @@ def maybe_prepare_cache(args, train_loader, val_loader):
         with open(os.path.join(split_dir, "meta.json"), "w", encoding="utf-8") as file:
             json.dump(meta, file)
 
-    if os.path.exists(train_meta) and os.path.exists(val_meta):
+    def load_cached_loaders():
         train_ds = CachedBatchDataset(os.path.join(cache_root, "train"))
         val_ds = CachedBatchDataset(os.path.join(cache_root, "val"))
-        train_loader_cached = NumpyBatchIterator(train_ds, batch_size=None, shuffle=True, num_workers=getattr(train_loader, "num_workers", 0))
-        val_loader_cached = NumpyBatchIterator(val_ds, batch_size=None, shuffle=False, num_workers=getattr(val_loader, "num_workers", 0))
+        train_loader_cached = NumpyBatchIterator(
+            train_ds,
+            batch_size=None,
+            shuffle=True,
+            seed=getattr(train_loader, "seed", None),
+            num_workers=getattr(train_loader, "num_workers", 0),
+        )
+        val_loader_cached = NumpyBatchIterator(
+            val_ds,
+            batch_size=None,
+            shuffle=False,
+            seed=getattr(val_loader, "seed", None),
+            num_workers=getattr(val_loader, "num_workers", 0),
+        )
         return train_loader_cached, val_loader_cached, train_ds
 
+    if os.path.exists(train_meta) and os.path.exists(val_meta):
+        logger.info("Using cached source batches from %s", cache_root)
+        cached_loaders = load_cached_loaders()
+        _close_loader_dataset(train_loader)
+        _close_loader_dataset(val_loader)
+        return cached_loaders
+
     os.makedirs(cache_root, exist_ok=True)
+    logger.info("Building source-data cache at %s", cache_root)
     train_batches = _write_cache_batchwise("train", train_loader, cache_root)
     val_batches = _write_cache_batchwise("val", val_loader, cache_root)
     build_meta(train_loader.dataset, os.path.join(cache_root, "train"), train_batches)
     build_meta(val_loader.dataset, os.path.join(cache_root, "val"), val_batches)
-
-    train_ds = CachedBatchDataset(os.path.join(cache_root, "train"))
-    val_ds = CachedBatchDataset(os.path.join(cache_root, "val"))
-    train_loader_cached = NumpyBatchIterator(train_ds, batch_size=None, shuffle=True, num_workers=getattr(train_loader, "num_workers", 0))
-    val_loader_cached = NumpyBatchIterator(val_ds, batch_size=None, shuffle=False, num_workers=getattr(val_loader, "num_workers", 0))
-    return train_loader_cached, val_loader_cached, train_ds
+    logger.info(
+        "Finished source-data cache build: train_batches=%s, val_batches=%s",
+        train_batches,
+        val_batches,
+    )
+    cached_loaders = load_cached_loaders()
+    _close_loader_dataset(train_loader)
+    _close_loader_dataset(val_loader)
+    return cached_loaders
 
 
 def create_infer_dataloader(

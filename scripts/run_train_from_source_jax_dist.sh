@@ -13,29 +13,31 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 cd "$REPO_DIR"
 
 # Default configuration (edit as needed)
-SPECTRUM_DIR="../WaveDataProcess/data/SouthChinaSea/wave_spectrum_nc_2022"
+SPECTRUM_DIR="../WaveDataProcess/data/Global_clipped2/wave_spectrum_nc_2022"
 WAVE_NC="../WaveDataProcess/data/ERA5_2022_wave_global.nc"
 WIND_NC="../WaveDataProcess/data/ERA5_2022_wind_global.nc"
 START_DATE="2022-01-01 00:00:00"
 END_DATE="2022-12-31 23:00:00"
 CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend"
 CONFIG_DIR=""
-SAVE_DIR="../saved_models_jax/case_c9_dist"
+SAVE_DIR="../saved_models_jax/case_c9_dist_global"
 
 LEAD_TIME=3
-SAMPLE_INTERVAL=1
-BATCH_SIZE=8
+SAMPLE_INTERVAL=6
+BATCH_SIZE=2
 EPOCHS=200
 LEARNING_RATE=5e-4
 LR_STEP_SIZE=20
 LR_GAMMA=0.5
 PATIENCE=40
 TRAIN_SPLIT_RATIO=0.9
-NUM_WORKERS=8
-SPEC_NORM_PATH="../WaveDataProcess/normalization_params/freq_wise_norm_SouthChinaSea_2022.nc"
+NUM_WORKERS=4
+SPEC_NORM_PATH="../WaveDataProcess/normalization_params/freq_wise_norm_Global_clipped_60_2022.nc"
 INPUT_NORM_PATH=""
 CHECKPOINT_DIR=""
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
+CACHE_ROOT=""
+NO_SOURCE_CACHE=false
 
 SEED=16
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -71,6 +73,8 @@ print_help() {
     echo "  --input-norm-path PATH     Parameterization input normalization JSON"
     echo "  --checkpoint-dir PATH      Resume from existing JAX checkpoint dir"
     echo "  --checkpoint-level LEVEL   Integrator rematerialization level (default: per_phase)"
+    echo "  --cache-root PATH          Source-data cache root override"
+    echo "  --no-source-cache          Disable source-data cache reuse/build"
     echo "  --seed N                   Global seed (default: 16)"
     echo "  --mesh-shape SHAPE         Device mesh shape, e.g. '4' or '2,2' (default: 4)"
     echo "  --mesh-axes NAMES          Comma-separated axis names (auto-derived if omitted)"
@@ -102,6 +106,8 @@ while [[ $# -gt 0 ]]; do
         --input-norm-path)  INPUT_NORM_PATH="$2"; shift 2 ;;
         --checkpoint-dir)   CHECKPOINT_DIR="$2"; shift 2 ;;
         --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
+        --cache-root)       CACHE_ROOT="$2"; shift 2 ;;
+        --no-source-cache)  NO_SOURCE_CACHE=true; shift ;;
         --seed)             SEED="$2"; shift 2 ;;
         --mesh-shape)       MESH_SHAPE="$2"; shift 2 ;;
         --mesh-axes)        MESH_AXES="$2"; shift 2 ;;
@@ -111,7 +117,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES=3,4,5,6
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
 CMD="\"$PYTHON_BIN\" train_jax.py"
@@ -141,6 +147,8 @@ if [[ -n "$SAVE_DIR" ]]; then CMD+=" --save-dir \"$SAVE_DIR\""; fi
 if [[ -n "$SPEC_NORM_PATH" ]]; then CMD+=" --spec-norm-path \"$SPEC_NORM_PATH\""; fi
 if [[ -n "$INPUT_NORM_PATH" ]]; then CMD+=" --input-norm-path \"$INPUT_NORM_PATH\""; fi
 if [[ -n "$CHECKPOINT_DIR" ]]; then CMD+=" --checkpoint-dir \"$CHECKPOINT_DIR\""; fi
+if [[ -n "$CACHE_ROOT" ]]; then CMD+=" --cache-root \"$CACHE_ROOT\""; fi
+if [[ "$NO_SOURCE_CACHE" == true ]]; then CMD+=" --no-source-cache"; fi
 if [[ -n "$MESH_AXES" ]]; then CMD+=" --mesh-axes \"$MESH_AXES\""; fi
 
 echo "=========================================="
@@ -160,6 +168,8 @@ echo "Batch Size:      $BATCH_SIZE"
 echo "Epochs:          $EPOCHS"
 echo "Learning Rate:   $LEARNING_RATE"
 echo "Checkpoint Lvl:  $CHECKPOINT_LEVEL"
+echo "Cache Root:      ${CACHE_ROOT:-<default>}"
+echo "Source Cache:    $([[ "$NO_SOURCE_CACHE" == true ]] && echo disabled || echo enabled)"
 echo "Mesh Shape:      $MESH_SHAPE"
 echo "Mesh Axes:       ${MESH_AXES:-<auto>}"
 echo "Python Bin:      $PYTHON_BIN"

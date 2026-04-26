@@ -11,8 +11,7 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 
-from dataloader_source_jax import create_dataloaders, create_npy_dataloaders
-from dataloader_source_jax import create_train_val_dataloaders_from_source
+from dataloader_source_jax import create_dataloaders, create_npy_dataloaders, create_train_val_dataloaders_from_source, maybe_prepare_cache
 from neuralwave_jax.architecture import create_jax_model_from_gin
 from physics_jax.integrator import CHECKPOINT_NONE, CHECKPOINT_PER_PHASE, CHECKPOINT_PER_STEP
 from training.jax_training import create_optimizer, restore_checkpoint, save_checkpoint, set_global_seed, train_model
@@ -109,6 +108,14 @@ def _parse_args():
     )
     parser.add_argument("--spec-norm-path", type=str, default=None, help="Path to per-frequency spectrum normalization NetCDF (freq_mean/freq_std) applied during training loss")
     parser.add_argument("--input-norm-path", type=str, default=None, help="Path to parameterization input normalization stats JSON")
+    parser.add_argument("--cache-root", type=str, default=None, help="Source-data cache root; default: <repo parent>/cache_from_source")
+    parser.add_argument(
+        "--no-source-cache",
+        dest="use_source_cache",
+        action="store_false",
+        help="Disable source-data batch cache and stream raw files every epoch",
+    )
+    parser.set_defaults(use_source_cache=True)
     parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed training (e.g. '4' or '2,2')")
     parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
     parser.add_argument("--odd-grid-strategy", type=str, choices=["crop", "pad", "none"], default="crop", help="How distributed odd grids should be handled when the mesh requires divisible spatial sizes")
@@ -155,8 +162,14 @@ def _create_loaders(args):
             num_workers=args.num_workers,
             seed=args.seed,
         )
-        args._source_lon = np.asarray(train_loader.dataset.spec_lon, dtype=np.float32)
-        args._source_lat = np.asarray(train_loader.dataset.spec_lat, dtype=np.float32)
+        source_dataset = train_loader.dataset
+        if getattr(args, "use_source_cache", True):
+            train_loader, val_loader, cached_dataset = maybe_prepare_cache(args, train_loader, val_loader)
+            source_dataset = cached_dataset if cached_dataset is not None else train_loader.dataset
+        else:
+            logger.info("Source-data cache disabled; training will read raw files every epoch")
+        args._source_lon = np.asarray(source_dataset.spec_lon, dtype=np.float32)
+        args._source_lat = np.asarray(source_dataset.spec_lat, dtype=np.float32)
         return train_loader, val_loader
 
     if args.use_npy:

@@ -30,12 +30,16 @@ PATIENCE=2
 TRAIN_SPLIT=0.8
 NUM_WORKERS=0
 SEED=42
+CACHE_ROOT=""
+NO_SOURCE_CACHE=false
 
 while [[ $# -gt 0 ]]; do
   case $1 in
     --save-dir) SAVE_DIR="$2"; shift 2 ;;
     --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
     --mesh-shape) MESH_SHAPE="$2"; shift 2 ;;
+    --cache-root) CACHE_ROOT="$2"; shift 2 ;;
+    --no-source-cache) NO_SOURCE_CACHE=true; shift ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -47,24 +51,37 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
 echo "Running distributed JAX demo training (mesh=$MESH_SHAPE)..."
 echo "Checkpoint level: $CHECKPOINT_LEVEL"
-"$PYTHON_BIN" train_jax.py \
-  --data-mode source \
-  --spectrum-dir "$SPECTRUM_DIR" \
-  --wave-nc "$WAVE_NC" \
-  --wind-nc "$WIND_NC" \
-  --start-date "$START_DATE" \
-  --end-date "$END_DATE" \
-  --config-name "$CONFIG_NAME" \
-  --save-dir "$SAVE_DIR" \
-  --lead-time "$LEAD_TIME" \
-  --batch-size "$BATCH_SIZE" \
-  --epochs "$EPOCHS" \
-  --learning-rate "$LR" \
-  --patience "$PATIENCE" \
-  --train-split-ratio "$TRAIN_SPLIT" \
-  --num-workers "$NUM_WORKERS" \
-  --seed "$SEED" \
-  --checkpoint-level "$CHECKPOINT_LEVEL" \
+echo "Source cache: $([[ "$NO_SOURCE_CACHE" == true ]] && echo disabled || echo enabled)"
+
+CMD=(
+  "$PYTHON_BIN" train_jax.py
+  --data-mode source
+  --spectrum-dir "$SPECTRUM_DIR"
+  --wave-nc "$WAVE_NC"
+  --wind-nc "$WIND_NC"
+  --start-date "$START_DATE"
+  --end-date "$END_DATE"
+  --config-name "$CONFIG_NAME"
+  --save-dir "$SAVE_DIR"
+  --lead-time "$LEAD_TIME"
+  --batch-size "$BATCH_SIZE"
+  --epochs "$EPOCHS"
+  --learning-rate "$LR"
+  --patience "$PATIENCE"
+  --train-split-ratio "$TRAIN_SPLIT"
+  --num-workers "$NUM_WORKERS"
+  --seed "$SEED"
+  --checkpoint-level "$CHECKPOINT_LEVEL"
   --mesh-shape "$MESH_SHAPE"
+)
+
+if [[ -n "$CACHE_ROOT" ]]; then
+  CMD+=(--cache-root "$CACHE_ROOT")
+fi
+if [[ "$NO_SOURCE_CACHE" == true ]]; then
+  CMD+=(--no-source-cache)
+fi
+
+"${CMD[@]}"
 
 echo "Done. Checkpoints at: $SAVE_DIR"
