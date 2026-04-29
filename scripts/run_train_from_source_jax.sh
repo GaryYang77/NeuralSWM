@@ -35,6 +35,7 @@ CHECKPOINT_DIR=""
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 CACHE_ROOT=""
 NO_SOURCE_CACHE=false
+DEVICE_PREFETCH_BUFFER=2
 
 SEED=16
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -68,6 +69,7 @@ print_help() {
     echo "  --checkpoint-level LEVEL   Integrator rematerialization level (default: per_phase)"
     echo "  --cache-root PATH          Source-data cache root override"
     echo "  --no-source-cache          Disable source-data cache reuse/build"
+    echo "  --device-prefetch-buffer N Staged batch prefetch buffer (default: 2)"
     echo "  --seed N                   Global seed (default: 16)"
     echo "  --python-bin PATH          Python executable (default: python)"
     echo "  -h, --help                 Show this help message"
@@ -123,6 +125,8 @@ while [[ $# -gt 0 ]]; do
             CACHE_ROOT="$2"; shift 2 ;;
         --no-source-cache)
             NO_SOURCE_CACHE=true; shift ;;
+        --device-prefetch-buffer)
+            DEVICE_PREFETCH_BUFFER="$2"; shift 2 ;;
         --seed)
             SEED="$2"; shift 2 ;;
         --python-bin)
@@ -176,6 +180,9 @@ fi
 if [[ "$NO_SOURCE_CACHE" == true ]]; then
     CMD+=" --no-source-cache"
 fi
+if [[ -n "$DEVICE_PREFETCH_BUFFER" ]]; then
+    CMD+=" --device-prefetch-buffer $DEVICE_PREFETCH_BUFFER"
+fi
 
 echo "=========================================="
 echo "Neural Wave JAX Training (Source) Config"
@@ -204,6 +211,7 @@ echo "Checkpoint Dir: ${CHECKPOINT_DIR:-<none>}"
 echo "Checkpoint Level: $CHECKPOINT_LEVEL"
 echo "Cache Root: ${CACHE_ROOT:-<default>}"
 echo "Source Cache: $([[ "$NO_SOURCE_CACHE" == true ]] && echo disabled || echo enabled)"
+echo "Device Prefetch Buffer: $DEVICE_PREFETCH_BUFFER"
 echo "Seed: $SEED"
 echo "Python Bin: $PYTHON_BIN"
 echo "=========================================="

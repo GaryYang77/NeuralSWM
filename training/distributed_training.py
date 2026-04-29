@@ -29,6 +29,7 @@ from training.jax_bridge import stage_batch
 from training.jax_training import (
     _batch_size,
     _metric_to_float,
+    _prefetched_batches,
     _training_batch,
     current_learning_rate,
     eval_step,
@@ -60,6 +61,7 @@ def distributed_train_epoch(
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     spatial_plan: Any = None,
+    device_prefetch_buffer: int = 2,
 ) -> dict[str, Any]:
     """Run one training epoch with SPMD batch sharding.
 
@@ -71,22 +73,27 @@ def distributed_train_epoch(
     num_batches = 0
     sample_count = 0
 
-    iterable = train_batches
+    def prepare_batch(batch: Any):
+        staged = stage_batch(_training_batch(batch), allow_torch=False)
+        if spatial_plan is not None:
+            staged = apply_spatial_transform(staged, spatial_plan)
+        return shard_batch(staged, batch_shardings)
+
+    prepared_batches = _prefetched_batches(
+        train_batches,
+        buffer_size=device_prefetch_buffer,
+        transform=prepare_batch,
+    )
+    iterable = prepared_batches
     if show_progress:
-        total = len(train_batches) if hasattr(train_batches, "__len__") else None
+        total = len(prepared_batches) if hasattr(prepared_batches, "__len__") else None
         if epoch_index is not None and total_epochs is not None:
             desc = f"Epoch {epoch_index + 1}/{total_epochs} [DistTrain]"
         else:
             desc = "DistTrain"
-        iterable = tqdm(train_batches, desc=desc, total=total)
+        iterable = tqdm(prepared_batches, desc=desc, total=total)
 
-    for batch in iterable:
-        # Stage to numpy/jax (removes torch tensors) then shard across mesh
-        staged = stage_batch(_training_batch(batch), allow_torch=False)
-        if spatial_plan is not None:
-            staged = apply_spatial_transform(staged, spatial_plan)
-        sharded = shard_batch(staged, batch_shardings)
-
+    for sharded in iterable:
         metrics = train_step(
             model, optimizer, sharded,
             input_norm=input_norm, spec_norm=spec_norm,
@@ -97,7 +104,7 @@ def distributed_train_epoch(
         total_loss += batch_loss
         total_grad_norm += batch_grad_norm
         num_batches += 1
-        sample_count += _batch_size(batch)
+        sample_count += _batch_size(sharded)
 
         if show_progress:
             postfix = {
@@ -134,27 +141,34 @@ def distributed_eval_epoch(
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     spatial_plan: Any = None,
+    device_prefetch_buffer: int = 2,
 ) -> dict[str, Any]:
     """Run one validation epoch with SPMD batch sharding."""
     total_loss = 0.0
     num_batches = 0
     sample_count = 0
 
-    iterable = val_batches
+    def prepare_batch(batch: Any):
+        staged = stage_batch(_training_batch(batch), allow_torch=False)
+        if spatial_plan is not None:
+            staged = apply_spatial_transform(staged, spatial_plan)
+        return shard_batch(staged, batch_shardings)
+
+    prepared_batches = _prefetched_batches(
+        val_batches,
+        buffer_size=device_prefetch_buffer,
+        transform=prepare_batch,
+    )
+    iterable = prepared_batches
     if show_progress:
-        total = len(val_batches) if hasattr(val_batches, "__len__") else None
+        total = len(prepared_batches) if hasattr(prepared_batches, "__len__") else None
         if epoch_index is not None and total_epochs is not None:
             desc = f"Epoch {epoch_index + 1}/{total_epochs} [DistVal]"
         else:
             desc = "DistVal"
-        iterable = tqdm(val_batches, desc=desc, total=total)
+        iterable = tqdm(prepared_batches, desc=desc, total=total)
 
-    for batch in iterable:
-        staged = stage_batch(_training_batch(batch), allow_torch=False)
-        if spatial_plan is not None:
-            staged = apply_spatial_transform(staged, spatial_plan)
-        sharded = shard_batch(staged, batch_shardings)
-
+    for sharded in iterable:
         metrics = eval_step(
             model, sharded,
             input_norm=input_norm, spec_norm=spec_norm,
@@ -163,7 +177,7 @@ def distributed_eval_epoch(
         batch_loss = _metric_to_float(metrics["loss"])
         total_loss += batch_loss
         num_batches += 1
-        sample_count += _batch_size(batch)
+        sample_count += _batch_size(sharded)
 
         if show_progress:
             iterable.set_postfix({"loss": f"{batch_loss:.6f}"})
@@ -203,6 +217,7 @@ def distributed_train_model(
     spec_norm: Mapping[str, Any] | None = None,
     eval_spec_norm: Mapping[str, Any] | None = None,
     spatial_plan: Any = None,
+    device_prefetch_buffer: int = 2,
 ) -> dict[str, list[Any]]:
     """Distributed version of ``training.jax_training.train_model()``.
 
@@ -228,8 +243,8 @@ def distributed_train_model(
     stale_epochs = 0
 
     logger.info(
-        "Starting distributed JAX training loop (mesh=%s, axes=%s)",
-        mesh.shape, mesh.axis_names,
+        "Starting distributed JAX training loop (mesh=%s, axes=%s, device_prefetch_buffer=%s)",
+        mesh.shape, mesh.axis_names, device_prefetch_buffer,
     )
 
     for epoch_index in range(epochs):
@@ -244,6 +259,7 @@ def distributed_train_model(
             input_norm=input_norm,
             spec_norm=spec_norm,
             spatial_plan=spatial_plan,
+            device_prefetch_buffer=device_prefetch_buffer,
         )
         train_duration = time.perf_counter() - train_start
 
@@ -257,6 +273,7 @@ def distributed_train_model(
             input_norm=input_norm,
             spec_norm=eval_spec_norm,
             spatial_plan=spatial_plan,
+            device_prefetch_buffer=device_prefetch_buffer,
         )
         val_duration = time.perf_counter() - val_start
 

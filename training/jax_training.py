@@ -19,6 +19,7 @@ import orbax.checkpoint as ocp
 from flax import nnx
 from tqdm import tqdm
 
+from dataloader_source_jax import ThreadPrefetcher
 from training.jax_bridge import stage_batch, stage_value
 from utils.distributed_padding import make_boundary_condition
 from utils.logger import create_logger
@@ -26,6 +27,21 @@ from utils.logger import create_logger
 
 MODEL_STATE_FILTERS = (nnx.Param, nnx.BatchStat)
 logger = create_logger()
+
+
+class _MappedIterable:
+    """Apply a batch transform lazily while preserving ``len()`` when available."""
+
+    def __init__(self, source: Iterable[Any], transform):
+        self._source = source
+        self._transform = transform
+
+    def __len__(self):
+        return len(self._source) if hasattr(self._source, "__len__") else 0
+
+    def __iter__(self):
+        for batch in self._source:
+            yield self._transform(batch)
 
 
 def _model_state(model):
@@ -313,6 +329,23 @@ def _training_batch(batch: Any):
     raise ValueError("Expected batch with at least 6 items: spec_ini, forcings, bathy, targets, mask, sparse_mask")
 
 
+def _prepare_training_batch(batch: Any):
+    return stage_batch(_training_batch(batch), allow_torch=False)
+
+
+def _prefetched_batches(
+    batches: Iterable[Any],
+    *,
+    buffer_size: int,
+    transform,
+):
+    if buffer_size < 0:
+        raise ValueError("device_prefetch_buffer must be >= 0")
+    if buffer_size == 0:
+        return _MappedIterable(batches, transform)
+    return ThreadPrefetcher(batches, buffer_size=buffer_size, transform=transform)
+
+
 def _batch_size(batch: Any) -> int:
     training_batch = _training_batch(batch)
     spec_ini = training_batch[0]
@@ -334,23 +367,28 @@ def train_epoch(
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
+    device_prefetch_buffer: int = 2,
 ):
     total_loss = 0.0
     total_grad_norm = 0.0
     num_batches = 0
     sample_count = 0
 
-    iterable = train_batches
+    prepared_batches = _prefetched_batches(
+        train_batches,
+        buffer_size=device_prefetch_buffer,
+        transform=_prepare_training_batch,
+    )
+    iterable = prepared_batches
     if show_progress:
-        total = len(train_batches) if hasattr(train_batches, "__len__") else None
+        total = len(prepared_batches) if hasattr(prepared_batches, "__len__") else None
         if epoch_index is not None and total_epochs is not None:
             desc = f"Epoch {epoch_index + 1}/{total_epochs} [Train]"
         else:
             desc = "Train"
-        iterable = tqdm(train_batches, desc=desc, total=total)
+        iterable = tqdm(prepared_batches, desc=desc, total=total)
 
-    for batch in iterable:
-        staged_batch = stage_batch(_training_batch(batch), allow_torch=False)
+    for staged_batch in iterable:
         metrics = train_step(
             model,
             optimizer,
@@ -364,7 +402,7 @@ def train_epoch(
         total_loss += batch_loss
         total_grad_norm += batch_grad_norm
         num_batches += 1
-        sample_count += _batch_size(batch)
+        sample_count += _batch_size(staged_batch)
 
         if show_progress:
             postfix = {
@@ -399,22 +437,27 @@ def eval_epoch(
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
+    device_prefetch_buffer: int = 2,
 ):
     total_loss = 0.0
     num_batches = 0
     sample_count = 0
 
-    iterable = val_batches
+    prepared_batches = _prefetched_batches(
+        val_batches,
+        buffer_size=device_prefetch_buffer,
+        transform=_prepare_training_batch,
+    )
+    iterable = prepared_batches
     if show_progress:
-        total = len(val_batches) if hasattr(val_batches, "__len__") else None
+        total = len(prepared_batches) if hasattr(prepared_batches, "__len__") else None
         if epoch_index is not None and total_epochs is not None:
             desc = f"Epoch {epoch_index + 1}/{total_epochs} [Val]"
         else:
             desc = "Val"
-        iterable = tqdm(val_batches, desc=desc, total=total)
+        iterable = tqdm(prepared_batches, desc=desc, total=total)
 
-    for batch in iterable:
-        staged_batch = stage_batch(_training_batch(batch), allow_torch=False)
+    for staged_batch in iterable:
         metrics = eval_step(
             model,
             staged_batch,
@@ -425,7 +468,7 @@ def eval_epoch(
         batch_loss = _metric_to_float(metrics["loss"])
         total_loss += batch_loss
         num_batches += 1
-        sample_count += _batch_size(batch)
+        sample_count += _batch_size(staged_batch)
 
         if show_progress:
             iterable.set_postfix({"loss": f"{batch_loss:.6f}"})
@@ -516,6 +559,7 @@ def train_model(
     spec_norm: Mapping[str, Any] | None = None,
     eval_spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
+    device_prefetch_buffer: int = 2,
 ):
     history = {
         "train_loss": [],
@@ -531,7 +575,7 @@ def train_model(
     best_val_loss = float("inf")
     stale_epochs = 0
 
-    logger.info("Starting JAX training loop")
+    logger.info("Starting JAX training loop (device_prefetch_buffer=%s)", device_prefetch_buffer)
 
     for epoch_index in range(epochs):
         train_start = time.perf_counter()
@@ -546,6 +590,7 @@ def train_model(
             input_norm=input_norm,
             spec_norm=spec_norm,
             original_spatial_shape=original_spatial_shape,
+            device_prefetch_buffer=device_prefetch_buffer,
         )
         train_duration = time.perf_counter() - train_start
 
@@ -559,6 +604,7 @@ def train_model(
             input_norm=input_norm,
             spec_norm=eval_spec_norm,
             original_spatial_shape=original_spatial_shape,
+            device_prefetch_buffer=device_prefetch_buffer,
         )
         val_duration = time.perf_counter() - val_start
         lr = current_learning_rate(schedule, optimizer)

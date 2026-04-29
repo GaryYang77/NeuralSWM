@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 import glob
@@ -410,13 +411,14 @@ class ProcessedNetCDFWaveSequenceDataset:
 
 
 class ThreadPrefetcher:
-    """Background thread prefetcher that stages NumPy batches onto JAX devices."""
+    """Background thread prefetcher that prepares batches off the consumer thread."""
 
-    def __init__(self, source, buffer_size: int = 2):
+    def __init__(self, source, buffer_size: int = 2, transform=None):
         if buffer_size <= 0:
             raise ValueError("buffer_size must be positive")
         self._source = source
         self._buffer_size = int(buffer_size)
+        self._transform = transform or _device_put_batch
 
     def __len__(self):
         return len(self._source) if hasattr(self._source, "__len__") else 0
@@ -428,7 +430,7 @@ class ThreadPrefetcher:
         def producer():
             try:
                 for batch in self._source:
-                    buffer.put(_device_put_batch(batch))
+                    buffer.put(self._transform(batch))
             except BaseException as exc:
                 buffer.put(exc)
             finally:

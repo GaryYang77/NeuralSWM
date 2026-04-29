@@ -119,6 +119,12 @@ def _parse_args():
     parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed training (e.g. '4' or '2,2')")
     parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
     parser.add_argument("--odd-grid-strategy", type=str, choices=["crop", "pad", "none"], default="crop", help="How distributed odd grids should be handled when the mesh requires divisible spatial sizes")
+    parser.add_argument(
+        "--device-prefetch-buffer",
+        type=int,
+        default=2,
+        help="Number of already-staged batches to prefetch on a background thread; set 0 to disable",
+    )
     return parser.parse_args()
 
 
@@ -302,6 +308,7 @@ def main():
             spec_norm=spec_norm,
             eval_spec_norm=None,
             spatial_plan=spatial_plan,
+            device_prefetch_buffer=args.device_prefetch_buffer,
         )
         last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
         save_distributed_checkpoint(model, optimizer, last_checkpoint_dir, mesh)
@@ -319,6 +326,7 @@ def main():
             input_norm=input_norm,
             spec_norm=spec_norm,
             eval_spec_norm=None,
+            device_prefetch_buffer=args.device_prefetch_buffer,
         )
         last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
         save_checkpoint(model, optimizer, last_checkpoint_dir)

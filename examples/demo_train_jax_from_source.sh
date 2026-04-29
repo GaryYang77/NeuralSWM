@@ -28,6 +28,7 @@ LR=5e-4
 PATIENCE=2
 TRAIN_SPLIT=0.8
 NUM_WORKERS=0
+DEVICE_PREFETCH_BUFFER=2
 SEED=42
 CACHE_ROOT=""
 NO_SOURCE_CACHE=false
@@ -38,6 +39,7 @@ while [[ $# -gt 0 ]]; do
     --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
     --sample-interval) SAMPLE_INTERVAL="$2"; shift 2 ;;
     --cache-root) CACHE_ROOT="$2"; shift 2 ;;
+    --device-prefetch-buffer) DEVICE_PREFETCH_BUFFER="$2"; shift 2 ;;
     --no-source-cache) NO_SOURCE_CACHE=true; shift ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
@@ -48,6 +50,7 @@ mkdir -p "$SAVE_DIR"
 echo "Running JAX demo training..."
 echo "Checkpoint level: $CHECKPOINT_LEVEL"
 echo "Sample interval: $SAMPLE_INTERVAL"
+echo "Device prefetch buffer: $DEVICE_PREFETCH_BUFFER"
 echo "Source cache: $([[ "$NO_SOURCE_CACHE" == true ]] && echo disabled || echo enabled)"
 
 CMD=(
@@ -68,6 +71,7 @@ CMD=(
   --patience "$PATIENCE"
   --train-split-ratio "$TRAIN_SPLIT"
   --num-workers "$NUM_WORKERS"
+  --device-prefetch-buffer "$DEVICE_PREFETCH_BUFFER"
   --seed "$SEED"
   --checkpoint-level "$CHECKPOINT_LEVEL"
 )

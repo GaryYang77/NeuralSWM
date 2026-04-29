@@ -20,7 +20,7 @@ START_DATE="2022-01-01 00:00:00"
 END_DATE="2022-12-31 23:00:00"
 CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend"
 CONFIG_DIR=""
-SAVE_DIR="../saved_models_jax/case_c9_dist_global"
+SAVE_DIR="../saved_models_jax/case_c9_dist_global_0427_resume"
 
 LEAD_TIME=3
 SAMPLE_INTERVAL=6
@@ -34,10 +34,11 @@ TRAIN_SPLIT_RATIO=0.9
 NUM_WORKERS=4
 SPEC_NORM_PATH="../WaveDataProcess/normalization_params/freq_wise_norm_Global_clipped_60_2022.nc"
 INPUT_NORM_PATH=""
-CHECKPOINT_DIR=""
+CHECKPOINT_DIR="../saved_models_jax/case_c9_dist_global/best_checkpoint"
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 CACHE_ROOT=""
 NO_SOURCE_CACHE=false
+DEVICE_PREFETCH_BUFFER=2
 
 SEED=16
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -75,6 +76,7 @@ print_help() {
     echo "  --checkpoint-level LEVEL   Integrator rematerialization level (default: per_phase)"
     echo "  --cache-root PATH          Source-data cache root override"
     echo "  --no-source-cache          Disable source-data cache reuse/build"
+    echo "  --device-prefetch-buffer N Staged batch prefetch buffer (default: 2)"
     echo "  --seed N                   Global seed (default: 16)"
     echo "  --mesh-shape SHAPE         Device mesh shape, e.g. '4' or '2,2' (default: 4)"
     echo "  --mesh-axes NAMES          Comma-separated axis names (auto-derived if omitted)"
@@ -108,6 +110,7 @@ while [[ $# -gt 0 ]]; do
         --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
         --cache-root)       CACHE_ROOT="$2"; shift 2 ;;
         --no-source-cache)  NO_SOURCE_CACHE=true; shift ;;
+        --device-prefetch-buffer) DEVICE_PREFETCH_BUFFER="$2"; shift 2 ;;
         --seed)             SEED="$2"; shift 2 ;;
         --mesh-shape)       MESH_SHAPE="$2"; shift 2 ;;
         --mesh-axes)        MESH_AXES="$2"; shift 2 ;;
@@ -149,6 +152,7 @@ if [[ -n "$INPUT_NORM_PATH" ]]; then CMD+=" --input-norm-path \"$INPUT_NORM_PATH
 if [[ -n "$CHECKPOINT_DIR" ]]; then CMD+=" --checkpoint-dir \"$CHECKPOINT_DIR\""; fi
 if [[ -n "$CACHE_ROOT" ]]; then CMD+=" --cache-root \"$CACHE_ROOT\""; fi
 if [[ "$NO_SOURCE_CACHE" == true ]]; then CMD+=" --no-source-cache"; fi
+if [[ -n "$DEVICE_PREFETCH_BUFFER" ]]; then CMD+=" --device-prefetch-buffer $DEVICE_PREFETCH_BUFFER"; fi
 if [[ -n "$MESH_AXES" ]]; then CMD+=" --mesh-axes \"$MESH_AXES\""; fi
 
 echo "=========================================="
@@ -170,6 +174,7 @@ echo "Learning Rate:   $LEARNING_RATE"
 echo "Checkpoint Lvl:  $CHECKPOINT_LEVEL"
 echo "Cache Root:      ${CACHE_ROOT:-<default>}"
 echo "Source Cache:    $([[ "$NO_SOURCE_CACHE" == true ]] && echo disabled || echo enabled)"
+echo "Prefetch Buffer: $DEVICE_PREFETCH_BUFFER"
 echo "Mesh Shape:      $MESH_SHAPE"
 echo "Mesh Axes:       ${MESH_AXES:-<auto>}"
 echo "Python Bin:      $PYTHON_BIN"
