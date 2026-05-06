@@ -19,8 +19,7 @@ START_DATE='2023-01-01 00:00:00'
 END_DATE='2023-12-31 23:00:00'
 
 CHECKPOINT_DIR="../saved_models_jax/case_c9_allRegions/best_checkpoint"
-CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend"
-CONFIG_DIR=""
+CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
 RESULTS_DIR=""
 POSTFIX="_dist"
 
@@ -49,8 +48,7 @@ while [[ $# -gt 0 ]]; do
     --start-date)           START_DATE="$2"; shift 2 ;;
     --end-date)             END_DATE="$2"; shift 2 ;;
     --checkpoint-dir)       CHECKPOINT_DIR="$2"; shift 2 ;;
-    --config-name)          CONFIG_NAME="$2"; shift 2 ;;
-    --config-dir)           CONFIG_DIR="$2"; shift 2 ;;
+    --config-file)          CONFIG_FILE="$2"; shift 2 ;;
     --results-dir)          RESULTS_DIR="$2"; shift 2 ;;
     --postfix)              POSTFIX="$2"; shift 2 ;;
     --batch-size)           BATCH_SIZE="$2"; shift 2 ;;
@@ -76,7 +74,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --wind-nc PATH            Path to ERA5 wind NetCDF"
       echo "  --start-date DATETIME     Start datetime"
       echo "  --end-date DATETIME       End datetime"
-      echo "  --config-name NAME        JAX gin config name"
+      echo "  --config-file PATH        JAX gin config file"
       echo "  --checkpoint-dir PATH     JAX checkpoint directory"
       echo "  --results-dir PATH        Output directory"
       echo "  --batch-size N            Default: 1"
@@ -95,12 +93,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$SPECTRUM_DIR" || -z "$WAVE_NC" || -z "$WIND_NC" || -z "$START_DATE" || -z "$END_DATE" || -z "$CONFIG_NAME" || -z "$CHECKPOINT_DIR" ]]; then
+if [[ -z "$SPECTRUM_DIR" || -z "$WAVE_NC" || -z "$WIND_NC" || -z "$START_DATE" || -z "$END_DATE" || -z "$CONFIG_FILE" || -z "$CHECKPOINT_DIR" ]]; then
   echo "Error: missing required arguments"; echo "Use --help"; exit 1
 fi
 
 if [[ -z "$RESULTS_DIR" ]]; then
-  RESULTS_DIR="infer_results_jax/${CONFIG_NAME}${POSTFIX}/inference_window"
+  CONFIG_STEM="$(basename "$CONFIG_FILE" .gin)"
+  RESULTS_DIR="infer_results_jax/${CONFIG_STEM}${POSTFIX}/inference_window"
 fi
 
 # export CUDA_VISIBLE_DEVICES=0
@@ -112,7 +111,7 @@ CMD="$CMD --wave-nc \"$WAVE_NC\""
 CMD="$CMD --wind-nc \"$WIND_NC\""
 CMD="$CMD --start-date \"$START_DATE\""
 CMD="$CMD --end-date \"$END_DATE\""
-CMD="$CMD --config-name \"$CONFIG_NAME\""
+CMD="$CMD --config-file \"$CONFIG_FILE\""
 CMD="$CMD --checkpoint-dir \"$CHECKPOINT_DIR\""
 CMD="$CMD --results-dir \"$RESULTS_DIR\""
 CMD="$CMD --batch-size $BATCH_SIZE"
@@ -121,7 +120,6 @@ CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --output-params \"$OUTPUT_PARAMS\""
 CMD="$CMD --mesh-shape \"$MESH_SHAPE\""
 
-if [[ -n "$CONFIG_DIR" ]]; then CMD="$CMD --config-dir \"$CONFIG_DIR\""; fi
 if [[ -n "$SAMPLE_INDICES" ]]; then CMD="$CMD --sample-indices \"$SAMPLE_INDICES\""; fi
 if [[ -n "$SAVE_SPECTRA_SAMPLES" ]]; then CMD="$CMD --save-spectra-samples \"$SAVE_SPECTRA_SAMPLES\""; fi
 if [[ "$SAVE_SAMPLE_NC" == true ]]; then CMD="$CMD --save-sample-nc"; fi
@@ -134,6 +132,7 @@ echo "=========================================="
 echo "JAX Distributed Inference From Source"
 echo "=========================================="
 echo "Spectrum Dir:    $SPECTRUM_DIR"
+echo "Config File:     $CONFIG_FILE"
 echo "Checkpoint Dir:  $CHECKPOINT_DIR"
 echo "Results Dir:     $RESULTS_DIR"
 echo "Mesh Shape:      $MESH_SHAPE"

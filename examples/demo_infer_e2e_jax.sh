@@ -10,10 +10,10 @@ SPECTRUM_DIR="./examples/data/wave_spectrum_nc_2022_demo"
 WAVE_NC="./examples/data/environ_forcings/ERA5_2022_wave_fujian_demo.nc"
 WIND_NC="./examples/data/environ_forcings/ERA5_2022_wind_fujian_demo.nc"
 
-START_DATE="2022-01-02 00:00:00"
-END_DATE="2022-01-02 12:00:00"
+START_DATE="2022-01-01 00:00:00"
+END_DATE="2022-01-03 23:00:00"
 
-CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend_sampling"
+CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend_sampling.gin"
 CHECKPOINT_DIR="./examples/outputs/demo_train_jax/best_checkpoint"
 RESULTS_DIR="./examples/outputs/demo_infer_e2e_jax"
 
@@ -38,7 +38,7 @@ echo "Running demo E2E JAX inference..."
   --wind-nc "$WIND_NC" \
   --start-date "$START_DATE" \
   --end-date "$END_DATE" \
-  --config-name "$CONFIG_NAME" \
+  --config-file "$CONFIG_FILE" \
   --checkpoint-dir "$CHECKPOINT_DIR" \
   --results-dir "$RESULTS_DIR" \
   --iwp-save-interval "$IWP_SAVE_INTERVAL" \

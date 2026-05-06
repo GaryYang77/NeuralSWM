@@ -212,7 +212,7 @@ class AsyncPostProcessor:
 
     def shutdown(self) -> None:
         """Shutdown the thread pool (after ``drain()``)."""
-        self._pool.shutdown(wait=False)
+        self._pool.shutdown(wait=True)
 
 
 # ---------------------------------------------------------------------------

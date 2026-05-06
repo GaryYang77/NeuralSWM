@@ -15,8 +15,7 @@ WAVE_NC="../WaveDataProcess/data/ERA5_2022_wave_global.nc"
 WIND_NC="../WaveDataProcess/data/ERA5_2022_wind_global.nc"
 START_DATE="2022-01-01 00:00:00"
 END_DATE="2022-12-31 23:00:00"
-CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend"
-CONFIG_DIR=""
+CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
 SAVE_DIR="../saved_models_jax/case_c9"
 
 LEAD_TIME=3
@@ -50,8 +49,7 @@ print_help() {
     echo "  --wind-nc PATH             ERA5 wind NetCDF path"
     echo "  --start-date STRING        Start datetime"
     echo "  --end-date STRING          End datetime"
-    echo "  --config-name NAME         JAX gin config name under configs/"
-    echo "  --config-dir PATH          Optional JAX gin config directory override"
+    echo "  --config-file PATH         JAX gin config file"
     echo "  --save-dir PATH            Directory to save JAX checkpoints"
     echo "  --lead-time N              Lead time (default: 3)"
     echo "  --sample-interval N        Hours between sample start times (default: 1)"
@@ -87,10 +85,8 @@ while [[ $# -gt 0 ]]; do
             START_DATE="$2"; shift 2 ;;
         --end-date)
             END_DATE="$2"; shift 2 ;;
-        --config-name)
-            CONFIG_NAME="$2"; shift 2 ;;
-        --config-dir)
-            CONFIG_DIR="$2"; shift 2 ;;
+        --config-file)
+            CONFIG_FILE="$2"; shift 2 ;;
         --save-dir)
             SAVE_DIR="$2"; shift 2 ;;
         --lead-time)
@@ -145,7 +141,7 @@ CMD+=" --wave-nc \"$WAVE_NC\""
 CMD+=" --wind-nc \"$WIND_NC\""
 CMD+=" --start-date \"$START_DATE\""
 CMD+=" --end-date \"$END_DATE\""
-CMD+=" --config-name \"$CONFIG_NAME\""
+CMD+=" --config-file \"$CONFIG_FILE\""
 CMD+=" --lead-time $LEAD_TIME"
 CMD+=" --sample-interval $SAMPLE_INTERVAL"
 CMD+=" --batch-size $BATCH_SIZE"
@@ -159,9 +155,6 @@ CMD+=" --num-workers $NUM_WORKERS"
 CMD+=" --seed $SEED"
 CMD+=" --checkpoint-level \"$CHECKPOINT_LEVEL\""
 
-if [[ -n "$CONFIG_DIR" ]]; then
-    CMD+=" --config-dir \"$CONFIG_DIR\""
-fi
 if [[ -n "$SAVE_DIR" ]]; then
     CMD+=" --save-dir \"$SAVE_DIR\""
 fi
@@ -192,8 +185,7 @@ echo "Wave NC: $WAVE_NC"
 echo "Wind NC: $WIND_NC"
 echo "Start Date: $START_DATE"
 echo "End Date: $END_DATE"
-echo "Config Name: $CONFIG_NAME"
-echo "Config Dir: ${CONFIG_DIR:-<default>}"
+echo "Config File: $CONFIG_FILE"
 echo "Save Dir: $SAVE_DIR"
 echo "Lead Time: $LEAD_TIME"
 echo "Sample Interval: $SAMPLE_INTERVAL"

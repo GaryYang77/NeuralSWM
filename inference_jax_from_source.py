@@ -15,6 +15,7 @@ from tqdm import tqdm
 
 from dataloader_source_jax import create_infer_dataloader
 from inference import create_inference_model, run_batch_inference
+from neuralwave_jax.architecture import DEFAULT_CONFIG_FILE
 from utils.jax_runtime import describe_jax_runtime
 from utils.logger import create_logger
 
@@ -199,8 +200,7 @@ def _save_sample_spectra(result, batch, batch_indices: list[int], batch_times, d
 
 def _parse_args():
     parser = argparse.ArgumentParser(description="NeuralWave JAX inference from source data")
-    parser.add_argument("--config-name", type=str, default="model_mlpParam_c5_sdnEmb2_NNTend")
-    parser.add_argument("--config-dir", type=str, default=None)
+    parser.add_argument("--config-file", type=str, default=str(DEFAULT_CONFIG_FILE), help="Path to JAX gin config file")
     parser.add_argument("--checkpoint-dir", type=str, required=True)
     parser.add_argument("--spectrum-dir", type=str, required=True)
     parser.add_argument("--wave-nc", type=str, required=True)
@@ -253,8 +253,7 @@ def main():
         "freq": _default_freq(),
     }
     model = create_inference_model(
-        config_name=args.config_name,
-        config_dir=args.config_dir,
+        config_file=args.config_file,
         checkpoint_dir=args.checkpoint_dir,
         lon=ds_info["lon"],
         lat=ds_info["lat"],

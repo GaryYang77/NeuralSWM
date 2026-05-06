@@ -1,12 +1,20 @@
-import os
+# -*- coding: utf-8 -*-
+
 import json
+import os
+import threading
+import warnings
+
 import numpy as np
 import pandas as pd
 import xarray as xr
-import warnings
 
 # Silence non-critical backend warnings from xarray/cfgrib during dataset reads.
 warnings.filterwarnings("ignore")
+
+# netCDF4/HDF5 access is process-global and can fail under concurrent reads/writes
+# across threads, even when files differ. Serialize runtime NC I/O in streaming paths.
+NETCDF_IO_LOCK = threading.RLock()
 
 
 def _to_float32_array(value):
@@ -1015,6 +1023,7 @@ class StepWiseDataProvider:
     ):
         self.spectrum_root_dir = spectrum_root_dir
         self.rescale_forcings = rescale_forcings
+        self._era5_lock = threading.Lock()
 
         # Lazy-open ERA5 sources
         self.ds_wave = xr.open_dataset(wave_nc_path)
@@ -1210,20 +1219,23 @@ class StepWiseDataProvider:
         逻辑与 WaveInferDataset.__getitem__ 中读取单帧完全一致。
         """
         path = self._get_spec_path(timestamp)
+        if path is None or not os.path.exists(path):
+            raise FileNotFoundError(f"Spectrum file not found for {timestamp}: {path}")
+
         frame_val = None
-        if path and os.path.exists(path):
-            try:
-                if self.spec_mode == 'grib':
-                    with xr.open_dataset(path, engine='cfgrib',
-                                         backend_kwargs={'filter_by_keys': {'stepType': 'instant'}}) as ds:
-                        if 'longitude' in ds.coords:
-                            ds = ds.rename({'longitude': 'lon'})
-                        if 'latitude' in ds.coords:
-                            ds = ds.rename({'latitude': 'lat'})
-                        ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
-                        slice_data = ds_crop.sel(time=timestamp, method='nearest')
-                        frame_val = 10 ** slice_data['d2fd'].values
-                else:
+        try:
+            if self.spec_mode == 'grib':
+                with xr.open_dataset(path, engine='cfgrib',
+                                     backend_kwargs={'filter_by_keys': {'stepType': 'instant'}}) as ds:
+                    if 'longitude' in ds.coords:
+                        ds = ds.rename({'longitude': 'lon'})
+                    if 'latitude' in ds.coords:
+                        ds = ds.rename({'latitude': 'lat'})
+                    ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
+                    slice_data = ds_crop.sel(time=timestamp, method='nearest')
+                    frame_val = 10 ** slice_data['d2fd'].values
+            else:
+                with NETCDF_IO_LOCK:
                     with xr.open_dataset(path, decode_timedelta=False) as ds:
                         if 'longitude' in ds.coords:
                             ds = ds.rename({'longitude': 'lon'})
@@ -1231,10 +1243,12 @@ class StepWiseDataProvider:
                             ds = ds.rename({'latitude': 'lat'})
                         ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
                         frame_val = 10 ** ds_crop['d2fd'].values
-            except Exception:
-                pass
+        except Exception as exc:
+            source_kind = 'GRIB' if self.spec_mode == 'grib' else 'NC'
+            raise RuntimeError(f"Failed to read spectrum {source_kind} file {path} for {timestamp}") from exc
+
         if frame_val is None:
-            raise RuntimeError(f"Missing spectrum data for {timestamp}")
+            raise RuntimeError(f"Spectrum data is empty for {timestamp}: {path}")
         # frame_val shape from GRIB/NC: [F, D, Lat, Lon] or similar
         # Transpose to [Lon, Lat, D, F] — same as WaveInferDataset
         # spec_seq transpose: (0,4,3,1,2) on [T,...] → here single frame without T dim
@@ -1262,28 +1276,30 @@ class StepWiseDataProvider:
         """
         ts = pd.Timestamp(timestamp)
 
-        # Wave (0.5 deg) — bathymetry
-        wave_subset = self.ds_wave['wmb'].sel(
-            **{self._time_var: ts},
-            longitude=self.w_lon_slice,
-            latitude=self.w_lat_slice,
-            # method='nearest',
-        )
-        bathy_raw = wave_subset.values  # [Lat, Lon]
+        with NETCDF_IO_LOCK:
+            with self._era5_lock:
+                # Guard persistent xarray / netCDF handles against cross-thread .sel().
+                wave_subset = self.ds_wave['wmb'].sel(
+                    **{self._time_var: ts},
+                    longitude=self.w_lon_slice,
+                    latitude=self.w_lat_slice,
+                    # method='nearest',
+                )
+                bathy_raw = wave_subset.values  # [Lat, Lon]
 
-        # Wind (0.25 deg)
-        u_raw = self.ds_wind['u10'].sel(
-            **{self._time_var: ts},
-            longitude=self.u_lon_slice,
-            latitude=self.u_lat_slice,
-            # method='nearest',
-        ).values  # [Lat, Lon]
-        v_raw = self.ds_wind['v10'].sel(
-            **{self._time_var: ts},
-            longitude=self.u_lon_slice,
-            latitude=self.u_lat_slice,
-            # method='nearest',
-        ).values
+                # Wind (0.25 deg)
+                u_raw = self.ds_wind['u10'].sel(
+                    **{self._time_var: ts},
+                    longitude=self.u_lon_slice,
+                    latitude=self.u_lat_slice,
+                    # method='nearest',
+                ).values  # [Lat, Lon]
+                v_raw = self.ds_wind['v10'].sel(
+                    **{self._time_var: ts},
+                    longitude=self.u_lon_slice,
+                    latitude=self.u_lat_slice,
+                    # method='nearest',
+                ).values
 
         # Downsample wind 0.25→0.5 deg
         u_down = u_raw[::2, ::2]
@@ -1385,3 +1401,11 @@ class StepWiseDataProvider:
             'bathy': bathy,
             'mask': mask,
         }
+
+    def close(self) -> None:
+        if getattr(self, 'ds_wave', None) is not None:
+            self.ds_wave.close()
+            self.ds_wave = None
+        if getattr(self, 'ds_wind', None) is not None:
+            self.ds_wind.close()
+            self.ds_wind = None

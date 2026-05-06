@@ -19,8 +19,7 @@ START_DATE='2023-01-01 00:00:00'
 END_DATE='2023-01-31 23:00:00'
 
 CHECKPOINT_DIR="../saved_models_jax/case_c9_allRegions/best_checkpoint"
-CONFIG_NAME="model_mlpParam_c5_sdnEmb2_NNTend"
-CONFIG_DIR=""
+CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
 RESULTS_DIR="../infer_results_jax/model_mlpParam_c5_e2e_global_dist"
 
 CHECKPOINT_TIME="2023-01-31 00:00:00"
@@ -37,7 +36,7 @@ MESH_SHAPE="${MESH_SHAPE:-1,2,2}"
 MESH_AXES=""
 
 # Threading pipeline
-NUM_WORKERS=4               # post-processing thread pool workers
+NUM_WORKERS=4               # post-processing thread pool workers (not source-loader workers)
 MAX_OUTSTANDING=8           # max queued post-processing tasks (backpressure)
 NO_PREFETCH=false           # disable data prefetch thread
 NO_ASYNC=false              # disable async post-processing
@@ -51,8 +50,7 @@ while [[ $# -gt 0 ]]; do
     --start-date)           START_DATE="$2"; shift 2 ;;
     --end-date)             END_DATE="$2"; shift 2 ;;
     --checkpoint-dir)       CHECKPOINT_DIR="$2"; shift 2 ;;
-    --config-name)          CONFIG_NAME="$2"; shift 2 ;;
-    --config-dir)           CONFIG_DIR="$2"; shift 2 ;;
+    --config-file)          CONFIG_FILE="$2"; shift 2 ;;
     --results-dir)          RESULTS_DIR="$2"; shift 2 ;;
     --checkpoint-time)      CHECKPOINT_TIME="$2"; shift 2 ;;
     --checkpoint-ini-state) CHECKPOINT_INI_STATE="$2"; shift 2 ;;
@@ -79,7 +77,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --wind-nc PATH               Path to ERA5 wind NetCDF"
       echo "  --start-date DATETIME        Start datetime"
       echo "  --end-date DATETIME          End datetime"
-      echo "  --config-name NAME           JAX gin config name"
+      echo "  --config-file PATH           JAX gin config file"
       echo "  --checkpoint-dir PATH        JAX checkpoint directory"
       echo "  --results-dir PATH           Output directory"
       echo "  --checkpoint-time LIST       Comma-separated checkpoint timestamps"
@@ -93,7 +91,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --mesh-axes NAMES            Comma-separated axis names"
       echo ""
       echo "Threading pipeline options:"
-      echo "  --num-workers N              Post-processing thread pool workers (default: 4)"
+      echo "  --num-workers N              Post-processing thread pool workers; 0 disables async (default: 4)"
       echo "  --max-outstanding N          Max queued post-processing tasks (default: 8)"
       echo "  --no-prefetch                Disable data prefetch thread"
       echo "  --no-async                   Disable async post-processing (serial fallback)"
@@ -104,7 +102,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$SPECTRUM_DIR" || -z "$WAVE_NC" || -z "$WIND_NC" || -z "$START_DATE" || -z "$END_DATE" || -z "$CONFIG_NAME" || -z "$CHECKPOINT_DIR" || -z "$RESULTS_DIR" ]]; then
+if [[ -z "$SPECTRUM_DIR" || -z "$WAVE_NC" || -z "$WIND_NC" || -z "$START_DATE" || -z "$END_DATE" || -z "$CONFIG_FILE" || -z "$CHECKPOINT_DIR" || -z "$RESULTS_DIR" ]]; then
   echo "Error: missing required arguments"; echo "Use --help"; exit 1
 fi
 
@@ -117,14 +115,13 @@ CMD="$CMD --wave-nc \"$WAVE_NC\""
 CMD="$CMD --wind-nc \"$WIND_NC\""
 CMD="$CMD --start-date \"$START_DATE\""
 CMD="$CMD --end-date \"$END_DATE\""
-CMD="$CMD --config-name \"$CONFIG_NAME\""
+CMD="$CMD --config-file \"$CONFIG_FILE\""
 CMD="$CMD --checkpoint-dir \"$CHECKPOINT_DIR\""
 CMD="$CMD --results-dir \"$RESULTS_DIR\""
 CMD="$CMD --iwp-save-interval $IWP_SAVE_INTERVAL"
 CMD="$CMD --save-as $SAVE_AS"
 CMD="$CMD --mesh-shape \"$MESH_SHAPE\""
 
-if [[ -n "$CONFIG_DIR" ]]; then CMD="$CMD --config-dir \"$CONFIG_DIR\""; fi
 if [[ -n "$CHECKPOINT_TIME" ]]; then CMD="$CMD --checkpoint-time \"$CHECKPOINT_TIME\""; fi
 if [[ -n "$CHECKPOINT_INI_STATE" ]]; then CMD="$CMD --checkpoint-ini-state \"$CHECKPOINT_INI_STATE\""; fi
 if [[ "$SAVE_IWP_LABEL" == true ]]; then CMD="$CMD --save-iwp-label"; fi
@@ -143,6 +140,7 @@ echo "=========================================="
 echo "JAX Distributed E2E Inference Config"
 echo "=========================================="
 echo "Spectrum Dir:         $SPECTRUM_DIR"
+echo "Config File:          $CONFIG_FILE"
 echo "Checkpoint Dir:       $CHECKPOINT_DIR"
 echo "Results Dir:          $RESULTS_DIR"
 echo "Mesh Shape:           $MESH_SHAPE"

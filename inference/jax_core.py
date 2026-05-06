@@ -555,15 +555,14 @@ def run_batch_inference(
 
 def create_inference_model(
     *,
-    config_name: str,
-    config_dir: str | Path | None,
+    config_file: str | Path,
     checkpoint_dir: str | Path | None,
     lon: Any,
     lat: Any,
     theta_deg: Any,
     freq: Any,
 ):
-    model = create_jax_model_from_gin(config_name, config_dir)
+    model = create_jax_model_from_gin(config_file)
     theta_rad = ((180.0 - np.asarray(theta_deg, dtype=np.float32)) % 360.0) * np.pi / 180.0
     model.set_wave_environment(
         lon=np.asarray(lon, dtype=np.float32),

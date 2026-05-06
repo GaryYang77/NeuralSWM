@@ -12,7 +12,7 @@ import numpy as np
 import xarray as xr
 
 from dataloader_source_jax import create_dataloaders, create_npy_dataloaders, create_train_val_dataloaders_from_source, maybe_prepare_cache
-from neuralwave_jax.architecture import create_jax_model_from_gin
+from neuralwave_jax.architecture import DEFAULT_CONFIG_FILE, create_jax_model_from_gin
 from physics_jax.integrator import CHECKPOINT_NONE, CHECKPOINT_PER_PHASE, CHECKPOINT_PER_STEP
 from training.jax_training import create_optimizer, restore_checkpoint, save_checkpoint, set_global_seed, train_model
 from utils.jax_runtime import describe_jax_runtime
@@ -67,8 +67,7 @@ def _load_input_norm(path: str | None):
 
 def _parse_args():
     parser = argparse.ArgumentParser(description="NeuralWave JAX training")
-    parser.add_argument("--config-name", type=str, default="model_mlpParam_c5_sdnEmb2_NNTend", help="JAX gin config name under configs/")
-    parser.add_argument("--config-dir", type=str, default=None, help="Directory containing JAX gin configs")
+    parser.add_argument("--config-file", type=str, default=str(DEFAULT_CONFIG_FILE), help="Path to JAX gin config file")
     parser.add_argument("--data-mode", type=str, choices=["processed", "source"], default="processed", help="Training data mode")
     parser.add_argument("--data-path", type=str, default="./data/E2EWaveDataset_train.nc", help="Processed NetCDF training dataset")
     parser.add_argument("--npy-data-dir", type=str, default="./data/E2EWaveDataset_train_npy/", help="Directory for memmap .npy dataset")
@@ -203,7 +202,7 @@ def main():
     set_global_seed(args.seed)
 
     if args.save_dir is None:
-        args.save_dir = os.path.join("./saved_models_jax", args.config_name)
+        args.save_dir = os.path.join("./saved_models_jax", Path(args.config_file).stem)
     os.makedirs(args.save_dir, exist_ok=True)
 
     logger.info(f"Training configuration: {vars(args)}")
@@ -217,7 +216,7 @@ def main():
     if input_norm is not None:
         logger.info(f"Loaded input normalization params from {args.input_norm_path}")
 
-    model = create_jax_model_from_gin(args.config_name, args.config_dir)
+    model = create_jax_model_from_gin(args.config_file)
     model.checkpoint_level = args.checkpoint_level
     model.set_wave_environment(
         lon=np.asarray(lon, dtype=np.float32),

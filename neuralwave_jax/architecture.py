@@ -46,6 +46,7 @@ from physics_jax.tendencies import (
 
 SPEC_SHAPE = (24, 30)
 STANDARD_CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+DEFAULT_CONFIG_FILE = STANDARD_CONFIG_DIR / "model_mlpParam_c5_sdnEmb2_NNTend.gin"
 
 _BASE_METADATA = {
     "gravity": 9.806,
@@ -514,8 +515,8 @@ def build_standard_jax_model(
     )
 
 
-def create_jax_model_from_gin(config_name: str, config_dir: str | Path | None = None) -> ModelArchitecture:
-    config_path = Path(config_dir or STANDARD_CONFIG_DIR) / f"{config_name}.gin"
+def create_jax_model_from_gin(config_file: str | Path) -> ModelArchitecture:
+    config_path = Path(config_file).expanduser().resolve()
     if not config_path.exists():
         raise FileNotFoundError(f"JAX gin config not found: {config_path}")
     gin.clear_config()
