@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -22,18 +23,254 @@ from visualization import create_training_summary_report
 
 logger = create_logger()
 
+_COORD_TOLERANCE = 1e-6
 
-def _load_spec_norm(path: str | None):
+
+def _convert_longitude_values(values: np.ndarray, target_is_360: bool) -> np.ndarray:
+    lon = np.asarray(values, dtype=np.float64)
+    if target_is_360:
+        converted = np.mod(lon, 360.0)
+        converted = np.where(np.isclose(converted, 360.0, atol=_COORD_TOLERANCE, rtol=0.0), 0.0, converted)
+    else:
+        converted = ((lon + 180.0) % 360.0) - 180.0
+    return converted.astype(np.float32)
+
+
+def _rename_spatial_coords(ds: xr.Dataset) -> xr.Dataset:
+    rename_map: dict[str, str] = {}
+    if "longitude" in ds.coords and "lon" not in ds.coords:
+        rename_map["longitude"] = "lon"
+    if "latitude" in ds.coords and "lat" not in ds.coords:
+        rename_map["latitude"] = "lat"
+    if rename_map:
+        ds = ds.rename(rename_map)
+    return ds
+
+
+def _coord_summary(label: str, values: np.ndarray) -> str:
+    coords = np.asarray(values, dtype=np.float64)
+    if coords.size == 0:
+        return f"{label}: size=0"
+
+    step = float(np.median(np.abs(np.diff(coords)))) if coords.size > 1 else 0.0
+    order = "ascending" if coords.size <= 1 or coords[0] <= coords[-1] else "descending"
+    return (
+        f"{label}: size={coords.size}, first={coords[0]:.6f}, last={coords[-1]:.6f}, "
+        f"min={float(np.min(coords)):.6f}, max={float(np.max(coords)):.6f}, step~={step:.6f}, order={order}"
+    )
+
+
+def _coverage_gaps(target_values: np.ndarray, norm_values: np.ndarray) -> tuple[float, float]:
+    target_min = float(np.min(target_values))
+    target_max = float(np.max(target_values))
+    norm_min = float(np.min(norm_values))
+    norm_max = float(np.max(norm_values))
+    return max(norm_min - target_min, 0.0), max(target_max - norm_max, 0.0)
+
+
+def _format_missing_values(values: list[float]) -> str:
+    if not values:
+        return "count=0"
+    sample = ", ".join(f"{value:.6f}" for value in values[:5])
+    if len(values) > 5:
+        sample += ", ..."
+    return f"count={len(values)}, sample=[{sample}]"
+
+
+def _build_norm_grid_error(
+    norm_path: str,
+    spectrum_lon: np.ndarray,
+    spectrum_lat: np.ndarray,
+    norm_lon: np.ndarray,
+    norm_lat: np.ndarray,
+    *,
+    reason: str,
+    lon_gap: tuple[float, float] | None = None,
+    lat_gap: tuple[float, float] | None = None,
+    missing_lon: list[float] | None = None,
+    missing_lat: list[float] | None = None,
+) -> str:
+    lines = [
+        reason,
+        f"Normalization file: {norm_path}",
+        _coord_summary("Spectra lon", spectrum_lon),
+        _coord_summary("Norm lon", norm_lon),
+        _coord_summary("Spectra lat", spectrum_lat),
+        _coord_summary("Norm lat", norm_lat),
+    ]
+    if lon_gap is not None:
+        lines.append(f"Lon coverage gap (west, east): ({lon_gap[0]:.6f}, {lon_gap[1]:.6f})")
+    if lat_gap is not None:
+        lines.append(f"Lat coverage gap (south, north): ({lat_gap[0]:.6f}, {lat_gap[1]:.6f})")
+    if missing_lon is not None:
+        lines.append(f"Missing overlapping lon points: {_format_missing_values(missing_lon)}")
+    if missing_lat is not None:
+        lines.append(f"Missing overlapping lat points: {_format_missing_values(missing_lat)}")
+    lines.append(
+        "Either omit --spec-norm-path to train without spectrum normalization, or check that the norm nc fully covers "
+        "and exactly matches the spectra lon/lat grid."
+    )
+    return "\n".join(lines)
+
+
+def _match_coordinate_indices(target_values: np.ndarray, norm_values: np.ndarray) -> tuple[np.ndarray, list[float]]:
+    indices: list[int] = []
+    missing: list[float] = []
+    for value in np.asarray(target_values, dtype=np.float64):
+        matches = np.flatnonzero(np.isclose(norm_values, value, atol=_COORD_TOLERANCE, rtol=0.0))
+        if matches.size == 0:
+            missing.append(float(value))
+            continue
+        indices.append(int(matches[0]))
+    return np.asarray(indices, dtype=np.int64), missing
+
+
+def _resolve_frequency_indices(ds: xr.Dataset, freq_dim: str, target_freq: np.ndarray | None, norm_path: str) -> np.ndarray:
+    if target_freq is None:
+        return np.arange(int(ds.sizes[freq_dim]), dtype=np.int64)
+
+    target_freq = np.asarray(target_freq, dtype=np.float64)
+    if "frequency_hz" in ds and ds["frequency_hz"].dims == (freq_dim,):
+        norm_freq = np.asarray(ds["frequency_hz"].values, dtype=np.float64)
+        indices, missing = _match_coordinate_indices(target_freq, norm_freq)
+        if missing:
+            raise ValueError(
+                "Spectrum normalization frequencies do not match the training frequencies.\n"
+                f"Normalization file: {norm_path}\n"
+                f"Training frequency count={target_freq.size}, norm frequency count={norm_freq.size}\n"
+                f"Missing overlapping frequency_hz points: {_format_missing_values(missing)}"
+            )
+        return indices
+
+    norm_size = int(ds.sizes[freq_dim])
+    if norm_size != target_freq.size:
+        raise ValueError(
+            "Spectrum normalization frequency count does not match the training frequencies.\n"
+            f"Normalization file: {norm_path}\n"
+            f"Training frequency count={target_freq.size}, norm frequency count={norm_size}"
+        )
+    return np.arange(norm_size, dtype=np.int64)
+
+
+def _transform_spec_norm_for_spatial_plan(spec_norm: dict[str, Any] | None, spatial_plan) -> dict[str, Any] | None:
+    if spec_norm is None or spatial_plan is None:
+        return spec_norm
+
+    mean = spec_norm.get("mean")
+    std = spec_norm.get("std")
+    if mean is None or std is None:
+        raise ValueError("spec_norm must contain mean and std")
+    if np.ndim(mean) != 3 or np.ndim(std) != 3:
+        return spec_norm
+
+    from utils.distributed import transform_spatial_array, transform_spatial_coordinates
+
+    transformed = dict(spec_norm)
+    transformed["mean"] = transform_spatial_array(mean, spatial_plan, (0, 1))
+    transformed["std"] = transform_spatial_array(std, spatial_plan, (0, 1))
+
+    lon = transformed.get("lon")
+    lat = transformed.get("lat")
+    if lon is not None and lat is not None:
+        transformed["lon"], transformed["lat"] = transform_spatial_coordinates(lon, lat, spatial_plan)
+    return transformed
+
+
+def _load_spec_norm(
+    path: str | None,
+    *,
+    spectrum_lon: np.ndarray | None = None,
+    spectrum_lat: np.ndarray | None = None,
+    target_freq: np.ndarray | None = None,
+):
     if path is None:
         return None
     if not os.path.exists(path):
         raise FileNotFoundError(f"Spectrum normalization file not found: {path}")
 
-    with xr.open_dataset(path) as ds:
+    with xr.open_dataset(path) as opened_ds:
+        ds = _rename_spatial_coords(opened_ds)
         if "freq_mean" not in ds or "freq_std" not in ds:
             raise ValueError("Spectrum normalization file missing 'freq_mean' or 'freq_std'")
-        freq_mean = ds["freq_mean"].values.astype(np.float32)
-        freq_std = ds["freq_std"].values.astype(np.float32)
+
+        freq_mean_da = ds["freq_mean"]
+        freq_std_da = ds["freq_std"]
+        if freq_mean_da.dims != freq_std_da.dims:
+            raise ValueError("Spectrum normalization mean/std dims do not match")
+
+        freq_dims = [dim for dim in freq_mean_da.dims if dim not in {"lon", "lat"}]
+        if len(freq_dims) != 1:
+            raise ValueError(
+                "Spectrum normalization file must contain exactly one frequency dimension; "
+                f"got dims={freq_mean_da.dims}"
+            )
+        freq_dim = freq_dims[0]
+        freq_indices = _resolve_frequency_indices(ds, freq_dim, target_freq, path)
+
+        if {"lon", "lat"}.issubset(freq_mean_da.dims):
+            if spectrum_lon is None or spectrum_lat is None:
+                raise ValueError("Spatial spectrum normalization requires spectrum_lon and spectrum_lat")
+
+            spectrum_lon = np.asarray(spectrum_lon, dtype=np.float64)
+            spectrum_lat = np.asarray(spectrum_lat, dtype=np.float64)
+            spatial_ds = ds
+            norm_lon = np.asarray(spatial_ds["lon"].values, dtype=np.float64)
+            target_is_360 = bool(spectrum_lon.size and np.nanmax(spectrum_lon) > 180.0)
+            norm_is_360 = bool(norm_lon.size and np.nanmax(norm_lon) > 180.0)
+            if norm_is_360 != target_is_360:
+                spatial_ds = spatial_ds.assign_coords(lon=_convert_longitude_values(norm_lon, target_is_360)).sortby("lon")
+
+            norm_lon = np.asarray(spatial_ds["lon"].values, dtype=np.float64)
+            norm_lat = np.asarray(spatial_ds["lat"].values, dtype=np.float64)
+
+            lon_gap = _coverage_gaps(spectrum_lon, norm_lon)
+            lat_gap = _coverage_gaps(spectrum_lat, norm_lat)
+            if any(gap > _COORD_TOLERANCE for gap in (*lon_gap, *lat_gap)):
+                raise ValueError(
+                    _build_norm_grid_error(
+                        path,
+                        spectrum_lon,
+                        spectrum_lat,
+                        norm_lon,
+                        norm_lat,
+                        reason="Training spectra grid falls outside the spectrum normalization grid.",
+                        lon_gap=lon_gap,
+                        lat_gap=lat_gap,
+                    )
+                )
+
+            lon_indices, missing_lon = _match_coordinate_indices(spectrum_lon, norm_lon)
+            lat_indices, missing_lat = _match_coordinate_indices(spectrum_lat, norm_lat)
+            if missing_lon or missing_lat:
+                raise ValueError(
+                    _build_norm_grid_error(
+                        path,
+                        spectrum_lon,
+                        spectrum_lat,
+                        norm_lon,
+                        norm_lat,
+                        reason="Spectrum normalization grid must overlap the spectra grid at exact lon/lat points.",
+                        missing_lon=missing_lon,
+                        missing_lat=missing_lat,
+                    )
+                )
+
+            freq_mean = spatial_ds["freq_mean"].transpose(freq_dim, "lat", "lon").values.astype(np.float32)
+            freq_std = spatial_ds["freq_std"].transpose(freq_dim, "lat", "lon").values.astype(np.float32)
+            freq_mean = freq_mean[freq_indices][:, lat_indices, :][:, :, lon_indices]
+            freq_std = freq_std[freq_indices][:, lat_indices, :][:, :, lon_indices]
+
+            mean = np.transpose(freq_mean, (2, 1, 0)).astype(np.float32)
+            std = np.transpose(freq_std, (2, 1, 0)).astype(np.float32)
+            return {
+                "mean": mean,
+                "std": np.where(std == 0, 1.0, std).astype(np.float32),
+                "lon": spectrum_lon.astype(np.float32),
+                "lat": spectrum_lat.astype(np.float32),
+            }
+
+        freq_mean = freq_mean_da.transpose(freq_dim).values.astype(np.float32)[freq_indices]
+        freq_std = freq_std_da.transpose(freq_dim).values.astype(np.float32)[freq_indices]
 
     return {
         "mean": freq_mean,
@@ -105,7 +342,15 @@ def _parse_args():
         default=CHECKPOINT_NONE,
         help="Phase 1 rematerialization level for the physics integrator",
     )
-    parser.add_argument("--spec-norm-path", type=str, default=None, help="Path to per-frequency spectrum normalization NetCDF (freq_mean/freq_std) applied during training loss")
+    parser.add_argument(
+        "--spec-norm-path",
+        type=str,
+        default=None,
+        help=(
+            "Path to spectrum normalization NetCDF. Spatial freq_mean/freq_std files are matched to the training "
+            "lon/lat grid with strict coverage and exact point-overlap checks."
+        ),
+    )
     parser.add_argument("--input-norm-path", type=str, default=None, help="Path to parameterization input normalization stats JSON")
     parser.add_argument("--cache-root", type=str, default=None, help="Source-data cache root; default: <repo parent>/cache_from_source")
     parser.add_argument(
@@ -208,11 +453,16 @@ def main():
     logger.info(f"Training configuration: {vars(args)}")
     train_loader, val_loader = _create_loaders(args)
     lon, lat, theta, freq = _load_coordinates(args)
-    spec_norm = _load_spec_norm(args.spec_norm_path)
+    spec_norm = _load_spec_norm(
+        args.spec_norm_path,
+        spectrum_lon=np.asarray(lon, dtype=np.float32),
+        spectrum_lat=np.asarray(lat, dtype=np.float32),
+        target_freq=np.asarray(freq, dtype=np.float32),
+    )
     input_norm = _load_input_norm(args.input_norm_path)
 
     if spec_norm is not None:
-        logger.info(f"Loaded spectrum normalization params from {args.spec_norm_path}")
+        logger.info("Loaded spectrum normalization params from %s with mean shape=%s", args.spec_norm_path, spec_norm["mean"].shape)
     if input_norm is not None:
         logger.info(f"Loaded input normalization params from {args.input_norm_path}")
 
@@ -267,6 +517,7 @@ def main():
         )
         if spatial_plan is not None:
             transform_model_spatial_metadata(model, spatial_plan)
+            spec_norm = _transform_spec_norm_for_spatial_plan(spec_norm, spatial_plan)
             if spatial_plan_kind(spatial_plan) == "crop":
                 logger.info(
                     "Distributed spatial cropping enabled: original=%s cropped=%s",

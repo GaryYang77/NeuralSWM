@@ -132,11 +132,20 @@ def _prepare_spec_norm(spec_norm: Mapping[str, Any] | None):
     std = _as_jax_array(spec_norm.get("std"))
     if mean is None or std is None:
         raise ValueError("spec_norm must contain mean and std")
+    if mean.shape != std.shape:
+        raise ValueError(f"spec_norm mean/std shape mismatch: {mean.shape} vs {std.shape}")
     std = jnp.where(std == 0, jnp.ones_like(std), std)
-    return {
-        "mean": mean.reshape(1, 1, 1, 1, 1, -1),
-        "std": std.reshape(1, 1, 1, 1, 1, -1),
-    }
+    if mean.ndim == 1:
+        return {
+            "mean": mean.reshape(1, 1, 1, 1, 1, -1),
+            "std": std.reshape(1, 1, 1, 1, 1, -1),
+        }
+    if mean.ndim == 3:
+        return {
+            "mean": mean.reshape(1, 1, mean.shape[0], mean.shape[1], 1, mean.shape[2]),
+            "std": std.reshape(1, 1, std.shape[0], std.shape[1], 1, std.shape[2]),
+        }
+    raise ValueError(f"Unsupported spec_norm rank {mean.ndim}; expected 1D or 3D")
 
 
 def _prepare_input_norm(input_norm: Mapping[str, Any] | None):

@@ -28,7 +28,7 @@ LR_GAMMA=0.5
 PATIENCE=40
 TRAIN_SPLIT_RATIO=0.9
 NUM_WORKERS=8
-SPEC_NORM_PATH="../WaveDataProcess/normalization_params/freq_wise_norm_SouthChinaSea_2022.nc"
+SPEC_NORM_PATH="../WaveDataProcess/normalization_params/freq_wise_norm_global_SouthChinaSea_2023.nc"
 INPUT_NORM_PATH=""
 CHECKPOINT_DIR=""
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
@@ -61,7 +61,7 @@ print_help() {
     echo "  --patience N               Early stopping patience (default: 40)"
     echo "  --train-split-ratio FLOAT  Train/val split ratio (default: 0.9)"
     echo "  --num-workers N            Loader workers (default: 8)"
-    echo "  --spec-norm-path PATH      Per-frequency spectrum normalization NetCDF"
+    echo "  --spec-norm-path PATH      Spatial per-frequency spectrum normalization NetCDF"
     echo "  --input-norm-path PATH     Parameterization input normalization JSON"
     echo "  --checkpoint-dir PATH      Resume from existing JAX checkpoint dir"
     echo "  --checkpoint-level LEVEL   Integrator rematerialization level (default: per_phase)"
