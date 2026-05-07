@@ -25,11 +25,11 @@ import jax
 from jax.sharding import Mesh
 from tqdm import tqdm
 
-from training.jax_bridge import stage_batch
 from training.jax_training import (
     _batch_size,
+    _close_prefetch_iterable,
+    _device_buffered_batches,
     _metric_to_float,
-    _prefetched_batches,
     _training_batch,
     current_learning_rate,
     eval_step,
@@ -73,17 +73,20 @@ def distributed_train_epoch(
     num_batches = 0
     sample_count = 0
 
-    def prepare_batch(batch: Any):
-        staged = stage_batch(_training_batch(batch), allow_torch=False)
+    def prepare_host_batch(batch: Any):
+        prepared = _training_batch(batch)
         if spatial_plan is not None:
-            staged = apply_spatial_transform(staged, spatial_plan)
-        return shard_batch(staged, batch_shardings)
+            prepared = apply_spatial_transform(prepared, spatial_plan)
+        return prepared
 
-    prepared_batches = _prefetched_batches(
+    prepared_batches = _device_buffered_batches(
         train_batches,
-        buffer_size=device_prefetch_buffer,
-        transform=prepare_batch,
+        host_buffer_size=device_prefetch_buffer,
+        device_buffer_size=device_prefetch_buffer,
+        host_transform=prepare_host_batch,
+        device_transform=lambda batch: shard_batch(batch, batch_shardings),
     )
+    progress = None
     iterable = prepared_batches
     if show_progress:
         total = len(prepared_batches) if hasattr(prepared_batches, "__len__") else None
@@ -91,32 +94,35 @@ def distributed_train_epoch(
             desc = f"Epoch {epoch_index + 1}/{total_epochs} [DistTrain]"
         else:
             desc = "DistTrain"
-        iterable = tqdm(prepared_batches, desc=desc, total=total)
+        progress = tqdm(prepared_batches, desc=desc, total=total)
+        iterable = progress
 
-    for sharded in iterable:
-        metrics = train_step(
-            model, optimizer, sharded,
-            input_norm=input_norm, spec_norm=spec_norm,
-            original_spatial_shape=spatial_plan_original_shape(spatial_plan),
-        )
-        batch_loss = _metric_to_float(metrics["loss"])
-        batch_grad_norm = _metric_to_float(metrics["grad_norm"])
-        total_loss += batch_loss
-        total_grad_norm += batch_grad_norm
-        num_batches += 1
-        sample_count += _batch_size(sharded)
+    try:
+        for sharded in iterable:
+            metrics = train_step(
+                model, optimizer, sharded,
+                input_norm=input_norm, spec_norm=spec_norm,
+                original_spatial_shape=spatial_plan_original_shape(spatial_plan),
+            )
+            batch_loss = _metric_to_float(metrics["loss"])
+            batch_grad_norm = _metric_to_float(metrics["grad_norm"])
+            total_loss += batch_loss
+            total_grad_norm += batch_grad_norm
+            num_batches += 1
+            sample_count += _batch_size(sharded)
 
-        if show_progress:
-            postfix = {
-                "loss": f"{batch_loss:.6f}",
-                "grad": f"{batch_grad_norm:.3f}",
-            }
-            if schedule is not None:
-                postfix["lr"] = f"{current_learning_rate(schedule, optimizer):.1e}"
-            iterable.set_postfix(postfix)
-
-    if show_progress and hasattr(iterable, "close"):
-        iterable.close()
+            if show_progress:
+                postfix = {
+                    "loss": f"{batch_loss:.6f}",
+                    "grad": f"{batch_grad_norm:.3f}",
+                }
+                if schedule is not None:
+                    postfix["lr"] = f"{current_learning_rate(schedule, optimizer):.1e}"
+                iterable.set_postfix(postfix)
+    finally:
+        if progress is not None:
+            progress.close()
+        _close_prefetch_iterable(prepared_batches)
 
     if num_batches == 0:
         raise ValueError("train_batches is empty")
@@ -148,17 +154,20 @@ def distributed_eval_epoch(
     num_batches = 0
     sample_count = 0
 
-    def prepare_batch(batch: Any):
-        staged = stage_batch(_training_batch(batch), allow_torch=False)
+    def prepare_host_batch(batch: Any):
+        prepared = _training_batch(batch)
         if spatial_plan is not None:
-            staged = apply_spatial_transform(staged, spatial_plan)
-        return shard_batch(staged, batch_shardings)
+            prepared = apply_spatial_transform(prepared, spatial_plan)
+        return prepared
 
-    prepared_batches = _prefetched_batches(
+    prepared_batches = _device_buffered_batches(
         val_batches,
-        buffer_size=device_prefetch_buffer,
-        transform=prepare_batch,
+        host_buffer_size=device_prefetch_buffer,
+        device_buffer_size=device_prefetch_buffer,
+        host_transform=prepare_host_batch,
+        device_transform=lambda batch: shard_batch(batch, batch_shardings),
     )
+    progress = None
     iterable = prepared_batches
     if show_progress:
         total = len(prepared_batches) if hasattr(prepared_batches, "__len__") else None
@@ -166,24 +175,27 @@ def distributed_eval_epoch(
             desc = f"Epoch {epoch_index + 1}/{total_epochs} [DistVal]"
         else:
             desc = "DistVal"
-        iterable = tqdm(prepared_batches, desc=desc, total=total)
+        progress = tqdm(prepared_batches, desc=desc, total=total)
+        iterable = progress
 
-    for sharded in iterable:
-        metrics = eval_step(
-            model, sharded,
-            input_norm=input_norm, spec_norm=spec_norm,
-            original_spatial_shape=spatial_plan_original_shape(spatial_plan),
-        )
-        batch_loss = _metric_to_float(metrics["loss"])
-        total_loss += batch_loss
-        num_batches += 1
-        sample_count += _batch_size(sharded)
+    try:
+        for sharded in iterable:
+            metrics = eval_step(
+                model, sharded,
+                input_norm=input_norm, spec_norm=spec_norm,
+                original_spatial_shape=spatial_plan_original_shape(spatial_plan),
+            )
+            batch_loss = _metric_to_float(metrics["loss"])
+            total_loss += batch_loss
+            num_batches += 1
+            sample_count += _batch_size(sharded)
 
-        if show_progress:
-            iterable.set_postfix({"loss": f"{batch_loss:.6f}"})
-
-    if show_progress and hasattr(iterable, "close"):
-        iterable.close()
+            if show_progress:
+                iterable.set_postfix({"loss": f"{batch_loss:.6f}"})
+    finally:
+        if progress is not None:
+            progress.close()
+        _close_prefetch_iterable(prepared_batches)
 
     if num_batches == 0:
         raise ValueError("val_batches is empty")

@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import random
 import time
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,43 @@ class _MappedIterable:
     def __iter__(self):
         for batch in self._source:
             yield self._transform(batch)
+
+
+class _DevicePrefetchIterable:
+    """Main-thread device prefetch queue for already host-prepared batches."""
+
+    def __init__(self, source: Iterable[Any], buffer_size: int, transform):
+        if buffer_size <= 0:
+            raise ValueError("buffer_size must be positive")
+        self._source = source
+        self._buffer_size = int(buffer_size)
+        self._transform = transform
+
+    def __len__(self):
+        return len(self._source) if hasattr(self._source, "__len__") else 0
+
+    def __iter__(self):
+        source_iter = iter(self._source)
+        queue: deque[Any] = deque()
+
+        def enqueue(limit: int) -> None:
+            for _ in range(limit):
+                try:
+                    batch = next(source_iter)
+                except StopIteration:
+                    return
+                queue.append(self._transform(batch))
+
+        enqueue(self._buffer_size)
+        while queue:
+            item = queue.popleft()
+            yield item
+            enqueue(1)
+
+    def close(self) -> None:
+        close = getattr(self._source, "close", None)
+        if callable(close):
+            close()
 
 
 def _model_state(model):
@@ -346,6 +384,33 @@ def _prefetched_batches(
     return ThreadPrefetcher(batches, buffer_size=buffer_size, transform=transform)
 
 
+def _device_buffered_batches(
+    batches: Iterable[Any],
+    *,
+    host_buffer_size: int,
+    device_buffer_size: int,
+    host_transform,
+    device_transform,
+):
+    if device_buffer_size < 0:
+        raise ValueError("device_prefetch_buffer must be >= 0")
+
+    host_prepared = _prefetched_batches(
+        batches,
+        buffer_size=host_buffer_size,
+        transform=host_transform,
+    )
+    if device_buffer_size == 0:
+        return _MappedIterable(host_prepared, device_transform)
+    return _DevicePrefetchIterable(host_prepared, buffer_size=device_buffer_size, transform=device_transform)
+
+
+def _close_prefetch_iterable(iterable: Any) -> None:
+    close = getattr(iterable, "close", None)
+    if callable(close):
+        close()
+
+
 def _batch_size(batch: Any) -> int:
     training_batch = _training_batch(batch)
     spec_ini = training_batch[0]
@@ -379,6 +444,7 @@ def train_epoch(
         buffer_size=device_prefetch_buffer,
         transform=_prepare_training_batch,
     )
+    progress = None
     iterable = prepared_batches
     if show_progress:
         total = len(prepared_batches) if hasattr(prepared_batches, "__len__") else None
@@ -386,35 +452,38 @@ def train_epoch(
             desc = f"Epoch {epoch_index + 1}/{total_epochs} [Train]"
         else:
             desc = "Train"
-        iterable = tqdm(prepared_batches, desc=desc, total=total)
+        progress = tqdm(prepared_batches, desc=desc, total=total)
+        iterable = progress
 
-    for staged_batch in iterable:
-        metrics = train_step(
-            model,
-            optimizer,
-            staged_batch,
-            input_norm=input_norm,
-            spec_norm=spec_norm,
-            original_spatial_shape=original_spatial_shape,
-        )
-        batch_loss = _metric_to_float(metrics["loss"])
-        batch_grad_norm = _metric_to_float(metrics["grad_norm"])
-        total_loss += batch_loss
-        total_grad_norm += batch_grad_norm
-        num_batches += 1
-        sample_count += _batch_size(staged_batch)
+    try:
+        for staged_batch in iterable:
+            metrics = train_step(
+                model,
+                optimizer,
+                staged_batch,
+                input_norm=input_norm,
+                spec_norm=spec_norm,
+                original_spatial_shape=original_spatial_shape,
+            )
+            batch_loss = _metric_to_float(metrics["loss"])
+            batch_grad_norm = _metric_to_float(metrics["grad_norm"])
+            total_loss += batch_loss
+            total_grad_norm += batch_grad_norm
+            num_batches += 1
+            sample_count += _batch_size(staged_batch)
 
-        if show_progress:
-            postfix = {
-                "loss": f"{batch_loss:.6f}",
-                "grad": f"{batch_grad_norm:.3f}",
-            }
-            if schedule is not None:
-                postfix["lr"] = f"{current_learning_rate(schedule, optimizer):.1e}"
-            iterable.set_postfix(postfix)
-
-    if show_progress and hasattr(iterable, "close"):
-        iterable.close()
+            if show_progress:
+                postfix = {
+                    "loss": f"{batch_loss:.6f}",
+                    "grad": f"{batch_grad_norm:.3f}",
+                }
+                if schedule is not None:
+                    postfix["lr"] = f"{current_learning_rate(schedule, optimizer):.1e}"
+                iterable.set_postfix(postfix)
+    finally:
+        if progress is not None:
+            progress.close()
+        _close_prefetch_iterable(prepared_batches)
 
     if num_batches == 0:
         raise ValueError("train_batches is empty")
@@ -448,6 +517,7 @@ def eval_epoch(
         buffer_size=device_prefetch_buffer,
         transform=_prepare_training_batch,
     )
+    progress = None
     iterable = prepared_batches
     if show_progress:
         total = len(prepared_batches) if hasattr(prepared_batches, "__len__") else None
@@ -455,26 +525,29 @@ def eval_epoch(
             desc = f"Epoch {epoch_index + 1}/{total_epochs} [Val]"
         else:
             desc = "Val"
-        iterable = tqdm(prepared_batches, desc=desc, total=total)
+        progress = tqdm(prepared_batches, desc=desc, total=total)
+        iterable = progress
 
-    for staged_batch in iterable:
-        metrics = eval_step(
-            model,
-            staged_batch,
-            input_norm=input_norm,
-            spec_norm=spec_norm,
-            original_spatial_shape=original_spatial_shape,
-        )
-        batch_loss = _metric_to_float(metrics["loss"])
-        total_loss += batch_loss
-        num_batches += 1
-        sample_count += _batch_size(staged_batch)
+    try:
+        for staged_batch in iterable:
+            metrics = eval_step(
+                model,
+                staged_batch,
+                input_norm=input_norm,
+                spec_norm=spec_norm,
+                original_spatial_shape=original_spatial_shape,
+            )
+            batch_loss = _metric_to_float(metrics["loss"])
+            total_loss += batch_loss
+            num_batches += 1
+            sample_count += _batch_size(staged_batch)
 
-        if show_progress:
-            iterable.set_postfix({"loss": f"{batch_loss:.6f}"})
-
-    if show_progress and hasattr(iterable, "close"):
-        iterable.close()
+            if show_progress:
+                iterable.set_postfix({"loss": f"{batch_loss:.6f}"})
+    finally:
+        if progress is not None:
+            progress.close()
+        _close_prefetch_iterable(prepared_batches)
 
     if num_batches == 0:
         raise ValueError("val_batches is empty")

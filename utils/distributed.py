@@ -402,14 +402,30 @@ def shard_batch(
     sharded = []
     for i, element in enumerate(batch):
         if i < len(batch_shardings):
-            arr = element
-            if isinstance(arr, np.ndarray):
-                arr = jnp.asarray(arr)
-            sharding = align_named_sharding_to_array(batch_shardings[i], arr)
-            sharded.append(jax.device_put(arr, sharding))
+            sharded.append(place_array_on_sharding(element, batch_shardings[i]))
         else:
             sharded.append(element)
     return tuple(sharded)
+
+
+def place_array_on_sharding(array: Any, sharding: NamedSharding) -> Any:
+    """Place a host or device array directly onto ``sharding``.
+
+    Unlike ``stage_batch()`` in the single-device path, this helper avoids an
+    intermediate move to the default accelerator before the distributed
+    placement happens.
+    """
+    arr = array
+    if isinstance(arr, np.ndarray):
+        arr = jnp.asarray(arr)
+    elif isinstance(arr, np.generic):
+        arr = jnp.asarray(np.asarray(arr))
+
+    if not isinstance(arr, (jax.Array, np.ndarray, np.generic)):
+        return arr
+
+    aligned_sharding = align_named_sharding_to_array(sharding, arr)
+    return jax.device_put(arr, aligned_sharding)
 
 
 def align_named_sharding_to_array(sharding: NamedSharding, array: Any) -> NamedSharding:

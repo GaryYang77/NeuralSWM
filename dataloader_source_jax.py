@@ -413,41 +413,86 @@ class ProcessedNetCDFWaveSequenceDataset:
 class ThreadPrefetcher:
     """Background thread prefetcher that prepares batches off the consumer thread."""
 
+    _SENTINEL = object()
+
     def __init__(self, source, buffer_size: int = 2, transform=None):
         if buffer_size <= 0:
             raise ValueError("buffer_size must be positive")
         self._source = source
         self._buffer_size = int(buffer_size)
         self._transform = transform or _device_put_batch
+        self._queue: queue.Queue | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._error: BaseException | None = None
 
     def __len__(self):
         return len(self._source) if hasattr(self._source, "__len__") else 0
 
     def __iter__(self):
-        buffer = queue.Queue(maxsize=self._buffer_size)
-        sentinel = object()
-
-        def producer():
-            try:
-                for batch in self._source:
-                    buffer.put(self._transform(batch))
-            except BaseException as exc:
-                buffer.put(exc)
-            finally:
-                buffer.put(sentinel)
-
-        thread = threading.Thread(target=producer, daemon=True)
-        thread.start()
+        self.close()
+        self._stop.clear()
+        self._error = None
+        self._queue = queue.Queue(maxsize=self._buffer_size)
+        self._thread = threading.Thread(target=self._producer, daemon=True, name="Prefetch")
+        self._thread.start()
         try:
             while True:
-                item = buffer.get()
-                if item is sentinel:
+                item = self._queue.get()
+                if item is self._SENTINEL:
+                    if self._error is not None:
+                        raise self._error
                     break
                 if isinstance(item, BaseException):
                     raise item
                 yield item
         finally:
-            thread.join(timeout=5)
+            self.close()
+
+    def close(self) -> None:
+        self._stop.set()
+
+        if self._queue is not None:
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=5)
+
+        self._thread = None
+        self._queue = None
+
+    @property
+    def error(self) -> BaseException | None:
+        return self._error
+
+    def _put_with_stop(self, item) -> bool:
+        if self._queue is None:
+            return False
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _producer(self) -> None:
+        try:
+            for batch in self._source:
+                if self._stop.is_set():
+                    break
+                prepared = self._transform(batch)
+                if not self._put_with_stop(prepared):
+                    return
+        except BaseException as exc:
+            self._error = exc
+            self._put_with_stop(exc)
+        finally:
+            self._put_with_stop(self._SENTINEL)
 
 
 class CachedBatchDataset:
