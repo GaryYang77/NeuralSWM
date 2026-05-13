@@ -479,7 +479,8 @@ def main():
         pbar = tqdm(target_times, desc="JAX E2E Inference", unit="step")
 
         for step_idx, current_time in enumerate(pbar):
-            if eval_monitor is not None:
+            do_time = eval_monitor is not None and step_idx > 1  # skip first 2 steps to avoid startup noise
+            if do_time:
                 eval_monitor.start_step()
 
             # --- A. Data loading (prefetched or synchronous) ---
@@ -495,14 +496,17 @@ def main():
             target_input = step_data["spec_label"][:, 0]
             mask_input = step_data["mask"]
 
-            if eval_monitor is not None:
+            if do_time:
                 eval_monitor.end_stage("pre")
 
-            # --- B. Inference (JAX async dispatch) ---
+            # --- B. H2D transfer ---
             forcing_step = place_step_data(forcing_input, model, sharding=forcing_sharding)
             bathy_step = place_step_data(bathy_input, model, sharding=bathy_sharding)
             target_step = place_step_data(target_input, model, sharding=spec_sharding)
             mask = place_step_data(mask_input, model, sharding=mask_sharding)
+            if do_time:
+                eval_monitor.end_stage("h2d")
+
             spec_next = infer_single_step_compiled(
                 model,
                 spec_next,
@@ -512,6 +516,9 @@ def main():
                 mask,
                 input_norm=input_norm,
             )
+
+            if do_time:
+                eval_monitor.end_stage("model infer")
 
             # Wave parameters on device (cheap follow-up to inference JIT)
             pred_params = compute_wave_parameters_jax(spec_next, ds_info["freq"], ds_info["theta"], theta_in_degrees=True)
@@ -529,8 +536,8 @@ def main():
 
             mask_host = np.squeeze(np.asarray(mask_input), axis=(0, 1, -1))
 
-            if eval_monitor is not None:
-                eval_monitor.end_stage("infer")
+            if do_time:
+                eval_monitor.end_stage("d2h")
 
             # --- D. Post-processing (async or synchronous) ---
             postproc_kwargs = dict(
@@ -567,17 +574,19 @@ def main():
                     snapshot = postprocessor.get_snapshot()
                     postfix.update(
                         pre_s=f"{avgs.get('pre', 0):.2f}",
-                        infer_s=f"{avgs.get('infer', 0):.2f}",
+                        h2d_s=f"{avgs.get('h2d', 0):.2f}",
+                        model_infer_s=f"{avgs.get('model infer', 0):.2f}",
+                        d2h_s=f"{avgs.get('d2h', 0):.2f}",
                         post_s=f"{avgs.get('post', 0):.2f}",
                         q=f"{snapshot['outstanding']}/{snapshot['max_outstanding']}",
                         run=f"{snapshot['running']}/{args.num_workers}",
                     )
                     if step_idx > 0 and step_idx % 50 == 0:
                         logger.info(
-                            "[EVAL] step=%d/%d avg(s): pre=%.3f infer=%.3f post=%.3f | "
+                            "[EVAL] step=%d/%d avg(s): pre=%.3f h2d=%.3f model infer=%.3f d2h=%.3f post=%.3f | "
                             "postproc outstanding=%d/%d running=%d/%d",
                             step_idx, total_steps,
-                            avgs.get("pre", 0), avgs.get("infer", 0), avgs.get("post", 0),
+                            avgs.get("pre", 0), avgs.get("h2d", 0), avgs.get("model infer", 0), avgs.get("d2h", 0), avgs.get("post", 0),
                             snapshot["outstanding"], snapshot["max_outstanding"],
                             snapshot["running"], args.num_workers,
                         )
@@ -592,7 +601,7 @@ def main():
                     mwp=f"{result['mwp_rmse_s']:.3f}s",
                 )
 
-            if eval_monitor is not None:
+            if do_time:
                 eval_monitor.end_stage("post")
 
         if postprocessor is not None:
