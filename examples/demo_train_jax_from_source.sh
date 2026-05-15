@@ -21,6 +21,7 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 # remaining numerically identical to the non-checkpointed forward path.
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 LEAD_TIME=3
+LEAD_TIME_LOSS_INTERVAL=1
 SAMPLE_INTERVAL=6
 BATCH_SIZE=1
 EPOCHS=1
@@ -37,6 +38,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --save-dir) SAVE_DIR="$2"; shift 2 ;;
     --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
+    --lead-time-loss-interval) LEAD_TIME_LOSS_INTERVAL="$2"; shift 2 ;;
     --sample-interval) SAMPLE_INTERVAL="$2"; shift 2 ;;
     --cache-root) CACHE_ROOT="$2"; shift 2 ;;
     --device-prefetch-buffer) DEVICE_PREFETCH_BUFFER="$2"; shift 2 ;;
@@ -49,6 +51,7 @@ mkdir -p "$SAVE_DIR"
 
 echo "Running JAX demo training..."
 echo "Checkpoint level: $CHECKPOINT_LEVEL"
+echo "Lead-time loss interval: $LEAD_TIME_LOSS_INTERVAL"
 echo "Sample interval: $SAMPLE_INTERVAL"
 echo "Device prefetch buffer: $DEVICE_PREFETCH_BUFFER"
 echo "Source cache: $([[ "$NO_SOURCE_CACHE" == true ]] && echo disabled || echo enabled)"
@@ -64,6 +67,7 @@ CMD=(
   --config-file "$CONFIG_FILE"
   --save-dir "$SAVE_DIR"
   --lead-time "$LEAD_TIME"
+  --lead-time-loss-interval "$LEAD_TIME_LOSS_INTERVAL"
   --sample-interval "$SAMPLE_INTERVAL"
   --batch-size "$BATCH_SIZE"
   --epochs "$EPOCHS"

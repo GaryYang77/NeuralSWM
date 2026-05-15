@@ -201,6 +201,56 @@ def current_learning_rate(schedule, optimizer) -> float:
     return float(jax.device_get(schedule(step_value)))
 
 
+def validate_lead_time_loss_interval(lead_time_loss_interval: int) -> int:
+    """Validate the rollout supervision interval.
+
+    Parameters
+    ----------
+    lead_time_loss_interval : int
+        Positive interval in rollout steps between two supervised endpoints.
+
+    Returns
+    -------
+    int
+        Validated positive interval.
+    """
+    interval = int(lead_time_loss_interval)
+    if interval < 1:
+        raise ValueError("lead_time_loss_interval must be >= 1")
+    return interval
+
+
+def supervised_rollout_steps(lead_time: int, lead_time_loss_interval: int) -> tuple[int, ...]:
+    """Return 1-based rollout steps that contribute to the loss.
+
+    Parameters
+    ----------
+    lead_time : int
+        Total number of autoregressive rollout steps.
+    lead_time_loss_interval : int
+        Fixed supervision interval. The last rollout step is always included.
+
+    Returns
+    -------
+    tuple[int, ...]
+        Supervised rollout endpoints in 1-based indexing.
+    """
+    if lead_time < 1:
+        raise ValueError("lead_time must be >= 1")
+
+    interval = validate_lead_time_loss_interval(lead_time_loss_interval)
+    full_chunk_count, tail_steps = divmod(int(lead_time), interval)
+    endpoints = tuple(interval * (chunk_index + 1) for chunk_index in range(full_chunk_count))
+    if tail_steps > 0 or not endpoints:
+        endpoints = (*endpoints, int(lead_time))
+    return endpoints
+
+
+def supervised_rollout_count(lead_time: int, lead_time_loss_interval: int) -> int:
+    """Return the number of rollout steps that contribute to the loss."""
+    return len(supervised_rollout_steps(lead_time, lead_time_loss_interval))
+
+
 def _extract_env_step(forcing_step: jax.Array, bathy_step: jax.Array, input_norm: Mapping[str, Any] | None):
     depth = bathy_step
     if depth.ndim == 4 and depth.shape[-1] == 1:
@@ -236,6 +286,63 @@ def _loss_mask(sparse_mask: jax.Array) -> jax.Array:
     return _squeeze_spatial_mask(sparse_mask)[:, None, ..., None, None]
 
 
+def _rollout_full_trajectory(step_fn, spectra_init: jax.Array, forcing_steps: jax.Array, bathy_steps: jax.Array, target_steps: jax.Array):
+    _, rollout = jax.lax.scan(step_fn, spectra_init, (forcing_steps, bathy_steps, target_steps))
+    return rollout, target_steps
+
+
+def _rollout_supervised_chunks(
+    step_fn,
+    spectra_init: jax.Array,
+    forcing_steps: jax.Array,
+    bathy_steps: jax.Array,
+    target_steps: jax.Array,
+    *,
+    lead_time_loss_interval: int,
+):
+    lead_time = int(target_steps.shape[0])
+    interval = validate_lead_time_loss_interval(lead_time_loss_interval)
+    full_chunk_count, tail_steps = divmod(lead_time, interval)
+    carry = spectra_init
+    supervised_predictions = None
+    supervised_targets = None
+
+    if full_chunk_count > 0:
+        full_steps = full_chunk_count * interval
+        full_forcing = forcing_steps[:full_steps].reshape((full_chunk_count, interval, *forcing_steps.shape[1:]))
+        full_bathy = bathy_steps[:full_steps].reshape((full_chunk_count, interval, *bathy_steps.shape[1:]))
+        full_targets = target_steps[:full_steps].reshape((full_chunk_count, interval, *target_steps.shape[1:]))
+
+        # Roll out each interval-sized chunk in full, but only materialize the chunk endpoint.
+        def chunk_fn(chunk_carry, xs):
+            forcing_chunk, bathy_chunk, target_chunk = xs
+            chunk_carry, _ = jax.lax.scan(step_fn, chunk_carry, (forcing_chunk, bathy_chunk, target_chunk))
+            return chunk_carry, (chunk_carry, target_chunk[-1])
+
+        carry, (supervised_predictions, supervised_targets) = jax.lax.scan(
+            chunk_fn,
+            carry,
+            (full_forcing, full_bathy, full_targets),
+        )
+
+    if tail_steps > 0 or full_chunk_count == 0:
+        tail_start = full_chunk_count * interval
+        tail_forcing = forcing_steps[tail_start:]
+        tail_bathy = bathy_steps[tail_start:]
+        tail_targets = target_steps[tail_start:]
+        carry, _ = jax.lax.scan(step_fn, carry, (tail_forcing, tail_bathy, tail_targets))
+        tail_prediction = jnp.expand_dims(carry, axis=0)
+        tail_target = jnp.expand_dims(tail_targets[-1], axis=0)
+        if supervised_predictions is None:
+            supervised_predictions = tail_prediction
+            supervised_targets = tail_target
+        else:
+            supervised_predictions = jnp.concatenate((supervised_predictions, tail_prediction), axis=0)
+            supervised_targets = jnp.concatenate((supervised_targets, tail_target), axis=0)
+
+    return supervised_predictions, supervised_targets
+
+
 def rollout_model(
     model,
     spectra_init: jax.Array,
@@ -244,6 +351,7 @@ def rollout_model(
     targets: jax.Array,
     mask: jax.Array,
     *,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
@@ -270,14 +378,26 @@ def rollout_model(
         )
         return spectra_next, spectra_next
 
-    _, rollout = jax.lax.scan(step_fn, spectra_next, (forcing_steps, bathy_steps, target_steps))
-    return jnp.swapaxes(rollout, 0, 1), targets
+    interval = validate_lead_time_loss_interval(lead_time_loss_interval)
+    if interval == 1:
+        rollout, supervised_targets = _rollout_full_trajectory(step_fn, spectra_next, forcing_steps, bathy_steps, target_steps)
+    else:
+        rollout, supervised_targets = _rollout_supervised_chunks(
+            step_fn,
+            spectra_next,
+            forcing_steps,
+            bathy_steps,
+            target_steps,
+            lead_time_loss_interval=interval,
+        )
+    return jnp.swapaxes(rollout, 0, 1), jnp.swapaxes(supervised_targets, 0, 1)
 
 
 def compute_loss(
     model,
     batch,
     *,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
@@ -293,6 +413,7 @@ def compute_loss(
         bathy=bathy,
         targets=targets,
         mask=mask,
+        lead_time_loss_interval=lead_time_loss_interval,
         input_norm=prepared_input_norm,
         original_spatial_shape=original_spatial_shape,
     )
@@ -313,12 +434,13 @@ def compute_loss(
     }
 
 
-@nnx.jit
+@nnx.jit(static_argnames=("lead_time_loss_interval",))
 def train_step(
     model,
     optimizer,
     batch,
     *,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
@@ -327,6 +449,7 @@ def train_step(
         return compute_loss(
             current_model,
             batch,
+            lead_time_loss_interval=lead_time_loss_interval,
             input_norm=input_norm,
             spec_norm=spec_norm,
             original_spatial_shape=original_spatial_shape,
@@ -343,11 +466,12 @@ def train_step(
     }
 
 
-@nnx.jit
+@nnx.jit(static_argnames=("lead_time_loss_interval",))
 def eval_step(
     model,
     batch,
     *,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
@@ -355,6 +479,7 @@ def eval_step(
     loss, aux = compute_loss(
         model,
         batch,
+        lead_time_loss_interval=lead_time_loss_interval,
         input_norm=input_norm,
         spec_norm=spec_norm,
         original_spatial_shape=original_spatial_shape,
@@ -438,6 +563,7 @@ def train_epoch(
     epoch_index: int | None = None,
     total_epochs: int | None = None,
     show_progress: bool = True,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
@@ -470,6 +596,7 @@ def train_epoch(
                 model,
                 optimizer,
                 staged_batch,
+                lead_time_loss_interval=lead_time_loss_interval,
                 input_norm=input_norm,
                 spec_norm=spec_norm,
                 original_spatial_shape=original_spatial_shape,
@@ -512,6 +639,7 @@ def eval_epoch(
     epoch_index: int | None = None,
     total_epochs: int | None = None,
     show_progress: bool = True,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
@@ -542,6 +670,7 @@ def eval_epoch(
             metrics = eval_step(
                 model,
                 staged_batch,
+                lead_time_loss_interval=lead_time_loss_interval,
                 input_norm=input_norm,
                 spec_norm=spec_norm,
                 original_spatial_shape=original_spatial_shape,
@@ -637,6 +766,7 @@ def train_model(
     patience: int | None = None,
     checkpoint_dir: str | Path | None = None,
     show_progress: bool = True,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     eval_spec_norm: Mapping[str, Any] | None = None,
@@ -669,6 +799,7 @@ def train_model(
             epoch_index=epoch_index,
             total_epochs=epochs,
             show_progress=show_progress,
+            lead_time_loss_interval=lead_time_loss_interval,
             input_norm=input_norm,
             spec_norm=spec_norm,
             original_spatial_shape=original_spatial_shape,
@@ -683,6 +814,7 @@ def train_model(
             epoch_index=epoch_index,
             total_epochs=epochs,
             show_progress=show_progress,
+            lead_time_loss_interval=lead_time_loss_interval,
             input_norm=input_norm,
             spec_norm=eval_spec_norm,
             original_spatial_shape=original_spatial_shape,

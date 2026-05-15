@@ -19,6 +19,7 @@ CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
 SAVE_DIR="../saved_models_jax/case_c9"
 
 LEAD_TIME=3
+LEAD_TIME_LOSS_INTERVAL=1
 SAMPLE_INTERVAL=1
 BATCH_SIZE=8
 EPOCHS=200
@@ -52,6 +53,7 @@ print_help() {
     echo "  --config-file PATH         JAX gin config file"
     echo "  --save-dir PATH            Directory to save JAX checkpoints"
     echo "  --lead-time N              Lead time (default: 3)"
+    echo "  --lead-time-loss-interval N Supervise every N rollout steps (default: 1)"
     echo "  --sample-interval N        Hours between sample start times (default: 1)"
     echo "  --batch-size N             Batch size (default: 8)"
     echo "  --epochs N                 Epochs (default: 200)"
@@ -91,6 +93,8 @@ while [[ $# -gt 0 ]]; do
             SAVE_DIR="$2"; shift 2 ;;
         --lead-time)
             LEAD_TIME="$2"; shift 2 ;;
+        --lead-time-loss-interval)
+            LEAD_TIME_LOSS_INTERVAL="$2"; shift 2 ;;
         --sample-interval)
             SAMPLE_INTERVAL="$2"; shift 2 ;;
         --batch-size)
@@ -143,6 +147,7 @@ CMD+=" --start-date \"$START_DATE\""
 CMD+=" --end-date \"$END_DATE\""
 CMD+=" --config-file \"$CONFIG_FILE\""
 CMD+=" --lead-time $LEAD_TIME"
+CMD+=" --lead-time-loss-interval $LEAD_TIME_LOSS_INTERVAL"
 CMD+=" --sample-interval $SAMPLE_INTERVAL"
 CMD+=" --batch-size $BATCH_SIZE"
 CMD+=" --epochs $EPOCHS"
@@ -188,6 +193,7 @@ echo "End Date: $END_DATE"
 echo "Config File: $CONFIG_FILE"
 echo "Save Dir: $SAVE_DIR"
 echo "Lead Time: $LEAD_TIME"
+echo "Lead-Time Loss Interval: $LEAD_TIME_LOSS_INTERVAL"
 echo "Sample Interval: $SAMPLE_INTERVAL"
 echo "Batch Size: $BATCH_SIZE"
 echo "Epochs: $EPOCHS"

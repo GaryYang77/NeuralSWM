@@ -15,7 +15,16 @@ import xarray as xr
 from dataloader_source_jax import create_dataloaders, create_npy_dataloaders, create_train_val_dataloaders_from_source, maybe_prepare_cache
 from neuralwave_jax.architecture import DEFAULT_CONFIG_FILE, create_jax_model_from_gin
 from physics_jax.integrator import CHECKPOINT_NONE, CHECKPOINT_PER_PHASE, CHECKPOINT_PER_STEP
-from training.jax_training import create_optimizer, restore_checkpoint, save_checkpoint, set_global_seed, train_model
+from training.jax_training import (
+    create_optimizer,
+    restore_checkpoint,
+    save_checkpoint,
+    set_global_seed,
+    supervised_rollout_count,
+    supervised_rollout_steps,
+    train_model,
+    validate_lead_time_loss_interval,
+)
 from utils.jax_runtime import describe_jax_runtime
 from utils.logger import create_logger
 from visualization import create_training_summary_report
@@ -317,6 +326,15 @@ def _parse_args():
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to save JAX checkpoints and history")
     parser.add_argument("--lead-time", type=int, default=3, help="Lead time for rollout training")
     parser.add_argument(
+        "--lead-time-loss-interval",
+        type=int,
+        default=1,
+        help=(
+            "Supervise every N rollout steps while still advancing the full lead_time horizon. "
+            "The final rollout step is always included."
+        ),
+    )
+    parser.add_argument(
         "--sample-interval",
         type=int,
         default=1,
@@ -369,7 +387,9 @@ def _parse_args():
         default=2,
         help="Number of already-staged batches to prefetch on a background thread; set 0 to disable",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.lead_time_loss_interval = validate_lead_time_loss_interval(args.lead_time_loss_interval)
+    return args
 
 
 def _load_coordinates(args):
@@ -445,12 +465,20 @@ def _create_loaders(args):
 def main():
     args = _parse_args()
     set_global_seed(args.seed)
+    supervised_steps = supervised_rollout_steps(args.lead_time, args.lead_time_loss_interval)
 
     if args.save_dir is None:
         args.save_dir = os.path.join("./saved_models_jax", Path(args.config_file).stem)
     os.makedirs(args.save_dir, exist_ok=True)
 
     logger.info(f"Training configuration: {vars(args)}")
+    logger.info(
+        "Rollout supervision: lead_time=%s, lead_time_loss_interval=%s, supervised_steps=%s, effective_supervised_steps=%s",
+        args.lead_time,
+        args.lead_time_loss_interval,
+        supervised_steps,
+        supervised_rollout_count(args.lead_time, args.lead_time_loss_interval),
+    )
     train_loader, val_loader = _create_loaders(args)
     lon, lat, theta, freq = _load_coordinates(args)
     spec_norm = _load_spec_norm(
@@ -554,6 +582,7 @@ def main():
             epochs=args.epochs,
             patience=args.patience,
             checkpoint_dir=best_checkpoint_dir,
+            lead_time_loss_interval=args.lead_time_loss_interval,
             input_norm=input_norm,
             spec_norm=spec_norm,
             eval_spec_norm=None,
@@ -573,6 +602,7 @@ def main():
             epochs=args.epochs,
             patience=args.patience,
             checkpoint_dir=best_checkpoint_dir,
+            lead_time_loss_interval=args.lead_time_loss_interval,
             input_norm=input_norm,
             spec_norm=spec_norm,
             eval_spec_norm=None,

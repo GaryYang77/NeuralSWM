@@ -23,6 +23,7 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 MESH_SHAPE="${MESH_SHAPE:-2}"
 LEAD_TIME=3
+LEAD_TIME_LOSS_INTERVAL=1
 BATCH_SIZE=2
 EPOCHS=1
 LR=5e-4
@@ -39,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --save-dir) SAVE_DIR="$2"; shift 2 ;;
     --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
     --mesh-shape) MESH_SHAPE="$2"; shift 2 ;;
+    --lead-time-loss-interval) LEAD_TIME_LOSS_INTERVAL="$2"; shift 2 ;;
     --cache-root) CACHE_ROOT="$2"; shift 2 ;;
     --device-prefetch-buffer) DEVICE_PREFETCH_BUFFER="$2"; shift 2 ;;
     --no-source-cache) NO_SOURCE_CACHE=true; shift ;;
@@ -53,6 +55,7 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
 echo "Running distributed JAX demo training (mesh=$MESH_SHAPE)..."
 echo "Checkpoint level: $CHECKPOINT_LEVEL"
+echo "Lead-time loss interval: $LEAD_TIME_LOSS_INTERVAL"
 echo "Device prefetch buffer: $DEVICE_PREFETCH_BUFFER"
 echo "Source cache: $([[ "$NO_SOURCE_CACHE" == true ]] && echo disabled || echo enabled)"
 
@@ -67,6 +70,7 @@ CMD=(
   --config-file "$CONFIG_FILE"
   --save-dir "$SAVE_DIR"
   --lead-time "$LEAD_TIME"
+  --lead-time-loss-interval "$LEAD_TIME_LOSS_INTERVAL"
   --batch-size "$BATCH_SIZE"
   --epochs "$EPOCHS"
   --learning-rate "$LR"

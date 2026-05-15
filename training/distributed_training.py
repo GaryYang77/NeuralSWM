@@ -58,6 +58,7 @@ def distributed_train_epoch(
     epoch_index: int | None = None,
     total_epochs: int | None = None,
     show_progress: bool = True,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     spatial_plan: Any = None,
@@ -101,6 +102,7 @@ def distributed_train_epoch(
         for sharded in iterable:
             metrics = train_step(
                 model, optimizer, sharded,
+                lead_time_loss_interval=lead_time_loss_interval,
                 input_norm=input_norm, spec_norm=spec_norm,
                 original_spatial_shape=spatial_plan_original_shape(spatial_plan),
             )
@@ -144,6 +146,7 @@ def distributed_eval_epoch(
     epoch_index: int | None = None,
     total_epochs: int | None = None,
     show_progress: bool = True,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     spatial_plan: Any = None,
@@ -182,6 +185,7 @@ def distributed_eval_epoch(
         for sharded in iterable:
             metrics = eval_step(
                 model, sharded,
+                lead_time_loss_interval=lead_time_loss_interval,
                 input_norm=input_norm, spec_norm=spec_norm,
                 original_spatial_shape=spatial_plan_original_shape(spatial_plan),
             )
@@ -225,6 +229,7 @@ def distributed_train_model(
     patience: int | None = None,
     checkpoint_dir: str | None = None,
     show_progress: bool = True,
+    lead_time_loss_interval: int = 1,
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     eval_spec_norm: Mapping[str, Any] | None = None,
@@ -268,6 +273,7 @@ def distributed_train_model(
             epoch_index=epoch_index,
             total_epochs=epochs,
             show_progress=show_progress,
+            lead_time_loss_interval=lead_time_loss_interval,
             input_norm=input_norm,
             spec_norm=spec_norm,
             spatial_plan=spatial_plan,
@@ -282,6 +288,7 @@ def distributed_train_model(
             epoch_index=epoch_index,
             total_epochs=epochs,
             show_progress=show_progress,
+            lead_time_loss_interval=lead_time_loss_interval,
             input_norm=input_norm,
             spec_norm=eval_spec_norm,
             spatial_plan=spatial_plan,
