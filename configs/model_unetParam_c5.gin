@@ -25,9 +25,9 @@ neuralwave_jax.architecture.JaxNeuralWave.config = {
         'FACHFA': 1.0,
         'FACVX': 1.0,
         'FACVY': 1.0,
-        'FACTH': 1.0,
-        'FACK': 1.0,
-        'FDG': 1.0,
+        'FACTH': 0.0,
+        'FACK': 0.0,
+        'FDG': 0.0,
         'FULCR': False,
         'khf': 10.0,
         'm': 5.0,
@@ -48,7 +48,7 @@ physics_jax.physics.compute_group_velocity.method = "standard"
 
 main_unet/networks_jax.unet.JaxUNet.in_channels = 4
 main_unet/networks_jax.unet.JaxUNet.out_channels = 1
-main_unet/networks_jax.unet.JaxUNet.base_channels = 4
+main_unet/networks_jax.unet.JaxUNet.base_channels = 32
 main_unet/networks_jax.unet.JaxUNet.depth = 4
 
 ablation_features = {

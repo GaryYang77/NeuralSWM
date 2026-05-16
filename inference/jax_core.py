@@ -18,10 +18,92 @@ from neuralwave_jax.architecture import create_jax_model_from_gin
 from training.jax_bridge import stage_value
 from utils.distributed_padding import make_boundary_condition
 from training.jax_training import restore_model_checkpoint
+from weight_portability import (
+    UNET_PARAMETERIZATION_C5_MAPPING,
+    load_jax_npz,
+    load_torch_state_dict,
+    strip_torch_compile_prefix,
+    torch_state_dict_to_jax_tree,
+)
 
 
 def _as_jax_array(value: Any):
     return stage_value(value)
+
+
+def _merged_model_state(module):
+    state = nnx.state(module, nnx.Param, nnx.BatchStat)
+    if isinstance(state, tuple):
+        return nnx.merge_state(*state)
+    return state
+
+
+def _set_inference_mode(model) -> None:
+    parameterization = getattr(model, "parameterization", None)
+    if parameterization is not None and hasattr(parameterization, "use_running_average"):
+        parameterization.use_running_average = True
+
+
+def _extract_unet_parameterization_state_dict(state_dict: Mapping[str, Any]) -> dict[str, Any]:
+    normalized = strip_torch_compile_prefix(state_dict)
+    candidates = (
+        "parameterization.",
+        "",
+    )
+    for prefix in candidates:
+        unet_state = {
+            key[len(prefix) :]: value
+            for key, value in normalized.items()
+            if key.startswith(f"{prefix}unet.")
+        }
+        if unet_state:
+            return unet_state
+    raise ValueError("Torch checkpoint does not contain parameterization.unet / unet weights")
+
+
+def _install_parameterization_tree(model, jax_tree: Mapping[str, Any]):
+    state = _merged_model_state(model.parameterization)
+    nnx.replace_by_pure_dict(state, jtu.tree_map(jnp.asarray, jax_tree))
+    nnx.update(model.parameterization, state)
+    _set_inference_mode(model)
+    return model
+
+
+def _restore_torch_unet_checkpoint(model, checkpoint_path: str | Path):
+    try:
+        torch_state = load_torch_state_dict(checkpoint_path)
+    except ImportError as exc:
+        raise ImportError(
+            "Torch is required to read PyTorch .pt/.pth checkpoints because they are serialized "
+            "with torch.save (pickle + Torch storages). Convert this checkpoint once in an "
+            "environment with Torch, then run JAX-only inference from the exported .npz:\n"
+            f"  python scripts/convert_torch_unet_checkpoint_to_jax_npz.py --checkpoint {checkpoint_path} "
+            "--output /path/to/model_unetParam_c5_weights.npz"
+        ) from exc
+    unet_state = _extract_unet_parameterization_state_dict(torch_state)
+    jax_tree = torch_state_dict_to_jax_tree(unet_state, UNET_PARAMETERIZATION_C5_MAPPING)
+    return _install_parameterization_tree(model, jax_tree)
+
+
+def _restore_jax_npz_parameterization(model, checkpoint_path: str | Path):
+    jax_tree = load_jax_npz(checkpoint_path)
+    return _install_parameterization_tree(model, jax_tree)
+
+
+def _restore_inference_checkpoint(model, checkpoint_dir: str | Path | None):
+    if checkpoint_dir is None:
+        _set_inference_mode(model)
+        return model
+
+    checkpoint_path = Path(checkpoint_dir)
+    if checkpoint_path.is_file() and checkpoint_path.suffix.lower() in {".pt", ".pth"}:
+        return _restore_torch_unet_checkpoint(model, checkpoint_path)
+    if checkpoint_path.is_file() and checkpoint_path.suffix.lower() == ".npz":
+        return _restore_jax_npz_parameterization(model, checkpoint_path)
+
+    restore_model_checkpoint(model, checkpoint_path)
+    _set_inference_mode(model)
+    return model
 
 
 def _resolve_model_device(model):
@@ -571,7 +653,9 @@ def create_inference_model(
         freq=np.asarray(freq, dtype=np.float32),
     )
     if checkpoint_dir is not None:
-        restore_model_checkpoint(model, checkpoint_dir)
+        _restore_inference_checkpoint(model, checkpoint_dir)
+    else:
+        _set_inference_mode(model)
     return model
 
 

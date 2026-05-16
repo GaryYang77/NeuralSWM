@@ -76,11 +76,11 @@ _STANDARD_MODEL_CONFIGS = {
         "parameterization": "base",
     },
     "model_unetParam_c5": {
-        "metadata": {"dt_stot": 3600},
+        "metadata": {"dt_stot": 3600, "FACTH": 0.0, "FACK": 0.0, "FDG": 0.0},
         "parameterization": "unet",
     },
     "model_unetParam_c5_sampling": {
-        "metadata": {"dt_stot": 3600},
+        "metadata": {"dt_stot": 3600, "FACTH": 0.0, "FACK": 0.0, "FDG": 0.0},
         "parameterization": "sampling_unet",
     },
     "model_mlpParam_c5_sdnEmb2_NNTend": {
@@ -165,13 +165,13 @@ def _build_parameterization(config_name: str, rng_seed: int):
     if parameterization_kind == "unet":
         return UNetParameterization(
             **common_kwargs,
-            unet=UNet(in_channels=4, out_channels=1, base_channels=4, depth=4, rngs=rngs),
+            unet=UNet(in_channels=4, out_channels=1, base_channels=32, depth=4, rngs=rngs),
         )
 
     if parameterization_kind == "sampling_unet":
         return SamplingUNetParameterization(
             **common_kwargs,
-            unet=UNet(in_channels=4, out_channels=1, base_channels=4, depth=4, rngs=rngs),
+            unet=UNet(in_channels=4, out_channels=1, base_channels=32, depth=4, rngs=rngs),
             sample_ratio=1,
             min_samples=1,
             num_intra_batch_block=25,

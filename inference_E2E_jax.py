@@ -290,7 +290,7 @@ def _parse_args():
     parser = argparse.ArgumentParser(description="NeuralWave JAX E2E inference")
     # ---- model / data ----
     parser.add_argument("--config-file", type=str, default=str(DEFAULT_CONFIG_FILE), help="Path to JAX gin config file")
-    parser.add_argument("--checkpoint-dir", type=str, required=True)
+    parser.add_argument("--checkpoint-dir", type=str, required=True, help="JAX checkpoint directory or Torch .pt/.pth checkpoint file")
     parser.add_argument("--spectrum-dir", type=str, required=True)
     parser.add_argument("--wave-nc", type=str, required=True)
     parser.add_argument("--wind-nc", type=str, required=True)
