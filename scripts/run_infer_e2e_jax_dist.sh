@@ -29,6 +29,9 @@ SAVE_IWP_LABEL=true
 OUTPUT_PARAMS=""
 SAVE_AS="npz"
 INPUT_NORM_PATH=""
+PRE_CACHE_PATH=""
+BUILD_PRE_CACHE=false
+FORCE_REBUILD_PRE_CACHE=false
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
 # Distributed-specific defaults
@@ -59,6 +62,9 @@ while [[ $# -gt 0 ]]; do
     --output-params)        OUTPUT_PARAMS="$2"; shift 2 ;;
     --save-as)              SAVE_AS="$2"; shift 2 ;;
     --input-norm-path)      INPUT_NORM_PATH="$2"; shift 2 ;;
+    --pre-cache-path|--pre-cache) PRE_CACHE_PATH="$2"; shift 2 ;;
+    --build-pre-cache)      BUILD_PRE_CACHE=true; shift ;;
+    --force-rebuild-pre-cache) FORCE_REBUILD_PRE_CACHE=true; shift ;;
     --mesh-shape)           MESH_SHAPE="$2"; shift 2 ;;
     --mesh-axes)            MESH_AXES="$2"; shift 2 ;;
     --python-bin)           PYTHON_BIN="$2"; shift 2 ;;
@@ -87,6 +93,9 @@ while [[ $# -gt 0 ]]; do
       echo "  --output-params PARAMS       e.g. 'swh,mwd,mwp,stokes'"
       echo "  --save-as FORMAT             'nc' or 'npz'"
       echo "  --input-norm-path PATH       Input normalization stats JSON"
+      echo "  --pre-cache-path PATH        E2E hourly NPZ pre-cache path (alias: --pre-cache)"
+      echo "  --build-pre-cache            Build the requested E2E pre-cache before inference"
+      echo "  --force-rebuild-pre-cache    Overwrite an existing E2E pre-cache when building"
       echo "  --mesh-shape SHAPE           Device mesh shape (default: 4)"
       echo "  --mesh-axes NAMES            Comma-separated axis names"
       echo ""
@@ -127,6 +136,9 @@ if [[ -n "$CHECKPOINT_INI_STATE" ]]; then CMD="$CMD --checkpoint-ini-state \"$CH
 if [[ "$SAVE_IWP_LABEL" == true ]]; then CMD="$CMD --save-iwp-label"; fi
 if [[ -n "$OUTPUT_PARAMS" ]]; then CMD="$CMD --output-params \"$OUTPUT_PARAMS\""; fi
 if [[ -n "$INPUT_NORM_PATH" ]]; then CMD="$CMD --input-norm-path \"$INPUT_NORM_PATH\""; fi
+if [[ -n "$PRE_CACHE_PATH" ]]; then CMD="$CMD --pre-cache-path \"$PRE_CACHE_PATH\""; fi
+if [[ "$BUILD_PRE_CACHE" == true ]]; then CMD="$CMD --build-pre-cache"; fi
+if [[ "$FORCE_REBUILD_PRE_CACHE" == true ]]; then CMD="$CMD --force-rebuild-pre-cache"; fi
 if [[ -n "$MESH_AXES" ]]; then CMD="$CMD --mesh-axes \"$MESH_AXES\""; fi
 
 # Threading pipeline
@@ -147,6 +159,8 @@ echo "Mesh Shape:           $MESH_SHAPE"
 echo "Mesh Axes:            ${MESH_AXES:-<auto>}"
 echo "IWP Save Interval:    $IWP_SAVE_INTERVAL"
 echo "Save As:              $SAVE_AS"
+echo "Pre-cache Path:       ${PRE_CACHE_PATH:-<none>}"
+echo "Build Pre-cache:      $BUILD_PRE_CACHE"
 echo "Python Bin:           $PYTHON_BIN"
 echo "------------------------------------------"
 echo "Num Workers:          $NUM_WORKERS"

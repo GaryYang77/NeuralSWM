@@ -24,7 +24,14 @@ import pandas as pd
 import xarray as xr
 from tqdm import tqdm
 
-from dataset_source_jax import NETCDF_IO_LOCK, StepWiseDataProvider
+from dataset_source_jax import (
+    NETCDF_IO_LOCK,
+    CachedStepWiseDataProvider,
+    E2EPrecacheBuilder,
+    StepWiseDataProvider,
+    find_e2e_pre_cache_dir,
+    resolve_e2e_pre_cache_dir,
+)
 from inference import (
     align_to_model_device,
     compute_stokes_drift_vector_jax,
@@ -305,6 +312,19 @@ def _parse_args():
     parser.add_argument("--save-as", choices=["nc", "npz"], default="npz")
     parser.add_argument("--input-norm-path", type=str, default=None)
     parser.add_argument("--output-params", type=str, default="swh,mwd,mwp")
+    # ---- E2E pre-cache ----
+    parser.add_argument(
+        "--pre-cache-path",
+        type=str,
+        default=None,
+        help=(
+            "E2E hourly NPZ pre-cache path. For inference, a directory with manifest.json "
+            "is used exactly; otherwise the path is treated as a cache root for auto-discovery. "
+            "With --build-pre-cache, this is the exact output cache directory."
+        ),
+    )
+    parser.add_argument("--build-pre-cache", action="store_true", help="Build the requested E2E pre-cache before inference")
+    parser.add_argument("--force-rebuild-pre-cache", action="store_true", help="Overwrite an existing E2E pre-cache when building")
     # ---- distributed ----
     parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed E2E inference (e.g. '4' or '2,2')")
     parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
@@ -318,6 +338,62 @@ def _parse_args():
     return parser.parse_args()
 
 
+def _resolve_requested_pre_cache_dir(args) -> str | None:
+    if args.pre_cache_path:
+        pre_cache_path = os.path.abspath(args.pre_cache_path)
+        if args.build_pre_cache or os.path.exists(os.path.join(pre_cache_path, "manifest.json")):
+            return pre_cache_path
+        return find_e2e_pre_cache_dir(
+            spectrum_dir=args.spectrum_dir,
+            wave_nc=args.wave_nc,
+            wind_nc=args.wind_nc,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            pre_cache_root=pre_cache_path,
+            rescale_forcings=False,
+            norm_stats_path=None,
+            require_start_coverage=not bool(args.checkpoint_ini_state),
+        )
+    if args.build_pre_cache:
+        return resolve_e2e_pre_cache_dir(
+            spectrum_dir=args.spectrum_dir,
+            wave_nc=args.wave_nc,
+            wind_nc=args.wind_nc,
+            start_date=args.start_date,
+            end_date=args.end_date,
+        )
+    return None
+
+
+def _maybe_build_pre_cache(args) -> str | None:
+    cache_dir = _resolve_requested_pre_cache_dir(args)
+    if not args.build_pre_cache:
+        return cache_dir
+
+    if args.pre_cache_path:
+        pre_cache_path = os.path.abspath(args.pre_cache_path)
+        pre_cache_root = os.path.dirname(pre_cache_path)
+        pre_cache_name = os.path.basename(pre_cache_path)
+    else:
+        pre_cache_root = None
+        pre_cache_name = None
+    builder = E2EPrecacheBuilder(
+        spectrum_dir=args.spectrum_dir,
+        wave_nc=args.wave_nc,
+        wind_nc=args.wind_nc,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        pre_cache_root=pre_cache_root,
+        pre_cache_name=pre_cache_name,
+        force=args.force_rebuild_pre_cache,
+        rescale_forcings=False,
+        norm_stats_path=None,
+    )
+    built_dir = builder.build()
+    logger.info("Built E2E pre-cache at %s", built_dir)
+    return built_dir
+
+
 # ---------------------------------------------------------------------------
 #  Main
 # ---------------------------------------------------------------------------
@@ -326,13 +402,25 @@ def main():
     args = _parse_args()
     _setup_directories(args.results_dir)
 
-    provider = StepWiseDataProvider(
-        spectrum_root_dir=args.spectrum_dir,
-        wave_nc_path=args.wave_nc,
-        wind_nc_path=args.wind_nc,
-        rescale_forcings=False,
-        norm_stats_path=None,
-    )
+    pre_cache_dir = _maybe_build_pre_cache(args)
+    if pre_cache_dir is not None:
+        provider = CachedStepWiseDataProvider(
+            pre_cache_dir,
+            spectrum_root_dir=args.spectrum_dir,
+            wave_nc_path=args.wave_nc,
+            wind_nc_path=args.wind_nc,
+            rescale_forcings=False,
+            norm_stats_path=None,
+        )
+        logger.info("Using E2E pre-cache: %s", pre_cache_dir)
+    else:
+        provider = StepWiseDataProvider(
+            spectrum_root_dir=args.spectrum_dir,
+            wave_nc_path=args.wave_nc,
+            wind_nc_path=args.wind_nc,
+            rescale_forcings=False,
+            norm_stats_path=None,
+        )
     prefetcher: StepDataPrefetcher | None = None
     postprocessor: AsyncPostProcessor | None = None
     pbar = None
@@ -432,6 +520,13 @@ def main():
         input_norm = place_step_data(input_norm, model, sharding=None)  # always replicated
 
         target_times = pd.date_range(start=effective_start, end=args.end_date, freq="h")[1:]
+        provider_validate_range = getattr(provider, "validate_time_range", None)
+        if callable(provider_validate_range):
+            if len(target_times) > 0:
+                coverage_start = target_times[0] if args.checkpoint_ini_state else effective_start
+                provider_validate_range(coverage_start, pd.Timestamp(args.end_date))
+            elif not args.checkpoint_ini_state:
+                provider_validate_range(effective_start, pd.Timestamp(args.end_date))
         checkpoint_times = set()
         if args.checkpoint_time:
             checkpoint_times = {pd.Timestamp(item.strip()) for item in args.checkpoint_time.split(",") if item.strip()}
