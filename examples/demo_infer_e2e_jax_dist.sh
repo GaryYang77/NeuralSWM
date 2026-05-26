@@ -23,6 +23,8 @@ MESH_SHAPE="${MESH_SHAPE:-2}"
 IWP_SAVE_INTERVAL=3
 SAVE_AS="npz"
 NUM_WORKERS=1
+PREFETCH_WORKERS=1
+PREFETCH_QUEUE_SIZE=2
 NO_PREFETCH=false
 NO_ASYNC=false
 USE_PRE_CACHE=true
@@ -38,6 +40,8 @@ while [[ $# -gt 0 ]]; do
     --end-date) END_DATE="$2"; shift 2 ;;
     --mesh-shape) MESH_SHAPE="$2"; shift 2 ;;
     --num-workers) NUM_WORKERS="$2"; shift 2 ;;
+    --prefetch-workers) PREFETCH_WORKERS="$2"; shift 2 ;;
+    --prefetch-queue-size) PREFETCH_QUEUE_SIZE="$2"; shift 2 ;;
     --pre-cache-path|--pre-cache) PRE_CACHE_PATH="$2"; shift 2 ;;
     --no-pre-cache) USE_PRE_CACHE=false; shift ;;
     --build-pre-cache) BUILD_PRE_CACHE=true; shift ;;
@@ -90,6 +94,8 @@ fi
   --output-params "swh,mwd,mwp" \
   --mesh-shape "$MESH_SHAPE" \
   --num-workers "$NUM_WORKERS" \
+  --prefetch-workers "$PREFETCH_WORKERS" \
+  --prefetch-queue-size "$PREFETCH_QUEUE_SIZE" \
   "${CACHE_ARGS[@]}" \
   "${PIPELINE_ARGS[@]}"
 

@@ -44,6 +44,10 @@ class StepDataPrefetcher:
         (e.g. distributed spatial cropping / padding).
     maxsize : int
         Internal queue capacity (default 2).
+    max_workers : int
+        Number of background load workers. Values greater than 1 preserve
+        target_times order while allowing multiple independent files to be
+        loaded ahead of the main inference loop.
     """
 
     _SENTINEL = object()
@@ -54,6 +58,7 @@ class StepDataPrefetcher:
         target_times: Sequence,
         spatial_transform_fn: Callable | None = None,
         maxsize: int = 2,
+        max_workers: int = 1,
     ):
         self._provider = provider
         self._target_times = target_times
@@ -62,6 +67,7 @@ class StepDataPrefetcher:
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
         self._stop = threading.Event()
+        self._max_workers = max(1, int(max_workers))
 
     # -- public API --
 
@@ -99,6 +105,10 @@ class StepDataPrefetcher:
 
     def _run(self) -> None:
         try:
+            if self._max_workers > 1:
+                self._run_parallel()
+                return
+
             for ts in self._target_times:
                 if self._stop.is_set():
                     break
@@ -114,6 +124,41 @@ class StepDataPrefetcher:
                 self._queue.put(self._SENTINEL, timeout=5)
             except queue.Full:
                 pass
+
+    def _load_one(self, ts) -> dict:
+        step_data = self._provider.load_step_data(ts)
+        if self._transform is not None:
+            step_data = self._transform(step_data)
+        return step_data
+
+    def _run_parallel(self) -> None:
+        target_count = len(self._target_times)
+        if target_count == 0:
+            return
+
+        next_submit = 0
+        next_emit = 0
+        in_flight: dict[int, Future] = {}
+        buffer: dict[int, dict] = {}
+        max_in_flight = max(self._max_workers, self._queue.maxsize or self._max_workers)
+
+        with ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="PrefetchLoad") as pool:
+            while next_emit < target_count and not self._stop.is_set():
+                while (
+                    next_submit < target_count
+                    and len(in_flight) < max_in_flight
+                    and not self._stop.is_set()
+                ):
+                    in_flight[next_submit] = pool.submit(self._load_one, self._target_times[next_submit])
+                    next_submit += 1
+
+                if next_emit not in buffer:
+                    future = in_flight.pop(next_emit)
+                    buffer[next_emit] = future.result()
+
+                while next_emit in buffer and not self._stop.is_set():
+                    self._queue.put(buffer.pop(next_emit))
+                    next_emit += 1
 
 
 # ---------------------------------------------------------------------------

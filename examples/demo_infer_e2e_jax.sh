@@ -24,6 +24,8 @@ USE_PRE_CACHE=true
 PRE_CACHE_PATH=""
 BUILD_PRE_CACHE=false
 FORCE_REBUILD_PRE_CACHE=false
+PREFETCH_WORKERS=1
+PREFETCH_QUEUE_SIZE=2
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -35,6 +37,8 @@ while [[ $# -gt 0 ]]; do
     --no-pre-cache) USE_PRE_CACHE=false; shift ;;
     --build-pre-cache) BUILD_PRE_CACHE=true; shift ;;
     --force-rebuild-pre-cache) FORCE_REBUILD_PRE_CACHE=true; shift ;;
+    --prefetch-workers) PREFETCH_WORKERS="$2"; shift 2 ;;
+    --prefetch-queue-size) PREFETCH_QUEUE_SIZE="$2"; shift 2 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -72,6 +76,8 @@ fi
   --iwp-save-interval "$IWP_SAVE_INTERVAL" \
   --save-as "$SAVE_AS" \
   --output-params "swh,mwd,mwp" \
+  --prefetch-workers "$PREFETCH_WORKERS" \
+  --prefetch-queue-size "$PREFETCH_QUEUE_SIZE" \
   "${CACHE_ARGS[@]}"
 
 echo "Done. Results at: $RESULTS_DIR"

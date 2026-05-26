@@ -332,6 +332,8 @@ def _parse_args():
     # ---- threading pipeline ----
     parser.add_argument("--num-workers", type=int, default=4, help="Post-processing thread pool workers (0 disables async)")
     parser.add_argument("--max-outstanding", type=int, default=8, help="Max queued post-processing tasks (back-pressure, async only)")
+    parser.add_argument("--prefetch-workers", type=int, default=1, help="Background data-loading workers for prefetch")
+    parser.add_argument("--prefetch-queue-size", type=int, default=2, help="Max prefetched steps buffered before inference")
     parser.add_argument("--no-prefetch", action="store_true", help="Disable data prefetch thread")
     parser.add_argument("--no-async", action="store_true", help="Disable async post-processing (serial fallback)")
     parser.add_argument("--eval", dest="eval_mode", action="store_true", help="Enable runtime timing / congestion monitor")
@@ -546,9 +548,15 @@ def main():
             prefetcher = StepDataPrefetcher(
                 provider, target_times,
                 spatial_transform_fn=spatial_transform_fn,
+                maxsize=max(1, args.prefetch_queue_size),
+                max_workers=max(1, args.prefetch_workers),
             )
             prefetcher.start()
-            logger.info("Prefetch thread started (queue maxsize=2)")
+            logger.info(
+                "Prefetch thread started (workers=%d, queue maxsize=%d)",
+                max(1, args.prefetch_workers),
+                max(1, args.prefetch_queue_size),
+            )
 
         if enable_async:
             postprocessor = AsyncPostProcessor(

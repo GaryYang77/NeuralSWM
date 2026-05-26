@@ -41,6 +41,8 @@ MESH_AXES=""
 # Threading pipeline
 NUM_WORKERS=4               # post-processing thread pool workers (not source-loader workers)
 MAX_OUTSTANDING=8           # max queued post-processing tasks (backpressure)
+PREFETCH_WORKERS=1          # background data-loading workers
+PREFETCH_QUEUE_SIZE=2       # max prefetched steps buffered before inference
 NO_PREFETCH=false           # disable data prefetch thread
 NO_ASYNC=false              # disable async post-processing
 EVAL=false                  # enable runtime timing/congestion monitor
@@ -70,6 +72,8 @@ while [[ $# -gt 0 ]]; do
     --python-bin)           PYTHON_BIN="$2"; shift 2 ;;
     --num-workers)          NUM_WORKERS="$2"; shift 2 ;;
     --max-outstanding)      MAX_OUTSTANDING="$2"; shift 2 ;;
+    --prefetch-workers)     PREFETCH_WORKERS="$2"; shift 2 ;;
+    --prefetch-queue-size)  PREFETCH_QUEUE_SIZE="$2"; shift 2 ;;
     --no-prefetch)          NO_PREFETCH=true; shift ;;
     --no-async)             NO_ASYNC=true; shift ;;
     --eval)                 EVAL=true; shift ;;
@@ -102,6 +106,8 @@ while [[ $# -gt 0 ]]; do
       echo "Threading pipeline options:"
       echo "  --num-workers N              Post-processing thread pool workers; 0 disables async (default: 4)"
       echo "  --max-outstanding N          Max queued post-processing tasks (default: 8)"
+      echo "  --prefetch-workers N         Background data-loading workers (default: 1)"
+      echo "  --prefetch-queue-size N      Max prefetched steps buffered before inference (default: 2)"
       echo "  --no-prefetch                Disable data prefetch thread"
       echo "  --no-async                   Disable async post-processing (serial fallback)"
       echo "  --eval                       Enable runtime timing/congestion monitor"
@@ -144,6 +150,8 @@ if [[ -n "$MESH_AXES" ]]; then CMD="$CMD --mesh-axes \"$MESH_AXES\""; fi
 # Threading pipeline
 CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --max-outstanding $MAX_OUTSTANDING"
+CMD="$CMD --prefetch-workers $PREFETCH_WORKERS"
+CMD="$CMD --prefetch-queue-size $PREFETCH_QUEUE_SIZE"
 if [[ "$NO_PREFETCH" == true ]]; then CMD="$CMD --no-prefetch"; fi
 if [[ "$NO_ASYNC" == true ]]; then CMD="$CMD --no-async"; fi
 if [[ "$EVAL" == true ]]; then CMD="$CMD --eval"; fi
@@ -165,6 +173,8 @@ echo "Python Bin:           $PYTHON_BIN"
 echo "------------------------------------------"
 echo "Num Workers:          $NUM_WORKERS"
 echo "Max Outstanding:      $MAX_OUTSTANDING"
+echo "Prefetch Workers:     $PREFETCH_WORKERS"
+echo "Prefetch Queue Size:  $PREFETCH_QUEUE_SIZE"
 echo "No Prefetch:          $NO_PREFETCH"
 echo "No Async:             $NO_ASYNC"
 echo "Eval Monitor:         $EVAL"
