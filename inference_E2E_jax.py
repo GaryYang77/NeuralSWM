@@ -35,7 +35,7 @@ from dataset_source_jax import (
 from inference import (
     align_to_model_device,
     compute_stokes_drift_vector_jax,
-    compute_wave_parameters_jax,
+    compute_wave_parameters_pair_and_nan_jax,
     create_inference_model,
     device_to_host,
     infer_single_step_compiled,
@@ -164,11 +164,53 @@ def _load_checkpoint_spectrum(path: str) -> tuple[jnp.ndarray, pd.Timestamp]:
     return jnp.asarray(spec[None, ...]), timestamp
 
 
+def _as_metadata_array(value, dtype=np.float32) -> np.ndarray:
+    return np.asarray(value, dtype=dtype)
+
+
+def _iwp_npz_metadata(timestamp: pd.Timestamp, ds_info: dict[str, np.ndarray], params_to_save: list[str], prefix: str) -> dict:
+    lon = np.asarray(ds_info["lon"], dtype=np.float32)
+    lat = np.asarray(ds_info["lat"], dtype=np.float32)
+    freq = np.asarray(ds_info["freq"], dtype=np.float32)
+    direction = np.asarray(ds_info["theta"], dtype=np.float32)
+    return {
+        "timestamp": str(timestamp),
+        "kind": prefix,
+        "dims": ["lon", "lat"],
+        "params": list(params_to_save),
+        "coords": {
+            "lon": {"size": int(lon.size), "min": float(np.nanmin(lon)), "max": float(np.nanmax(lon))},
+            "lat": {"size": int(lat.size), "min": float(np.nanmin(lat)), "max": float(np.nanmax(lat))},
+            "frequency": {"size": int(freq.size), "min": float(np.nanmin(freq)), "max": float(np.nanmax(freq))},
+            "direction": {"size": int(direction.size), "min": float(np.nanmin(direction)), "max": float(np.nanmax(direction))},
+        },
+        "units": {
+            "lon": "degrees_east",
+            "lat": "degrees_north",
+            "frequency": "Hz",
+            "direction": "degrees",
+        },
+    }
+
+
 def _save_iwp(dataset_dict: dict[str, np.ndarray], mask: np.ndarray, timestamp: pd.Timestamp, ds_info: dict[str, np.ndarray], results_dir: str, prefix: str, output_params: set[str] | None, save_as: str) -> Path:
     params_to_save = sorted(dataset_dict.keys()) if output_params is None else [item for item in sorted(output_params) if item in dataset_dict]
     if save_as == "npz":
         output_path = Path(results_dir) / "integral_parameters" / prefix / f"IWP_{timestamp.strftime('%Y%m%d_%H')}.npz"
-        np.savez(output_path, **{key: dataset_dict[key] for key in params_to_save}, mask=mask)
+        metadata = _iwp_npz_metadata(timestamp, ds_info, params_to_save, prefix)
+        np.savez(
+            output_path,
+            **{key: dataset_dict[key] for key in params_to_save},
+            mask=mask,
+            lon=_as_metadata_array(ds_info["lon"]),
+            lat=_as_metadata_array(ds_info["lat"]),
+            freq=_as_metadata_array(ds_info["freq"]),
+            frequency=_as_metadata_array(ds_info["freq"]),
+            direction=_as_metadata_array(ds_info["theta"]),
+            theta=_as_metadata_array(ds_info["theta"]),
+            timestamp=np.asarray(str(timestamp)),
+            metadata_json=np.asarray(json.dumps(metadata, sort_keys=True)),
+        )
         return output_path
 
     dataset = xr.Dataset(
@@ -623,14 +665,23 @@ def main():
             if do_time:
                 eval_monitor.end_stage("model infer")
 
-            # Wave parameters on device (cheap follow-up to inference JIT)
-            pred_params = compute_wave_parameters_jax(spec_next, ds_info["freq"], ds_info["theta"], theta_in_degrees=True)
-            label_params = compute_wave_parameters_jax(target_step, ds_info["freq"], ds_info["theta"], theta_in_degrees=True)
+            # Wave parameters on device. Keep prediction, label, and NaN scan in one XLA graph
+            # so the per-step path pays one dispatch and gives XLA room to fuse reductions.
+            pred_params, label_params, has_nan_device = compute_wave_parameters_pair_and_nan_jax(
+                spec_next,
+                target_step,
+                ds_info["freq"],
+                ds_info["theta"],
+                theta_in_degrees=True,
+            )
+
+            if do_time:
+                eval_monitor.end_stage("param compute")
 
             # --- C. Device → Host transfer (synchronisation point) ---
             pred_params_host = device_to_host(pred_params, transfer_stats)
             label_params_host = device_to_host(label_params, transfer_stats)
-            has_nan = bool(device_to_host(jnp.any(jnp.isnan(spec_next)), transfer_stats))
+            has_nan = bool(device_to_host(has_nan_device, transfer_stats))
 
             # spec_next host copy: only if checkpoint or Stokes needed
             save_checkpoint = current_time in checkpoint_times
@@ -675,21 +726,22 @@ def main():
                 if eval_monitor is not None:
                     avgs = eval_monitor.get_averages()
                     snapshot = postprocessor.get_snapshot()
-                    postfix.update(
-                        pre_s=f"{avgs.get('pre', 0):.2f}",
-                        h2d_s=f"{avgs.get('h2d', 0):.2f}",
-                        model_infer_s=f"{avgs.get('model infer', 0):.2f}",
-                        d2h_s=f"{avgs.get('d2h', 0):.2f}",
-                        post_s=f"{avgs.get('post', 0):.2f}",
-                        q=f"{snapshot['outstanding']}/{snapshot['max_outstanding']}",
-                        run=f"{snapshot['running']}/{args.num_workers}",
-                    )
-                    if step_idx > 0 and step_idx % 50 == 0:
+                    # postfix.update(
+                    #     pre_s=f"{avgs.get('pre', 0):.2f}",
+                    #     h2d_s=f"{avgs.get('h2d', 0):.2f}",
+                    #     model_infer_s=f"{avgs.get('model infer', 0):.2f}",
+                    #     param_compute_s=f"{avgs.get('param compute', 0):.2f}",
+                    #     d2h_s=f"{avgs.get('d2h', 0):.2f}",
+                    #     post_s=f"{avgs.get('post', 0):.2f}",
+                    #     q=f"{snapshot['outstanding']}/{snapshot['max_outstanding']}",
+                    #     run=f"{snapshot['running']}/{args.num_workers}",
+                    # )
+                    if step_idx > 0 and step_idx % 500 == 0:
                         logger.info(
-                            "[EVAL] step=%d/%d avg(s): pre=%.3f h2d=%.3f model infer=%.3f d2h=%.3f post=%.3f | "
+                            "[EVAL] step=%d/%d avg(s): pre=%.3f h2d=%.3f model infer=%.3f param compute=%.3f d2h=%.3f post=%.3f | "
                             "postproc outstanding=%d/%d running=%d/%d",
                             step_idx, total_steps,
-                            avgs.get("pre", 0), avgs.get("h2d", 0), avgs.get("model infer", 0), avgs.get("d2h", 0), avgs.get("post", 0),
+                            avgs.get("pre", 0), avgs.get("h2d", 0), avgs.get("model infer", 0), avgs.get("param compute", 0), avgs.get("d2h", 0), avgs.get("post", 0),
                             snapshot["outstanding"], snapshot["max_outstanding"],
                             snapshot["running"], args.num_workers,
                         )
@@ -718,6 +770,7 @@ def main():
         if eval_monitor is not None:
             avgs = eval_monitor.get_averages()
             logger.info("[EVAL] Final stage mean per-step time (s):")
+            logger.info("  %-12s: %.3f", "total", sum(avgs.values()))
             for stage, avg in avgs.items():
                 logger.info("  %-12s: %.4f", stage, avg)
 

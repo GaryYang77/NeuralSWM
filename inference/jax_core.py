@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -294,7 +295,21 @@ def compute_wave_parameters_jax(
     spectra = _as_jax_array(spectra)
     freq = _array_on_reference_device(freq, spectra).astype(jnp.float32)
     theta = _array_on_reference_device(theta, spectra).astype(jnp.float32)
+    return _compute_wave_parameters_from_device_arrays(
+        spectra,
+        freq,
+        theta,
+        theta_in_degrees=theta_in_degrees,
+    )
 
+
+def _compute_wave_parameters_from_device_arrays(
+    spectra: jax.Array,
+    freq: jax.Array,
+    theta: jax.Array,
+    *,
+    theta_in_degrees: bool = True,
+) -> dict[str, jax.Array]:
     if theta_in_degrees:
         theta_rad = theta * jnp.pi / 180.0
         dtheta = jnp.abs(theta[1] - theta[0]) * jnp.pi / 180.0
@@ -319,6 +334,53 @@ def compute_wave_parameters_jax(
     m_neg1 = jnp.sum(weighted * (freq_b ** -1), axis=(-2, -1))
     mwp = m_neg1 / (m0 + 1e-16)
     return {"swh": swh, "mwd": mwd, "mwp": mwp}
+
+
+@partial(jax.jit, static_argnames=("theta_in_degrees",))
+def _compute_wave_parameters_pair_and_nan_compiled(
+    pred_spectra: jax.Array,
+    label_spectra: jax.Array,
+    freq: jax.Array,
+    theta: jax.Array,
+    *,
+    theta_in_degrees: bool = True,
+) -> tuple[dict[str, jax.Array], dict[str, jax.Array], jax.Array]:
+    pred_params = _compute_wave_parameters_from_device_arrays(
+        pred_spectra,
+        freq,
+        theta,
+        theta_in_degrees=theta_in_degrees,
+    )
+    label_params = _compute_wave_parameters_from_device_arrays(
+        label_spectra,
+        freq,
+        theta,
+        theta_in_degrees=theta_in_degrees,
+    )
+    has_nan = jnp.any(jnp.isnan(pred_spectra))
+    return pred_params, label_params, has_nan
+
+
+def compute_wave_parameters_pair_and_nan_jax(
+    pred_spectra: Any,
+    label_spectra: Any,
+    freq: Any,
+    theta: Any,
+    *,
+    theta_in_degrees: bool = True,
+) -> tuple[dict[str, jax.Array], dict[str, jax.Array], jax.Array]:
+    """Compute prediction/label wave parameters and NaN status in one JIT graph."""
+    pred_spectra = _as_jax_array(pred_spectra)
+    label_spectra = _as_jax_array(label_spectra)
+    freq = _array_on_reference_device(freq, pred_spectra).astype(jnp.float32)
+    theta = _array_on_reference_device(theta, pred_spectra).astype(jnp.float32)
+    return _compute_wave_parameters_pair_and_nan_compiled(
+        pred_spectra,
+        label_spectra,
+        freq,
+        theta,
+        theta_in_degrees=theta_in_degrees,
+    )
 
 
 def _wavenumber_from_omega_jax(omega: Any, depth: Any, *, g: float = 9.81, iters: int = 20) -> jax.Array:
@@ -684,6 +746,7 @@ def place_step_data(data: Any, model: Any, *, sharding: Any = None) -> Any:
 __all__ = [
     "align_to_model_device",
     "compute_stokes_drift_vector_jax",
+    "compute_wave_parameters_pair_and_nan_jax",
     "compute_wave_parameters_jax",
     "create_inference_model",
     "device_to_host",
