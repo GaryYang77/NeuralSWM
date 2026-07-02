@@ -20,6 +20,7 @@ TendencyFn = Callable[..., jax.Array]
 BoundaryFn = Callable[[jax.Array], jax.Array]
 ApplyBoundaryFn = Callable[[jax.Array, jax.Array, jax.Array], jax.Array]
 StotAdvanceFn = Callable[..., jax.Array]
+GSEAlleviationFn = Callable[..., jax.Array]
 
 CHECKPOINT_NONE = "none"
 """No rematerialization — fastest forward, highest memory."""
@@ -380,6 +381,27 @@ def _phase_source_integration(
     return jax.lax.cond(should_integrate_stot, _integrate, lambda s: s, spectra)
 
 
+def _phase_gse_averaging(
+    spectra: jax.Array,
+    should_integrate_gse: jax.Array,
+    dt_gse: float,
+    physics_metadata: dict,
+    mask: jax.Array,
+    boundary_condition: jax.Array,
+    gse_alleviation: GSEAlleviationFn,
+    boundary_update_func: BoundaryFn,
+    apply_boundary_func: ApplyBoundaryFn,
+) -> jax.Array:
+    """Conditionally apply conservative GSE spatial averaging."""
+
+    def _integrate(s: jax.Array) -> jax.Array:
+        s = gse_alleviation(s, metadata=physics_metadata, mask=mask, dt=dt_gse)
+        s = boundary_update_func(jnp.clip(s, min=0.0))
+        return apply_boundary_func(s, boundary_condition, mask)
+
+    return jax.lax.cond(should_integrate_gse, _integrate, lambda s: s, spectra)
+
+
 # ---------------------------------------------------------------------------
 # Integration schedule
 # ---------------------------------------------------------------------------
@@ -394,6 +416,7 @@ def _prepare_integration_schedule(
     dt_stot: int,
     dtype,
     yfirst_initial: bool,
+    dt_gse: int = 0,
 ) -> dict:
     """Compute the sub-step schedule and per-component execution masks.
 
@@ -405,7 +428,7 @@ def _prepare_integration_schedule(
     ----------
     dt_global : int
         Global integration time step [s].
-    dt_x, dt_y, dt_th, dt_k, dt_stot : int
+    dt_x, dt_y, dt_th, dt_k, dt_stot, dt_gse : int
         Component time steps [s]; 0 means the component is disabled.
     dtype
         Floating-point dtype for mask computation.
@@ -418,7 +441,7 @@ def _prepare_integration_schedule(
         Keys: ``num_steps``, ``should_integrate_*`` boolean masks of shape
         ``(num_steps,)``, and ``yfirst_per_step`` boolean array.
     """
-    active_dts = [int(dt) for dt in [dt_x, dt_y, dt_th, dt_k, dt_stot] if dt > 0]
+    active_dts = [int(dt) for dt in [dt_x, dt_y, dt_th, dt_k, dt_stot, dt_gse] if dt > 0]
     if not active_dts:
         return {"num_steps": 0}
 
@@ -432,6 +455,7 @@ def _prepare_integration_schedule(
     should_th = _compute_should_mask(num_steps, dt_min, dt_th, dtype)
     should_k = _compute_should_mask(num_steps, dt_min, dt_k, dtype)
     should_stot = _compute_should_mask(num_steps, dt_min, dt_stot, dtype)
+    should_gse = _compute_should_mask(num_steps, dt_min, dt_gse, dtype)
 
     prior_x = jnp.concatenate([
         jnp.zeros((1,), dtype=jnp.int32),
@@ -450,6 +474,7 @@ def _prepare_integration_schedule(
         "should_integrate_th": should_th,
         "should_integrate_k": should_k,
         "should_integrate_stot": should_stot,
+        "should_integrate_gse": should_gse,
         "yfirst_per_step": yfirst_per_step,
     }
 
@@ -474,13 +499,14 @@ def model_advance(
     stot_advance: StotAdvanceFn = simple_stot_integrator,
     boundary_update_func: BoundaryFn = update_absorb_boundary,
     apply_boundary_func: ApplyBoundaryFn = apply_boundary_condition,
+    gse_alleviation: Optional[GSEAlleviationFn] = None,
     checkpoint_level: str = CHECKPOINT_NONE,
 ) -> jax.Array:
     """Integrate wave spectra one global time step using operator splitting.
 
     Uses a Strang splitting scheme per sub-step::
 
-        θ half → k half → spatial(X/Y) → θ half → k half → source
+        θ half → k half → spatial(X/Y) → optional GSE → θ half → k half → source
 
     The total number of sub-steps is ``dt_global / gcd(active_dts)``.
     ``jax.lax.scan`` drives the loop; each sub-step (or each physics phase
@@ -518,6 +544,8 @@ def model_advance(
         Boundary refresh callback (e.g. absorb zeros at edges).
     apply_boundary_func : ApplyBoundaryFn
         Boundary condition injection callback.
+    gse_alleviation : GSEAlleviationFn, optional
+        Optional conservative GSE spatial averaging operator.
     checkpoint_level : str
         Gradient rematerialization strategy.  One of ``"none"`` (default,
         no rematerialization), ``"per_step"`` (rematerialize each full
@@ -546,14 +574,30 @@ def model_advance(
     dt_th = metadata.get("dt_th", 600)
     dt_k = metadata.get("dt_k", 600)
     dt_stot = metadata.get("dt_stot", 300)
+    dt_gse = metadata.get("dt_gse", 0)
     yfirst_initial = metadata.get("yfirst", True)
+    gse_enabled = (
+        gse_alleviation is not None
+        and getattr(gse_alleviation, "enabled", False)
+        and dt_gse > 0
+    )
+    active_dt_gse = dt_gse if gse_enabled else 0
 
     land_mask = depth > 0  # (B, H, W, 1, 1)
     DdDx, DdDy = _compute_depth_gradients(depth, metadata)
     physics_metadata = _sanitize_physics_fields(metadata, land_mask)
 
     schedule = _prepare_integration_schedule(
-        dt_global, dt_x, dt_y, dt_th, dt_k, dt_stot, spectra.dtype, yfirst_initial)
+        dt_global,
+        dt_x,
+        dt_y,
+        dt_th,
+        dt_k,
+        dt_stot,
+        spectra.dtype,
+        yfirst_initial,
+        dt_gse=active_dt_gse,
+    )
     num_steps = schedule["num_steps"]
     if num_steps == 0:
         return spectra
@@ -591,14 +635,34 @@ def model_advance(
             stot_advance=stot_advance, boundary_update_func=boundary_update_func,
             apply_boundary_func=apply_boundary_func)
 
+    if gse_enabled:
+        def _gse(spectra_in: jax.Array, step_idx: jax.Array) -> jax.Array:
+            return _phase_gse_averaging(
+                spectra_in,
+                should_integrate_gse=schedule["should_integrate_gse"][step_idx],
+                dt_gse=dt_gse,
+                physics_metadata=physics_metadata,
+                mask=mask,
+                boundary_condition=boundary_condition,
+                gse_alleviation=gse_alleviation,
+                boundary_update_func=boundary_update_func,
+                apply_boundary_func=apply_boundary_func,
+            )
+    else:
+        def _gse(spectra_in: jax.Array, step_idx: jax.Array) -> jax.Array:
+            del step_idx
+            return spectra_in
+
     if checkpoint_level == CHECKPOINT_PER_PHASE:
         _spectral_half = jax.checkpoint(_spectral_half)
         _spatial = jax.checkpoint(_spatial)
+        _gse = jax.checkpoint(_gse)
         _source = jax.checkpoint(_source)
 
     def _step_body(spectra_carry: jax.Array, step_idx: jax.Array) -> tuple[jax.Array, None]:
         s = _spectral_half(spectra_carry, step_idx)
         s = _spatial(s, step_idx)
+        s = _gse(s, step_idx)
         s = _spectral_half(s, step_idx)
         s = _source(s, step_idx)
         return s, None

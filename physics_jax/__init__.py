@@ -10,6 +10,7 @@ from .boundary import (
 	update_simple_boundary,
 )
 from .flux import calculate_flux, first_order_flux, get_stencils, quickest_flux, theta_flux, wavenumber_flux
+from .gse_alleviation import GSESpatialAveraging
 from .integrator import CHECKPOINT_NONE, CHECKPOINT_PER_PHASE, CHECKPOINT_PER_STEP, model_advance, simple_stot_integrator
 from .physics import calculate_depth_dispersion_derivative, compute_group_velocity, solve_wavenumber
 from .tendencies import (
@@ -35,6 +36,7 @@ __all__ = [
 	"apply_boundary_condition",
 	"first_order_flux",
 	"get_stencils",
+	"GSESpatialAveraging",
 	"k_tendency",
 	"model_advance",
 	"neural_k_tendency",

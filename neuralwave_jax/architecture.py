@@ -32,6 +32,7 @@ from neuralwave_jax.parameterizations import (
 from neuralwave_jax.transforms import BaseDeTransform, BaseEnTransform
 from neuralwave_jax.typing import BoundaryCondition, EnvironmentDataDict, FieldSpectra, Freqs, Lon, Lat, MetadataDict, Theta, ValidMask
 from physics_jax.boundary import apply_boundary_condition, update_absorb_boundary
+from physics_jax.gse_alleviation import GSESpatialAveraging
 from physics_jax.integrator import CHECKPOINT_NONE, model_advance
 from physics_jax.physics import compute_group_velocity, solve_wavenumber
 from physics_jax.tendencies import (
@@ -58,6 +59,7 @@ _BASE_METADATA = {
     "dt_th": 0,
     "dt_k": 0,
     "dt_stot": 0,
+    "dt_gse": 0,
     "yfirst": True,
     "FACHFA": 1.0,
     "FACVX": 1.0,
@@ -88,6 +90,23 @@ _STANDARD_MODEL_CONFIGS = {
         "parameterization": "mlp",
         "theta_network": True,
         "k_network": True,
+    },
+    "model_mlpParam_c5_sdnEmb2_NNTend_gse": {
+        "metadata": {"dt_th": 3600, "dt_k": 3600, "dt_stot": 3600, "dt_gse": 1800},
+        "parameterization": "mlp",
+        "theta_network": True,
+        "k_network": True,
+        "gse": {
+            "enabled": True,
+            "alpha_s": 1.0,
+            "alpha_n": 1.0,
+            "periodic_x": True,
+            "periodic_y": False,
+            "renormalize_land_blocked": True,
+            "preserve_spectral_totals": True,
+            "eps": 1e-8,
+            "max_corner_extent": 1.0,
+        },
     },
     "model_mlpParam_c5_sdnEmb2_NNTend_sampling": {
         "metadata": {"dt_th": 3600, "dt_k": 3600, "dt_stot": 3600},
@@ -311,6 +330,7 @@ class ModelArchitecture(nnx.Module):
         k_transport_min_samples: int = 1,
         k_transport_num_intra_batch_block: int | None = None,
         k_transport_default_rng_seed: int = 1,
+        gse_alleviation: GSESpatialAveraging | None = None,
         checkpoint_level: str = CHECKPOINT_NONE,
     ):
         self.config = config
@@ -333,6 +353,7 @@ class ModelArchitecture(nnx.Module):
         self.k_transport_min_samples = k_transport_min_samples
         self.k_transport_num_intra_batch_block = k_transport_num_intra_batch_block
         self.k_transport_default_rng_seed = k_transport_default_rng_seed
+        self.gse_alleviation = gse_alleviation
         self.checkpoint_level = checkpoint_level
 
     def set_wave_environment(self, lon: Lon, lat: Lat, theta: Theta, freq: Freqs) -> ModelArchitecture:
@@ -419,6 +440,8 @@ class ModelArchitecture(nnx.Module):
             integrator_kwargs["k_tendency_fn"] = k_tendency
 
         integrator_kwargs["checkpoint_level"] = self.checkpoint_level
+        if self.gse_alleviation is not None:
+            integrator_kwargs["gse_alleviation"] = self.gse_alleviation
         return integrator_kwargs
 
     def __call__(
@@ -511,6 +534,11 @@ def build_standard_jax_model(
         k_transport_min_samples=standard_cfg.get("k_transport_min_samples", 1),
         k_transport_num_intra_batch_block=standard_cfg.get("k_transport_num_intra_batch_block"),
         k_transport_default_rng_seed=rng_seed + 4,
+        gse_alleviation=(
+            GSESpatialAveraging(**standard_cfg["gse"])
+            if "gse" in standard_cfg
+            else None
+        ),
         checkpoint_level=checkpoint_level,
     )
 

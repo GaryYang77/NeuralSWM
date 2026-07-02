@@ -286,6 +286,7 @@ read_nc_files.py
 metric_compare*
 train_no_args.py
 *test*
+!examples/gse_neuralswm_test.py
 tips/
 docs/
 .claude/
