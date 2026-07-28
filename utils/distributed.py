@@ -141,8 +141,8 @@ def get_data_parallel_shardings(mesh: Mesh) -> dict[str, Any]:
     Returns a dict with keys:
 
     * ``"batch"``  — a list of :class:`NamedSharding` objects, one per
-      position in the 6-element training batch tuple
-      ``(spec_ini, forcings, bathy, targets, mask, sparse_mask)``.
+      position in the training batch tuple. Optional altimetry observations
+      follow the six legacy fields.
     * ``"params"`` — fully-replicated :class:`NamedSharding` for model
       parameters.
     """
@@ -168,6 +168,8 @@ def get_data_parallel_shardings(mesh: Mesh) -> dict[str, Any]:
         _batch_sharding(6),  # targets
         _batch_sharding(5),  # mask
         _batch_sharding(5),  # sparse_mask
+        _batch_sharding(4),  # optional altimetry_swh
+        _batch_sharding(4),  # optional altimetry_mask
     ]
 
     params_sharding = NamedSharding(mesh, PartitionSpec())
@@ -211,6 +213,7 @@ def get_spatial_shardings(mesh: Mesh) -> dict[str, Any]:
         spectra_6d = PartitionSpec(data_axis, None, spatial_axis, None, None, None)
         forcing_5d = PartitionSpec(data_axis, None, spatial_axis, None, None)
         mask_5d = PartitionSpec(data_axis, None, spatial_axis, None, None)
+        altimetry_4d = PartitionSpec(data_axis, None, spatial_axis, None)
     elif len(mesh.axis_names) == 3:
         # 3D mesh: (data, lon, lat)
         lon_axis = mesh.axis_names[1]
@@ -218,6 +221,7 @@ def get_spatial_shardings(mesh: Mesh) -> dict[str, Any]:
         spectra_6d = PartitionSpec(data_axis, None, lon_axis, lat_axis, None, None)
         forcing_5d = PartitionSpec(data_axis, None, lon_axis, lat_axis, None)
         mask_5d = PartitionSpec(data_axis, None, lon_axis, lat_axis, None)
+        altimetry_4d = PartitionSpec(data_axis, None, lon_axis, lat_axis)
     else:
         raise ValueError(
             f"Unsupported mesh rank {len(mesh.axis_names)}; "
@@ -232,6 +236,8 @@ def get_spatial_shardings(mesh: Mesh) -> dict[str, Any]:
         NamedSharding(mesh, spectra_6d),   # targets   (6D)
         NamedSharding(mesh, mask_5d),      # mask      (5D)
         NamedSharding(mesh, mask_5d),      # sparse_mask (5D)
+        NamedSharding(mesh, altimetry_4d), # optional altimetry_swh (4D)
+        NamedSharding(mesh, altimetry_4d), # optional altimetry_mask (4D)
     ]
 
     params_sharding = NamedSharding(mesh, PartitionSpec())

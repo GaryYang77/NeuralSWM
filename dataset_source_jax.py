@@ -44,6 +44,107 @@ def _convert_dataset_longitude(dataset, target_is_360):
     return dataset.assign_coords({lon_key: new_lon}).sortby(lon_key)
 
 
+def _validate_spatial_bounds(lon_bounds, lat_bounds):
+    if (lon_bounds is None) != (lat_bounds is None):
+        raise ValueError("--lon and --lat must be provided together")
+    if lon_bounds is None:
+        return None, None
+
+    lon = tuple(float(value) for value in lon_bounds)
+    lat = tuple(float(value) for value in lat_bounds)
+    if len(lon) != 2 or len(lat) != 2 or not np.all(np.isfinite((*lon, *lat))):
+        raise ValueError("--lon and --lat each require two finite values")
+    if lon[0] >= lon[1]:
+        raise ValueError(
+            "Longitude bounds must be a continuous increasing interval; "
+            "regions crossing the +/-180-degree seam are not supported"
+        )
+    canonical_lon = _convert_longitude_values(np.asarray(lon), target_is_360=False)
+    if canonical_lon[0] >= canonical_lon[1]:
+        raise ValueError("Longitude bounds crossing the +/-180-degree seam are not supported")
+    lat = (min(lat), max(lat))
+    if lat[0] == lat[1]:
+        raise ValueError("Latitude bounds must span a non-zero interval")
+    return lon, lat
+
+
+def _apply_spatial_bounds(lon_min, lon_max, lat_min, lat_max, lon_bounds, lat_bounds, target_is_360):
+    if lon_bounds is None:
+        return lon_min, lon_max, lat_min, lat_max
+
+    requested_lon = _convert_longitude_values(np.asarray(lon_bounds), target_is_360)
+    if requested_lon[0] >= requested_lon[1]:
+        raise ValueError(
+            "Requested longitude interval crosses the dataset longitude seam; "
+            "seam-crossing regions are not supported"
+        )
+    req_lon_min, req_lon_max = requested_lon
+    req_lat_min, req_lat_max = lat_bounds
+    tolerance = 1e-6
+    if (
+        req_lon_min < lon_min - tolerance
+        or req_lon_max > lon_max + tolerance
+        or req_lat_min < lat_min - tolerance
+        or req_lat_max > lat_max + tolerance
+    ):
+        raise ValueError(
+            "Requested lon/lat region is not fully covered by the shared spectrum/forcing grid: "
+            f"requested lon=[{req_lon_min}, {req_lon_max}], lat=[{req_lat_min}, {req_lat_max}]; "
+            f"available lon=[{lon_min}, {lon_max}], lat=[{lat_min}, {lat_max}]"
+        )
+    return float(req_lon_min), float(req_lon_max), float(req_lat_min), float(req_lat_max)
+
+
+def _prepare_altimetry_dataset(dataset, target_is_360):
+    rename_map = {}
+    if 'longitude' in dataset.coords:
+        rename_map['longitude'] = 'lon'
+    if 'latitude' in dataset.coords:
+        rename_map['latitude'] = 'lat'
+    if rename_map:
+        dataset = dataset.rename(rename_map)
+    required_coords = {'time', 'lon', 'lat'}
+    if 'swh' not in dataset or not required_coords.issubset(dataset.coords):
+        raise ValueError("Altimetry NetCDF must contain swh(time, latitude, longitude)")
+    dataset = _convert_dataset_longitude(dataset, target_is_360)
+    return dataset.sortby('lat')
+
+
+def _validate_altimetry_coverage(path, time_index, target_is_360):
+    with xr.open_dataset(path) as opened:
+        dataset = _prepare_altimetry_dataset(opened, target_is_360)
+        alt_times = pd.DatetimeIndex(dataset['time'].values)
+        if alt_times.empty:
+            raise ValueError(f"Altimetry NetCDF has no timestamps: {path}")
+        requested_start = pd.Timestamp(time_index[0])
+        requested_end = pd.Timestamp(time_index[-1])
+        if requested_start < alt_times.min() or requested_end > alt_times.max():
+            raise ValueError(
+                "Altimetry NetCDF does not cover the requested source window: "
+                f"requested=[{requested_start}, {requested_end}], "
+                f"available=[{alt_times.min()}, {alt_times.max()}]"
+            )
+
+
+def _load_altimetry_targets(dataset, timestamps, spec_lon, spec_lat):
+    values = (
+        dataset['swh']
+        .sel(time=pd.DatetimeIndex(timestamps))
+        .reindex(lon=np.asarray(spec_lon), lat=np.asarray(spec_lat))
+        .transpose('time', 'lon', 'lat')
+        .values
+    )
+    values = np.asarray(values, dtype=np.float32)
+    valid = np.isfinite(values)
+    if valid.shape[1] > 0:
+        valid[:, 0, :] = False
+        valid[:, -1, :] = False
+    if valid.shape[2] > 0:
+        valid[:, :, 0] = False
+        valid[:, :, -1] = False
+    return values, valid
+
+
 E2E_PRECACHE_FORMAT_VERSION = 1
 
 
@@ -253,7 +354,10 @@ class WaveSequenceDataset:
                  lead_time=1,
                  rescale_forcings=False,
                  norm_stats_path=None,
-                 sparse_mask_path=None):
+                 sparse_mask_path=None,
+                 lon=None,
+                 lat=None,
+                 altimetry_nc_path=None):
         
         super().__init__()
         self.spectrum_root_dir = spectrum_root_dir
@@ -265,6 +369,8 @@ class WaveSequenceDataset:
         self.rescale_forcings = rescale_forcings
         self.norm_stats_path = norm_stats_path
         self.sparse_mask_path = sparse_mask_path
+        self.lon_bounds, self.lat_bounds = _validate_spatial_bounds(lon, lat)
+        self.altimetry_nc_path = altimetry_nc_path
 
         self._initialize_runtime_state()
 
@@ -272,6 +378,7 @@ class WaveSequenceDataset:
         self.ds_wave = None
         self.ds_wind = None
         self.sparse_mask_ds = None
+        self.ds_altimetry = None
 
         # Build a spectrum file index that supports both GRIB and hourly NC layouts.
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
@@ -285,12 +392,19 @@ class WaveSequenceDataset:
 
         # Pre-compute spatial overlap and selection slices once per dataset instance.
         self._align_spatial_grids()
+        if self.altimetry_nc_path:
+            _validate_altimetry_coverage(
+                self.altimetry_nc_path,
+                self.time_index,
+                self._forcing_target_is_360,
+            )
 
     def __getstate__(self):
         state = dict(self.__dict__)
         state['ds_wave'] = None
         state['ds_wind'] = None
         state['sparse_mask_ds'] = None
+        state['ds_altimetry'] = None
         return state
 
     def __setstate__(self, state):
@@ -298,6 +412,7 @@ class WaveSequenceDataset:
         self.ds_wave = None
         self.ds_wind = None
         self.sparse_mask_ds = None
+        self.ds_altimetry = None
         if 'spec_mode' not in state or 's_lon_slice' not in state:
             self._initialize_runtime_state()
 
@@ -444,6 +559,16 @@ class WaveSequenceDataset:
         lat_min = max(np.nanmin(raw_lat), np.nanmin(s_lat))
         lat_max = min(np.nanmax(raw_lat), np.nanmax(s_lat))
 
+        lon_min, lon_max, lat_min, lat_max = _apply_spatial_bounds(
+            lon_min,
+            lon_max,
+            lat_min,
+            lat_max,
+            self.lon_bounds,
+            self.lat_bounds,
+            target_is_360,
+        )
+
         if not (lon_min < lon_max and lat_min < lat_max):
             raise ValueError("Spatial grids do not overlap!")
 
@@ -487,6 +612,9 @@ class WaveSequenceDataset:
         if self.sparse_mask_path and self.sparse_mask_ds is None:
             self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
             print(f"Dataset: Using sparse mask from {self.sparse_mask_path}")
+        if self.altimetry_nc_path and self.ds_altimetry is None:
+            opened = xr.open_dataset(self.altimetry_nc_path)
+            self.ds_altimetry = _prepare_altimetry_dataset(opened, self._forcing_target_is_360)
 
     def _make_slice(self, coords, vmin, vmax):
         if coords.size >= 2 and coords[1] < coords[0]: # Descending
@@ -655,7 +783,7 @@ class WaveSequenceDataset:
         ts_slice = self.time_index[global_idx + 1 : global_idx + self.lead_time + 1]
         time_strs = [t.strftime('%Y-%m-%d %H:%M:%S') for t in ts_slice]
 
-        return (
+        result = (
             _to_float32_array(spec_input),
             _to_float32_array(forcings),
             _to_float32_array(bathy_final),
@@ -664,11 +792,23 @@ class WaveSequenceDataset:
             _to_bool_array(s_mask),
             time_strs
         )
+        if self.ds_altimetry is not None:
+            altimetry_swh, altimetry_mask = _load_altimetry_targets(
+                self.ds_altimetry,
+                ts_slice,
+                self.spec_lon,
+                self.spec_lat,
+            )
+            result += (_to_float32_array(altimetry_swh), _to_bool_array(altimetry_mask))
+        return result
 
     def __len__(self):
         return len(self.indices)
 
     def close(self):
+        if getattr(self, 'ds_altimetry', None) is not None:
+            self.ds_altimetry.close()
+            self.ds_altimetry = None
         if getattr(self, 'sparse_mask_ds', None) is not None:
             self.sparse_mask_ds.close()
             self.sparse_mask_ds = None
@@ -685,6 +825,7 @@ class WaveSequenceDataset:
         clone.ds_wave = None
         clone.ds_wind = None
         clone.sparse_mask_ds = None
+        clone.ds_altimetry = None
         return clone
 
     def max_process_workers(self):
@@ -703,6 +844,9 @@ class WaveInferDataset:
         rescale_forcings=False,
         norm_stats_path=None,
         sparse_mask_path=None,
+        lon=None,
+        lat=None,
+        altimetry_nc_path=None,
     ):
         super().__init__()
         self.spectrum_root_dir = spectrum_root_dir
@@ -714,6 +858,8 @@ class WaveInferDataset:
         self.rescale_forcings = rescale_forcings
         self.norm_stats_path = norm_stats_path
         self.sparse_mask_path = sparse_mask_path
+        self.lon_bounds, self.lat_bounds = _validate_spatial_bounds(lon, lat)
+        self.altimetry_nc_path = altimetry_nc_path
 
         self._initialize_runtime_state()
 
@@ -721,6 +867,7 @@ class WaveInferDataset:
         self.ds_wave = None
         self.ds_wind = None
         self.sparse_mask_ds = None
+        self.ds_altimetry = None
 
         # Build a spectrum file index that supports both GRIB and hourly NC layouts.
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
@@ -733,12 +880,19 @@ class WaveInferDataset:
 
         # Pre-compute spatial overlap and selection slices once per dataset instance.
         self._align_spatial_grids()
+        if self.altimetry_nc_path:
+            _validate_altimetry_coverage(
+                self.altimetry_nc_path,
+                self.time_index,
+                self._forcing_target_is_360,
+            )
 
     def __getstate__(self):
         state = dict(self.__dict__)
         state['ds_wave'] = None
         state['ds_wind'] = None
         state['sparse_mask_ds'] = None
+        state['ds_altimetry'] = None
         return state
 
     def __setstate__(self, state):
@@ -746,6 +900,7 @@ class WaveInferDataset:
         self.ds_wave = None
         self.ds_wind = None
         self.sparse_mask_ds = None
+        self.ds_altimetry = None
         if 'spec_mode' not in state or 's_lon_slice' not in state:
             self._initialize_runtime_state()
 
@@ -854,10 +1009,6 @@ class WaveInferDataset:
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
-        # Expose coordinates for downstream inference metadata.
-        self.spec_lon = s_lon
-        self.spec_lat = s_lat
-
         # Keep the current demo layout unchanged; only inspect the conventions.
         spec_lon_vals = s_lon
         forc_lon_vals = raw_lon
@@ -874,8 +1025,20 @@ class WaveInferDataset:
         lon_max = min(np.nanmax(raw_lon), np.nanmax(s_lon))
         lat_min = max(np.nanmin(raw_lat), np.nanmin(s_lat))
         lat_max = min(np.nanmax(raw_lat), np.nanmax(s_lat))
+        lon_min, lon_max, lat_min, lat_max = _apply_spatial_bounds(
+            lon_min,
+            lon_max,
+            lat_min,
+            lat_max,
+            self.lon_bounds,
+            self.lat_bounds,
+            target_is_360,
+        )
         if not (lon_min < lon_max and lat_min < lat_max):
             raise ValueError("Spatial grids do not overlap!")
+
+        self.spec_lon = s_lon[(s_lon >= lon_min) & (s_lon <= lon_max)]
+        self.spec_lat = s_lat[(s_lat >= lat_min) & (s_lat <= lat_max)]
 
         self.s_lon_slice = self._make_slice(s_lon, lon_min, lon_max)
         self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
@@ -895,6 +1058,9 @@ class WaveInferDataset:
                 self.ds_wind = _convert_dataset_longitude(self.ds_wind, self._forcing_target_is_360)
         if self.sparse_mask_path and self.sparse_mask_ds is None:
             self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
+        if self.altimetry_nc_path and self.ds_altimetry is None:
+            opened = xr.open_dataset(self.altimetry_nc_path)
+            self.ds_altimetry = _prepare_altimetry_dataset(opened, self._forcing_target_is_360)
 
     def _make_slice(self, coords, vmin, vmax):
         if coords.size >= 2 and coords[1] < coords[0]:
@@ -1051,7 +1217,7 @@ class WaveInferDataset:
         ts_slice = self.time_index[global_idx + 1 : global_idx + self.lead_time + 1]
         time_strs = [t.strftime('%Y-%m-%d %H:%M:%S') for t in ts_slice]
 
-        return (
+        result = (
             _to_float32_array(np.nan_to_num(spec_input)),
             _to_float32_array(forcings[0:self.lead_time]),
             _to_float32_array(bathy_final),
@@ -1060,11 +1226,23 @@ class WaveInferDataset:
             _to_bool_array(s_mask),
             time_strs,
         )
+        if self.ds_altimetry is not None:
+            altimetry_swh, altimetry_mask = _load_altimetry_targets(
+                self.ds_altimetry,
+                ts_slice,
+                self.spec_lon,
+                self.spec_lat,
+            )
+            result += (_to_float32_array(altimetry_swh), _to_bool_array(altimetry_mask))
+        return result
 
     def __len__(self):
         return len(self.indices)
 
     def close(self):
+        if getattr(self, 'ds_altimetry', None) is not None:
+            self.ds_altimetry.close()
+            self.ds_altimetry = None
         if getattr(self, 'sparse_mask_ds', None) is not None:
             self.sparse_mask_ds.close()
             self.sparse_mask_ds = None
@@ -1081,6 +1259,7 @@ class WaveInferDataset:
         clone.ds_wave = None
         clone.ds_wind = None
         clone.sparse_mask_ds = None
+        clone.ds_altimetry = None
         return clone
 
     def max_process_workers(self):

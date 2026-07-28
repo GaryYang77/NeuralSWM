@@ -9,6 +9,12 @@ cd "$REPO_DIR"
 SPECTRUM_DIR="./examples/data/wave_spectrum_nc_2022_demo"
 WAVE_NC="./examples/data/environ_forcings/ERA5_2022_wave_fujian_demo.nc"
 WIND_NC="./examples/data/environ_forcings/ERA5_2022_wind_fujian_demo.nc"
+LON_MIN=""
+LON_MAX=""
+LAT_MIN=""
+LAT_MAX=""
+ALTIMETRY_NC=""
+SWH_WEIGHT=0.0
 
 START_DATE="2022-01-01 00:00:00"
 END_DATE="2022-01-02 23:00:00"
@@ -40,6 +46,10 @@ while [[ $# -gt 0 ]]; do
     --checkpoint-level) CHECKPOINT_LEVEL="$2"; shift 2 ;;
     --lead-time-loss-interval) LEAD_TIME_LOSS_INTERVAL="$2"; shift 2 ;;
     --sample-interval) SAMPLE_INTERVAL="$2"; shift 2 ;;
+    --lon) LON_MIN="$2"; LON_MAX="$3"; shift 3 ;;
+    --lat) LAT_MIN="$2"; LAT_MAX="$3"; shift 3 ;;
+    --altimetry-nc) ALTIMETRY_NC="$2"; shift 2 ;;
+    --swh-weight) SWH_WEIGHT="$2"; shift 2 ;;
     --cache-root) CACHE_ROOT="$2"; shift 2 ;;
     --device-prefetch-buffer) DEVICE_PREFETCH_BUFFER="$2"; shift 2 ;;
     --no-source-cache) NO_SOURCE_CACHE=true; shift ;;
@@ -53,6 +63,10 @@ echo "Running JAX demo training..."
 echo "Checkpoint level: $CHECKPOINT_LEVEL"
 echo "Lead-time loss interval: $LEAD_TIME_LOSS_INTERVAL"
 echo "Sample interval: $SAMPLE_INTERVAL"
+echo "Lon bounds: ${LON_MIN:+$LON_MIN $LON_MAX}"
+echo "Lat bounds: ${LAT_MIN:+$LAT_MIN $LAT_MAX}"
+echo "Altimetry NC: ${ALTIMETRY_NC:-<none>}"
+echo "SWH weight: $SWH_WEIGHT"
 echo "Device prefetch buffer: $DEVICE_PREFETCH_BUFFER"
 echo "Source cache: $([[ "$NO_SOURCE_CACHE" == true ]] && echo disabled || echo enabled)"
 
@@ -79,6 +93,17 @@ CMD=(
   --seed "$SEED"
   --checkpoint-level "$CHECKPOINT_LEVEL"
 )
+
+if [[ -n "$LON_MIN" ]]; then
+  CMD+=(--lon "$LON_MIN" "$LON_MAX")
+fi
+if [[ -n "$LAT_MIN" ]]; then
+  CMD+=(--lat "$LAT_MIN" "$LAT_MAX")
+fi
+if [[ -n "$ALTIMETRY_NC" ]]; then
+  CMD+=(--altimetry-nc "$ALTIMETRY_NC")
+fi
+CMD+=(--swh-weight "$SWH_WEIGHT")
 
 if [[ -n "$CACHE_ROOT" ]]; then
   CMD+=(--cache-root "$CACHE_ROOT")

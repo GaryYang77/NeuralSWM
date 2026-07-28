@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Gate 4 JAX training infrastructure for NeuralWave."""
+"""JAX training infrastructure for NeuralSWM."""
 
 from __future__ import annotations
 
@@ -286,6 +286,15 @@ def _loss_mask(sparse_mask: jax.Array) -> jax.Array:
     return _squeeze_spatial_mask(sparse_mask)[:, None, ..., None, None]
 
 
+def _significant_wave_height(spectra: jax.Array, freq: jax.Array, theta: jax.Array) -> jax.Array:
+    """Match the established JAX inference spectrum-to-SWH convention."""
+    df = jnp.diff(freq, prepend=freq[0:1])
+    dtheta = jnp.abs(theta[1] - theta[0])
+    df_b = df.reshape((1,) * (spectra.ndim - 1) + (df.shape[0],))
+    m0 = jnp.sum(spectra * df_b * dtheta, axis=(-2, -1))
+    return 4.0 * jnp.sqrt(m0 + 1e-16)
+
+
 def _rollout_full_trajectory(step_fn, spectra_init: jax.Array, forcing_steps: jax.Array, bathy_steps: jax.Array, target_steps: jax.Array):
     _, rollout = jax.lax.scan(step_fn, spectra_init, (forcing_steps, bathy_steps, target_steps))
     return rollout, target_steps
@@ -401,9 +410,11 @@ def compute_loss(
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
+    swh_weight: float = 0.0,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     spec_ini, forcings, bathy, targets, mask, sparse_mask, *rest = batch
-    del rest
+    altimetry_swh = rest[0] if len(rest) == 2 else None
+    altimetry_mask = rest[1] if len(rest) == 2 else None
     prepared_input_norm = _prepare_input_norm(input_norm)
 
     predictions, targets = rollout_model(
@@ -418,6 +429,7 @@ def compute_loss(
         original_spatial_shape=original_spatial_shape,
     )
 
+    physical_predictions = predictions
     prepared_spec_norm = _prepare_spec_norm(spec_norm)
     if prepared_spec_norm is not None:
         predictions = (predictions - prepared_spec_norm["mean"]) / prepared_spec_norm["std"]
@@ -427,10 +439,36 @@ def compute_loss(
     squared_error = (predictions - targets) ** 2
     weighted_error = squared_error * mask_5d
     normalizer = jnp.maximum(jnp.sum(mask_5d) * predictions.shape[-2] * predictions.shape[-1], 1)
-    loss = jnp.sum(weighted_error) / normalizer
+    spectrum_loss = jnp.sum(weighted_error) / normalizer
+
+    altimetry_loss = jnp.asarray(0.0, dtype=spectrum_loss.dtype)
+    altimetry_count = jnp.asarray(0.0, dtype=spectrum_loss.dtype)
+    if altimetry_swh is not None:
+        supervised_indices = np.asarray(
+            supervised_rollout_steps(forcings.shape[1], lead_time_loss_interval),
+            dtype=np.int32,
+        ) - 1
+        observed_swh = _as_jax_array(altimetry_swh)[:, supervised_indices]
+        observed_mask = _as_jax_array(altimetry_mask)[:, supervised_indices].astype(bool)
+        ocean_mask = _squeeze_spatial_mask(mask)[:, None, :, :]
+        observed_mask = observed_mask & ocean_mask & jnp.isfinite(observed_swh)
+
+        freq = jnp.ravel(model.metadata["freq"])
+        theta = jnp.ravel(model.metadata["theta"])
+        predicted_swh = _significant_wave_height(physical_predictions, freq, theta)
+        error = predicted_swh - jnp.nan_to_num(observed_swh)
+        abs_error = jnp.abs(error)
+        huber = jnp.where(abs_error <= 1.0, 0.5 * error**2, abs_error - 0.5)
+        altimetry_count = jnp.sum(observed_mask.astype(spectrum_loss.dtype))
+        altimetry_loss = jnp.sum(jnp.where(observed_mask, huber, 0.0)) / jnp.maximum(altimetry_count, 1.0)
+
+    loss = spectrum_loss + jnp.asarray(swh_weight, dtype=spectrum_loss.dtype) * altimetry_loss
     return loss, {
         "predictions": predictions,
         "targets": targets,
+        "spectrum_loss": spectrum_loss,
+        "altimetry_loss": altimetry_loss,
+        "altimetry_count": altimetry_count,
     }
 
 
@@ -444,6 +482,7 @@ def train_step(
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
+    swh_weight: float = 0.0,
 ):
     def loss_fn(current_model):
         return compute_loss(
@@ -453,6 +492,7 @@ def train_step(
             input_norm=input_norm,
             spec_norm=spec_norm,
             original_spatial_shape=original_spatial_shape,
+            swh_weight=swh_weight,
         )
 
     (loss, aux), grads = nnx.value_and_grad(loss_fn, has_aux=True)(model)
@@ -463,6 +503,9 @@ def train_step(
         "grad_norm": grad_norm,
         "predictions": aux["predictions"],
         "targets": aux["targets"],
+        "spectrum_loss": aux["spectrum_loss"],
+        "altimetry_loss": aux["altimetry_loss"],
+        "altimetry_count": aux["altimetry_count"],
     }
 
 
@@ -475,6 +518,7 @@ def eval_step(
     input_norm: Mapping[str, Any] | None = None,
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
+    swh_weight: float = 0.0,
 ):
     loss, aux = compute_loss(
         model,
@@ -483,11 +527,15 @@ def eval_step(
         input_norm=input_norm,
         spec_norm=spec_norm,
         original_spatial_shape=original_spatial_shape,
+        swh_weight=swh_weight,
     )
     return {
         "loss": loss,
         "predictions": aux["predictions"],
         "targets": aux["targets"],
+        "spectrum_loss": aux["spectrum_loss"],
+        "altimetry_loss": aux["altimetry_loss"],
+        "altimetry_count": aux["altimetry_count"],
     }
 
 
@@ -497,7 +545,10 @@ def _metric_to_float(value: Any) -> float:
 
 def _training_batch(batch: Any):
     if isinstance(batch, (tuple, list)) and len(batch) >= 6:
-        return tuple(batch[:6])
+        core = tuple(batch[:6])
+        if len(batch) == 9:
+            return core + (batch[7], batch[8])
+        return core
     raise ValueError("Expected batch with at least 6 items: spec_ini, forcings, bathy, targets, mask, sparse_mask")
 
 
@@ -568,8 +619,11 @@ def train_epoch(
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
     device_prefetch_buffer: int = 2,
+    swh_weight: float = 0.0,
 ):
-    total_loss = 0.0
+    total_spectrum_loss = 0.0
+    total_altimetry_loss = 0.0
+    altimetry_count = 0.0
     total_grad_norm = 0.0
     num_batches = 0
     sample_count = 0
@@ -600,10 +654,16 @@ def train_epoch(
                 input_norm=input_norm,
                 spec_norm=spec_norm,
                 original_spatial_shape=original_spatial_shape,
+                swh_weight=swh_weight,
             )
             batch_loss = _metric_to_float(metrics["loss"])
+            batch_spectrum_loss = _metric_to_float(metrics["spectrum_loss"])
+            batch_altimetry_loss = _metric_to_float(metrics["altimetry_loss"])
+            batch_altimetry_count = _metric_to_float(metrics["altimetry_count"])
             batch_grad_norm = _metric_to_float(metrics["grad_norm"])
-            total_loss += batch_loss
+            total_spectrum_loss += batch_spectrum_loss
+            total_altimetry_loss += batch_altimetry_loss * batch_altimetry_count
+            altimetry_count += batch_altimetry_count
             total_grad_norm += batch_grad_norm
             num_batches += 1
             sample_count += _batch_size(staged_batch)
@@ -624,8 +684,13 @@ def train_epoch(
     if num_batches == 0:
         raise ValueError("train_batches is empty")
 
+    spectrum_loss = total_spectrum_loss / num_batches
+    altimetry_loss = total_altimetry_loss / altimetry_count if altimetry_count else 0.0
     return {
-        "loss": total_loss / num_batches,
+        "loss": spectrum_loss + swh_weight * altimetry_loss,
+        "spectrum_loss": spectrum_loss,
+        "altimetry_loss": altimetry_loss,
+        "altimetry_count": int(altimetry_count),
         "grad_norm": total_grad_norm / num_batches,
         "sample_count": sample_count,
         "num_batches": num_batches,
@@ -644,8 +709,11 @@ def eval_epoch(
     spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
     device_prefetch_buffer: int = 2,
+    swh_weight: float = 0.0,
 ):
-    total_loss = 0.0
+    total_spectrum_loss = 0.0
+    total_altimetry_loss = 0.0
+    altimetry_count = 0.0
     num_batches = 0
     sample_count = 0
 
@@ -674,9 +742,15 @@ def eval_epoch(
                 input_norm=input_norm,
                 spec_norm=spec_norm,
                 original_spatial_shape=original_spatial_shape,
+                swh_weight=swh_weight,
             )
             batch_loss = _metric_to_float(metrics["loss"])
-            total_loss += batch_loss
+            batch_spectrum_loss = _metric_to_float(metrics["spectrum_loss"])
+            batch_altimetry_loss = _metric_to_float(metrics["altimetry_loss"])
+            batch_altimetry_count = _metric_to_float(metrics["altimetry_count"])
+            total_spectrum_loss += batch_spectrum_loss
+            total_altimetry_loss += batch_altimetry_loss * batch_altimetry_count
+            altimetry_count += batch_altimetry_count
             num_batches += 1
             sample_count += _batch_size(staged_batch)
 
@@ -690,8 +764,13 @@ def eval_epoch(
     if num_batches == 0:
         raise ValueError("val_batches is empty")
 
+    spectrum_loss = total_spectrum_loss / num_batches
+    altimetry_loss = total_altimetry_loss / altimetry_count if altimetry_count else 0.0
     return {
-        "loss": total_loss / num_batches,
+        "loss": spectrum_loss + swh_weight * altimetry_loss,
+        "spectrum_loss": spectrum_loss,
+        "altimetry_loss": altimetry_loss,
+        "altimetry_count": int(altimetry_count),
         "sample_count": sample_count,
         "num_batches": num_batches,
     }
@@ -772,6 +851,7 @@ def train_model(
     eval_spec_norm: Mapping[str, Any] | None = None,
     original_spatial_shape: tuple[int, int] | None = None,
     device_prefetch_buffer: int = 2,
+    swh_weight: float = 0.0,
 ):
     history = {
         "train_loss": [],
@@ -783,6 +863,12 @@ def train_model(
         "epoch_time_sec": [],
         "train_samples_per_sec": [],
         "val_samples_per_sec": [],
+        "train_spectrum_loss": [],
+        "val_spectrum_loss": [],
+        "train_altimetry_huber": [],
+        "val_altimetry_huber": [],
+        "train_altimetry_count": [],
+        "val_altimetry_count": [],
     }
     best_val_loss = float("inf")
     stale_epochs = 0
@@ -804,6 +890,7 @@ def train_model(
             spec_norm=spec_norm,
             original_spatial_shape=original_spatial_shape,
             device_prefetch_buffer=device_prefetch_buffer,
+            swh_weight=swh_weight,
         )
         train_duration = time.perf_counter() - train_start
 
@@ -819,6 +906,7 @@ def train_model(
             spec_norm=eval_spec_norm,
             original_spatial_shape=original_spatial_shape,
             device_prefetch_buffer=device_prefetch_buffer,
+            swh_weight=swh_weight,
         )
         val_duration = time.perf_counter() - val_start
         lr = current_learning_rate(schedule, optimizer)
@@ -828,6 +916,12 @@ def train_model(
 
         history["train_loss"].append(train_metrics["loss"])
         history["val_loss"].append(val_metrics["loss"])
+        history["train_spectrum_loss"].append(train_metrics["spectrum_loss"])
+        history["val_spectrum_loss"].append(val_metrics["spectrum_loss"])
+        history["train_altimetry_huber"].append(train_metrics["altimetry_loss"])
+        history["val_altimetry_huber"].append(val_metrics["altimetry_loss"])
+        history["train_altimetry_count"].append(train_metrics["altimetry_count"])
+        history["val_altimetry_count"].append(val_metrics["altimetry_count"])
         history["grad_norm"].append(train_metrics["grad_norm"])
         history["learning_rate"].append(lr)
         history["train_epoch_time_sec"].append(train_duration)

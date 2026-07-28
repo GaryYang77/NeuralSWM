@@ -126,6 +126,9 @@ def crop_training_batch(batch: tuple[Any, ...], plan: SpatialCropPlan) -> tuple[
 
     spec_ini, forcings, bathy, targets, mask, sparse_mask, *rest = batch
     bathy_axes = (2, 3) if getattr(bathy, "ndim", 0) >= 4 else (1, 2)
+    if len(rest) >= 2 and getattr(rest[-2], "ndim", 0) == 4 and getattr(rest[-1], "ndim", 0) == 4:
+        rest[-2] = crop_spatial_array(rest[-2], plan, (2, 3))
+        rest[-1] = crop_spatial_array(rest[-1], plan, (2, 3))
     return (
         crop_spatial_array(spec_ini, plan, (2, 3)),
         crop_spatial_array(forcings, plan, (2, 3)),

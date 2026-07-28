@@ -17,7 +17,13 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from dataset_source_jax import MultiRegionWaveSequenceDataset, WaveInferDataset, WaveSequenceDataset
+from dataset_source_jax import (
+    MultiRegionWaveSequenceDataset,
+    WaveInferDataset,
+    WaveSequenceDataset,
+    _load_altimetry_targets,
+    _prepare_altimetry_dataset,
+)
 from utils.logger import create_logger
 
 
@@ -496,9 +502,13 @@ class ThreadPrefetcher:
 
 
 class CachedBatchDataset:
-    """Dataset wrapper for cached batch-wise NPZ files."""
+    """Dataset wrapper for cached spectrum/forcing batches.
 
-    def __init__(self, cache_dir: str):
+    Optional altimetry is attached at read time and never persisted in the
+    expensive source cache.
+    """
+
+    def __init__(self, cache_dir: str, altimetry_nc_path: str | None = None):
         meta_path = os.path.join(cache_dir, "meta.json")
         if not os.path.exists(meta_path):
             raise FileNotFoundError(f"Missing cache metadata at {meta_path}")
@@ -511,6 +521,8 @@ class CachedBatchDataset:
         self.num_batches = int(meta.get("num_batches", 0))
         self.has_region = bool(meta.get("has_region", False))
         self.region_names = meta.get("region_names", []) if self.has_region else []
+        self.altimetry_nc_path = altimetry_nc_path
+        self.ds_altimetry = None
 
         self.batch_files = sorted(glob.glob(os.path.join(cache_dir, "batch_*.npz")))
         if len(self.batch_files) != self.num_batches:
@@ -532,7 +544,40 @@ class CachedBatchDataset:
         result = (spec_b, forc_b, bathy_b, label_b, mask_b, sparse_b)
         if self.has_region:
             return result + (region_b, time_b)
-        return result + (time_b,)
+        result += (time_b,)
+        if self.altimetry_nc_path:
+            if self.ds_altimetry is None:
+                opened = xr.open_dataset(self.altimetry_nc_path)
+                target_is_360 = bool(self.spec_lon.size and np.nanmax(self.spec_lon) > 180.0)
+                self.ds_altimetry = _prepare_altimetry_dataset(opened, target_is_360)
+            batch_times = np.asarray(time_b)
+            flat_times = pd.DatetimeIndex(batch_times.reshape(-1))
+            altimetry_b, altimetry_mask_b = _load_altimetry_targets(
+                self.ds_altimetry,
+                flat_times,
+                self.spec_lon,
+                self.spec_lat,
+            )
+            altimetry_shape = (*batch_times.shape, len(self.spec_lon), len(self.spec_lat))
+            result += (
+                altimetry_b.reshape(altimetry_shape),
+                altimetry_mask_b.reshape(altimetry_shape),
+            )
+        return result
+
+    def close(self):
+        if self.ds_altimetry is not None:
+            self.ds_altimetry.close()
+            self.ds_altimetry = None
+
+    def clone_for_worker(self, worker_id=0):
+        clone = type(self).__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        clone.ds_altimetry = None
+        return clone
+
+    def max_process_workers(self):
+        return None
 
 
 class RegionBatchSampler:
@@ -743,6 +788,9 @@ def create_train_val_dataloaders_from_source(
     sparse_mask_path=None,
     seed: int | None = None,
     sample_interval: int = 1,
+    lon=None,
+    lat=None,
+    altimetry_nc_path=None,
 ):
     time_index = pd.date_range(start=start_date, end=end_date, freq="h")
     total_samples = len(time_index) - lead_time
@@ -772,6 +820,9 @@ def create_train_val_dataloaders_from_source(
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
         sparse_mask_path=sparse_mask_path,
+        lon=lon,
+        lat=lat,
+        altimetry_nc_path=altimetry_nc_path,
     )
     val_ds = WaveSequenceDataset(
         spectrum_root_dir=spectrum_dir,
@@ -783,6 +834,9 @@ def create_train_val_dataloaders_from_source(
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
         sparse_mask_path=sparse_mask_path,
+        lon=lon,
+        lat=lat,
+        altimetry_nc_path=altimetry_nc_path,
     )
 
     train_loader = NumpyBatchIterator(train_ds, batch_size=batch_size, shuffle=True, seed=seed, num_workers=num_workers)
@@ -903,6 +957,16 @@ def _cache_signature(args) -> str:
         "region_order": getattr(args, "region_order", None),
         "region_batch_sizes": getattr(args, "region_batch_sizes", None),
     }
+    lon = getattr(args, "lon", None)
+    lat = getattr(args, "lat", None)
+    if lon is not None or lat is not None:
+        cache_spec.update(
+            {
+                "cache_version": 3,
+                "lon": lon,
+                "lat": lat,
+            }
+        )
     return json.dumps(cache_spec, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
 
 
@@ -919,6 +983,9 @@ def _write_cache_batchwise(split_name: str, loader, cache_root: str) -> int:
     for batch_idx, batch in enumerate(loader):
         if len(batch) == 7:
             spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, time_b = batch
+            region_b = None
+        elif len(batch) == 9:
+            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, time_b, _altimetry_b, _altimetry_mask_b = batch
             region_b = None
         else:
             spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, region_b, time_b = batch
@@ -965,8 +1032,9 @@ def maybe_prepare_cache(args, train_loader, val_loader):
             json.dump(meta, file)
 
     def load_cached_loaders():
-        train_ds = CachedBatchDataset(os.path.join(cache_root, "train"))
-        val_ds = CachedBatchDataset(os.path.join(cache_root, "val"))
+        altimetry_nc_path = getattr(args, "altimetry_nc", None)
+        train_ds = CachedBatchDataset(os.path.join(cache_root, "train"), altimetry_nc_path=altimetry_nc_path)
+        val_ds = CachedBatchDataset(os.path.join(cache_root, "val"), altimetry_nc_path=altimetry_nc_path)
         train_loader_cached = NumpyBatchIterator(
             train_ds,
             batch_size=None,
@@ -1019,6 +1087,9 @@ def create_infer_dataloader(
     rescale_forcings=False,
     norm_stats_path=None,
     sparse_mask_path=None,
+    lon=None,
+    lat=None,
+    altimetry_nc_path=None,
 ):
     ds = WaveInferDataset(
         spectrum_root_dir=spectrum_dir,
@@ -1030,5 +1101,8 @@ def create_infer_dataloader(
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
         sparse_mask_path=sparse_mask_path,
+        lon=lon,
+        lat=lat,
+        altimetry_nc_path=altimetry_nc_path,
     )
     return NumpyBatchIterator(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)

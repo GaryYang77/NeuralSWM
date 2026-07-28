@@ -41,6 +41,34 @@ bash examples/demo_infer_e2e_jax.sh
 
 Outputs are written to `examples/outputs/`.
 
+### Regional and altimetry-assisted source training
+
+Source mode can restrict training to a continuous lon/lat window and optionally
+attach one altimetry NetCDF containing `swh(time, latitude, longitude)`:
+
+```bash
+python train_jax.py --data-mode source \
+  --spectrum-dir /path/to/wave_spectrum_nc_2022 \
+  --wave-nc /path/to/era5_wave_2022.nc \
+  --wind-nc /path/to/era5_wind_2022.nc \
+  --start-date "2022-01-01 00:00:00" \
+  --end-date "2022-12-31 23:00:00" \
+  --lon 110 125 --lat 25 5 \
+  --altimetry-nc /path/to/altimetry_2022.nc \
+  --swh-weight 1.0
+```
+
+`--swh-weight` defaults to `0.0`, which loads and reports the observations
+without adding them to the training objective. A positive value adds an
+observation-count-normalized SWH Huber loss with a fixed 1 m delta. Only one
+altimetry file and continuous regions that do not cross the longitude seam are
+supported per run. The same `--lon`, `--lat`, and `--altimetry-nc` arguments are
+available in `inference_jax_from_source.py`; its summary reports prediction and
+spectrum-label RMSE, MAE, bias, and count against the same observed points.
+Altimetry is attached to cached batches at runtime and is not stored in the
+source cache, so changing or updating the observation file does not rebuild the
+expensive spectrum/forcing cache.
+
 ## Repository Structure
 
 ```

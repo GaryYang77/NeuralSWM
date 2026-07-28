@@ -15,6 +15,11 @@ cd "$REPO_DIR"
 SPECTRUM_DIR="../WaveDataProcess/data/Global_clipped2/wave_spectrum_nc_2022"
 WAVE_NC="../WaveDataProcess/data/ERA5_2023_wave_global.nc"
 WIND_NC="../WaveDataProcess/data/ERA5_2023_wind_global.nc"
+LON_MIN=""
+LON_MAX=""
+LAT_MIN=""
+LAT_MAX=""
+ALTIMETRY_NC=""
 START_DATE='2023-01-01 00:00:00'
 END_DATE='2023-12-31 23:00:00'
 
@@ -45,6 +50,9 @@ while [[ $# -gt 0 ]]; do
     --spectrum-dir)         SPECTRUM_DIR="$2"; shift 2 ;;
     --wave-nc)              WAVE_NC="$2"; shift 2 ;;
     --wind-nc)              WIND_NC="$2"; shift 2 ;;
+    --lon)                  LON_MIN="$2"; LON_MAX="$3"; shift 3 ;;
+    --lat)                  LAT_MIN="$2"; LAT_MAX="$3"; shift 3 ;;
+    --altimetry-nc)         ALTIMETRY_NC="$2"; shift 2 ;;
     --start-date)           START_DATE="$2"; shift 2 ;;
     --end-date)             END_DATE="$2"; shift 2 ;;
     --checkpoint-dir)       CHECKPOINT_DIR="$2"; shift 2 ;;
@@ -72,6 +80,9 @@ while [[ $# -gt 0 ]]; do
       echo "  --spectrum-dir PATH       Directory of spectrum NetCDF files"
       echo "  --wave-nc PATH            Path to ERA5 wave NetCDF"
       echo "  --wind-nc PATH            Path to ERA5 wind NetCDF"
+      echo "  --lon MIN MAX             Optional continuous longitude bounds"
+      echo "  --lat A B                 Optional latitude bounds (either order)"
+      echo "  --altimetry-nc PATH       Optional single altimetry NetCDF for evaluation"
       echo "  --start-date DATETIME     Start datetime"
       echo "  --end-date DATETIME       End datetime"
       echo "  --config-file PATH        JAX gin config file"
@@ -120,6 +131,9 @@ CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --output-params \"$OUTPUT_PARAMS\""
 CMD="$CMD --mesh-shape \"$MESH_SHAPE\""
 
+if [[ -n "$LON_MIN" ]]; then CMD="$CMD --lon $LON_MIN $LON_MAX"; fi
+if [[ -n "$LAT_MIN" ]]; then CMD="$CMD --lat $LAT_MIN $LAT_MAX"; fi
+if [[ -n "$ALTIMETRY_NC" ]]; then CMD="$CMD --altimetry-nc \"$ALTIMETRY_NC\""; fi
 if [[ -n "$SAMPLE_INDICES" ]]; then CMD="$CMD --sample-indices \"$SAMPLE_INDICES\""; fi
 if [[ -n "$SAVE_SPECTRA_SAMPLES" ]]; then CMD="$CMD --save-spectra-samples \"$SAVE_SPECTRA_SAMPLES\""; fi
 if [[ "$SAVE_SAMPLE_NC" == true ]]; then CMD="$CMD --save-sample-nc"; fi
@@ -135,6 +149,9 @@ echo "Spectrum Dir:    $SPECTRUM_DIR"
 echo "Config File:     $CONFIG_FILE"
 echo "Checkpoint Dir:  $CHECKPOINT_DIR"
 echo "Results Dir:     $RESULTS_DIR"
+echo "Lon Bounds:      ${LON_MIN:+$LON_MIN $LON_MAX}"
+echo "Lat Bounds:      ${LAT_MIN:+$LAT_MIN $LAT_MAX}"
+echo "Altimetry NC:    ${ALTIMETRY_NC:-<none>}"
 echo "Mesh Shape:      $MESH_SHAPE"
 echo "Mesh Axes:       ${MESH_AXES:-<auto>}"
 echo "Batch Size:      $BATCH_SIZE"

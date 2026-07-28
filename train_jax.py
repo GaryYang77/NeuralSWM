@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI entrypoint for Gate 4 JAX training."""
+"""CLI entrypoint for NeuralSWM JAX training."""
 
 from __future__ import annotations
 
@@ -312,7 +312,7 @@ def _load_input_norm(path: str | None):
 
 
 def _parse_args():
-    parser = argparse.ArgumentParser(description="NeuralWave JAX training")
+    parser = argparse.ArgumentParser(description="NeuralSWM JAX training")
     parser.add_argument("--config-file", type=str, default=str(DEFAULT_CONFIG_FILE), help="Path to JAX gin config file")
     parser.add_argument("--data-mode", type=str, choices=["processed", "source"], default="processed", help="Training data mode")
     parser.add_argument("--data-path", type=str, default="./data/E2EWaveDataset_train.nc", help="Processed NetCDF training dataset")
@@ -323,6 +323,15 @@ def _parse_args():
     parser.add_argument("--wind-nc", type=str, default=None, help="ERA5 wind NetCDF path for source mode")
     parser.add_argument("--start-date", type=str, default=None, help="Training window start datetime for source mode")
     parser.add_argument("--end-date", type=str, default=None, help="Training window end datetime for source mode")
+    parser.add_argument("--lon", type=float, nargs=2, metavar=("MIN", "MAX"), default=None, help="Continuous source-mode longitude bounds")
+    parser.add_argument("--lat", type=float, nargs=2, metavar=("A", "B"), default=None, help="Source-mode latitude bounds; either order is accepted")
+    parser.add_argument("--altimetry-nc", type=str, default=None, help="Single altimetry NetCDF containing swh observations")
+    parser.add_argument(
+        "--swh-weight",
+        type=float,
+        default=0.0,
+        help="Weight of the observation-count-normalized altimetry Huber loss; 0 reports it without training on it",
+    )
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to save JAX checkpoints and history")
     parser.add_argument("--lead-time", type=int, default=3, help="Lead time for rollout training")
     parser.add_argument(
@@ -389,6 +398,12 @@ def _parse_args():
     )
     args = parser.parse_args()
     args.lead_time_loss_interval = validate_lead_time_loss_interval(args.lead_time_loss_interval)
+    if args.swh_weight < 0:
+        parser.error("--swh-weight must be non-negative")
+    if args.swh_weight > 0 and args.altimetry_nc is None:
+        parser.error("positive --swh-weight requires --altimetry-nc")
+    if args.data_mode != "source" and any(value is not None for value in (args.lon, args.lat, args.altimetry_nc)):
+        parser.error("--lon, --lat and --altimetry-nc are only supported with --data-mode source")
     return args
 
 
@@ -431,6 +446,9 @@ def _create_loaders(args):
             train_split_ratio=args.train_split_ratio,
             num_workers=args.num_workers,
             seed=args.seed,
+            lon=getattr(args, "lon", None),
+            lat=getattr(args, "lat", None),
+            altimetry_nc_path=getattr(args, "altimetry_nc", None),
         )
         source_dataset = train_loader.dataset
         if getattr(args, "use_source_cache", True):
@@ -588,6 +606,7 @@ def main():
             eval_spec_norm=None,
             spatial_plan=spatial_plan,
             device_prefetch_buffer=args.device_prefetch_buffer,
+            swh_weight=args.swh_weight,
         )
         last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
         save_distributed_checkpoint(model, optimizer, last_checkpoint_dir, mesh)
@@ -607,6 +626,7 @@ def main():
             spec_norm=spec_norm,
             eval_spec_norm=None,
             device_prefetch_buffer=args.device_prefetch_buffer,
+            swh_weight=args.swh_weight,
         )
         last_checkpoint_dir = Path(args.save_dir) / "last_checkpoint"
         save_checkpoint(model, optimizer, last_checkpoint_dir)

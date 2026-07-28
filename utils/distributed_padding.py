@@ -201,6 +201,12 @@ def pad_training_batch(batch: tuple[Any, ...], plan: SpatialPaddingPlan) -> tupl
     padded_mask = pad_spatial_array(mask, plan, (2, 3), lon_mode="wrap", lat_mode="edge")
     padded_sparse = pad_spatial_array(sparse_mask, plan, (2, 3), lon_mode="wrap", lat_mode="edge")
     padded_sparse = _clear_padded_region(padded_sparse, plan, (2, 3), False)
+    if len(rest) >= 2 and getattr(rest[-2], "ndim", 0) == 4 and getattr(rest[-1], "ndim", 0) == 4:
+        padded_altimetry = pad_spatial_array(rest[-2], plan, (2, 3), lon_mode="wrap", lat_mode="edge")
+        padded_altimetry = _clear_padded_region(padded_altimetry, plan, (2, 3), np.nan)
+        padded_altimetry_mask = pad_spatial_array(rest[-1], plan, (2, 3), lon_mode="wrap", lat_mode="edge")
+        padded_altimetry_mask = _clear_padded_region(padded_altimetry_mask, plan, (2, 3), False)
+        rest[-2:] = [padded_altimetry, padded_altimetry_mask]
 
     return (
         pad_spatial_array(spec_ini, plan, (2, 3), lon_mode="wrap", lat_mode="edge"),
@@ -220,6 +226,9 @@ def unpad_training_batch(batch: tuple[Any, ...], plan: SpatialPaddingPlan) -> tu
 
     spec_ini, forcings, bathy, targets, mask, sparse_mask, *rest = batch
     bathy_axes = (2, 3) if getattr(bathy, "ndim", 0) >= 4 else (1, 2)
+    if len(rest) >= 2 and getattr(rest[-2], "ndim", 0) == 4 and getattr(rest[-1], "ndim", 0) == 4:
+        rest[-2] = unpad_spatial_array(rest[-2], plan, (2, 3))
+        rest[-1] = unpad_spatial_array(rest[-1], plan, (2, 3))
     return (
         unpad_spatial_array(spec_ini, plan, (2, 3)),
         unpad_spatial_array(forcings, plan, (2, 3)),

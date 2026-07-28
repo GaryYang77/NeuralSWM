@@ -76,6 +76,18 @@ def _rmse_masked(pred: np.ndarray, label: np.ndarray, mask: np.ndarray) -> float
     return float(np.sqrt(np.mean((pred[valid] - label[valid]) ** 2)))
 
 
+def _altimetry_error_metrics(pred: np.ndarray, observed: np.ndarray, valid: np.ndarray) -> dict[str, float | int]:
+    error = np.asarray(pred)[valid] - np.asarray(observed)[valid]
+    if error.size == 0:
+        return {"rmse_m": float("nan"), "mae_m": float("nan"), "bias_m": float("nan"), "count": 0}
+    return {
+        "rmse_m": float(np.sqrt(np.mean(error**2))),
+        "mae_m": float(np.mean(np.abs(error))),
+        "bias_m": float(np.mean(error)),
+        "count": int(error.size),
+    }
+
+
 def _circular_rmse_deg_masked(pred_deg: np.ndarray, label_deg: np.ndarray, mask: np.ndarray) -> float:
     valid = mask.astype(bool)
     pr = np.deg2rad(pred_deg)
@@ -154,8 +166,14 @@ def _save_wave_parameters_dataset(records, ds_info: dict[str, np.ndarray], resul
         data_vars[f"{param}_pred"] = (("sample", "time_step", "lon", "lat"), pred)
         data_vars[f"{param}_true"] = (("sample", "time_step", "lon", "lat"), label)
 
+    if records and "altimetry_swh" in records[0]:
+        altimetry_swh = np.concatenate([record["altimetry_swh"] for record in records], axis=0)
+        altimetry_mask = np.concatenate([record["altimetry_mask"] for record in records], axis=0)
+        data_vars["swh_altimetry"] = (("sample", "time_step", "lon", "lat"), altimetry_swh)
+        data_vars["altimetry_mask"] = (("sample", "time_step", "lon", "lat"), altimetry_mask.astype(np.uint8))
+
     dataset = xr.Dataset(data_vars, coords=coords)
-    dataset.attrs["description"] = "Wave integral parameters from NeuralWave JAX inference"
+    dataset.attrs["description"] = "Wave integral parameters from NeuralSWM JAX inference"
     dataset.attrs["created"] = pd.Timestamp.now().isoformat()
     output_path = Path(results_dir) / "integral_parameters" / "wave_parameters.nc"
     dataset.to_netcdf(output_path)
@@ -218,6 +236,9 @@ def _parse_args():
     parser.add_argument("--norm-stats-path", type=str, default=None)
     parser.add_argument("--input-norm-path", type=str, default=None)
     parser.add_argument("--output-params", type=str, default="swh,mwd,mwp")
+    parser.add_argument("--lon", type=float, nargs=2, metavar=("MIN", "MAX"), default=None, help="Continuous longitude bounds")
+    parser.add_argument("--lat", type=float, nargs=2, metavar=("A", "B"), default=None, help="Latitude bounds; either order is accepted")
+    parser.add_argument("--altimetry-nc", type=str, default=None, help="Single altimetry NetCDF containing swh observations")
     parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed inference (e.g. '4' or '2,2')")
     parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
     parser.add_argument("--odd-grid-strategy", type=str, choices=["crop", "pad", "none"], default="crop", help="How distributed odd grids should be handled when the mesh requires divisible spatial sizes")
@@ -243,6 +264,9 @@ def main():
         rescale_forcings=args.rescale_forcings,
         norm_stats_path=args.norm_stats_path,
         sparse_mask_path=None,
+        lon=args.lon,
+        lat=args.lat,
+        altimetry_nc_path=args.altimetry_nc,
     )
 
     ds_obj = infer_loader.dataset
@@ -343,8 +367,7 @@ def main():
         mwp_rmse = _rmse_masked(result["pred_params"]["mwp"], result["label_params"]["mwp"], mask_exp)
         pbar.set_postfix(swh_rmse=f"{swh_rmse:.3f}m", mwd_rmse=f"{mwd_rmse:.2f}deg", mwp_rmse=f"{mwp_rmse:.3f}s")
 
-        records.append(
-            {
+        record = {
                 "indices": batch_indices,
                 "predictions": result["pred_params"],
                 "labels": result["label_params"],
@@ -352,7 +375,10 @@ def main():
                 "actual_times": actual_times,
                 "stability": result["stability"],
             }
-        )
+        if len(prepared_batch) == 9:
+            record["altimetry_swh"] = np.asarray(prepared_batch[7])
+            record["altimetry_mask"] = np.asarray(prepared_batch[8], dtype=bool)
+        records.append(record)
         if save_spectra_samples:
             _save_sample_spectra(result, prepared_batch, batch_indices, batch_times, ds_info, args.results_dir, save_spectra_samples)
 
@@ -386,6 +412,21 @@ def main():
         "host_transfer_bytes": transfer_stats["host_transfer_bytes"],
         "wave_parameters_path": str(output_path),
     }
+    if records and "altimetry_swh" in records[0]:
+        predicted_swh = np.concatenate([record["predictions"]["swh"] for record in records], axis=0)
+        spectrum_swh = np.concatenate([record["labels"]["swh"] for record in records], axis=0)
+        observed_swh = np.concatenate([record["altimetry_swh"] for record in records], axis=0)
+        observed_mask = np.concatenate([record["altimetry_mask"] for record in records], axis=0)
+        common_valid = (
+            observed_mask
+            & np.isfinite(observed_swh)
+            & np.isfinite(predicted_swh)
+            & np.isfinite(spectrum_swh)
+        )
+        metrics["altimetry"] = {
+            "prediction_vs_altimetry": _altimetry_error_metrics(predicted_swh, observed_swh, common_valid),
+            "spectrum_label_vs_altimetry": _altimetry_error_metrics(spectrum_swh, observed_swh, common_valid),
+        }
     metrics_path = Path(args.results_dir) / "metrics" / "summary.json"
     with metrics_path.open("w", encoding="utf-8") as file:
         json.dump(metrics, file, indent=2)

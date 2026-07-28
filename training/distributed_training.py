@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Gate 6 distributed training infrastructure for NeuralWave JAX.
+"""Distributed training infrastructure for NeuralSWM JAX.
 
 Wraps the existing single-device training loop from
 ``training.jax_training`` with SPMD-aware batch sharding.  The core
@@ -63,13 +63,16 @@ def distributed_train_epoch(
     spec_norm: Mapping[str, Any] | None = None,
     spatial_plan: Any = None,
     device_prefetch_buffer: int = 2,
+    swh_weight: float = 0.0,
 ) -> dict[str, Any]:
     """Run one training epoch with SPMD batch sharding.
 
     Identical to ``jax_training.train_epoch()`` except that each batch
     is sharded across the device mesh before being passed to ``train_step``.
     """
-    total_loss = 0.0
+    total_spectrum_loss = 0.0
+    total_altimetry_loss = 0.0
+    altimetry_count = 0.0
     total_grad_norm = 0.0
     num_batches = 0
     sample_count = 0
@@ -105,10 +108,16 @@ def distributed_train_epoch(
                 lead_time_loss_interval=lead_time_loss_interval,
                 input_norm=input_norm, spec_norm=spec_norm,
                 original_spatial_shape=spatial_plan_original_shape(spatial_plan),
+                swh_weight=swh_weight,
             )
             batch_loss = _metric_to_float(metrics["loss"])
             batch_grad_norm = _metric_to_float(metrics["grad_norm"])
-            total_loss += batch_loss
+            batch_spectrum_loss = _metric_to_float(metrics["spectrum_loss"])
+            batch_altimetry_loss = _metric_to_float(metrics["altimetry_loss"])
+            batch_altimetry_count = _metric_to_float(metrics["altimetry_count"])
+            total_spectrum_loss += batch_spectrum_loss
+            total_altimetry_loss += batch_altimetry_loss * batch_altimetry_count
+            altimetry_count += batch_altimetry_count
             total_grad_norm += batch_grad_norm
             num_batches += 1
             sample_count += _batch_size(sharded)
@@ -129,8 +138,13 @@ def distributed_train_epoch(
     if num_batches == 0:
         raise ValueError("train_batches is empty")
 
+    spectrum_loss = total_spectrum_loss / num_batches
+    altimetry_loss = total_altimetry_loss / altimetry_count if altimetry_count else 0.0
     return {
-        "loss": total_loss / num_batches,
+        "loss": spectrum_loss + swh_weight * altimetry_loss,
+        "spectrum_loss": spectrum_loss,
+        "altimetry_loss": altimetry_loss,
+        "altimetry_count": int(altimetry_count),
         "grad_norm": total_grad_norm / num_batches,
         "sample_count": sample_count,
         "num_batches": num_batches,
@@ -151,9 +165,12 @@ def distributed_eval_epoch(
     spec_norm: Mapping[str, Any] | None = None,
     spatial_plan: Any = None,
     device_prefetch_buffer: int = 2,
+    swh_weight: float = 0.0,
 ) -> dict[str, Any]:
     """Run one validation epoch with SPMD batch sharding."""
-    total_loss = 0.0
+    total_spectrum_loss = 0.0
+    total_altimetry_loss = 0.0
+    altimetry_count = 0.0
     num_batches = 0
     sample_count = 0
 
@@ -188,9 +205,15 @@ def distributed_eval_epoch(
                 lead_time_loss_interval=lead_time_loss_interval,
                 input_norm=input_norm, spec_norm=spec_norm,
                 original_spatial_shape=spatial_plan_original_shape(spatial_plan),
+                swh_weight=swh_weight,
             )
             batch_loss = _metric_to_float(metrics["loss"])
-            total_loss += batch_loss
+            batch_spectrum_loss = _metric_to_float(metrics["spectrum_loss"])
+            batch_altimetry_loss = _metric_to_float(metrics["altimetry_loss"])
+            batch_altimetry_count = _metric_to_float(metrics["altimetry_count"])
+            total_spectrum_loss += batch_spectrum_loss
+            total_altimetry_loss += batch_altimetry_loss * batch_altimetry_count
+            altimetry_count += batch_altimetry_count
             num_batches += 1
             sample_count += _batch_size(sharded)
 
@@ -204,8 +227,13 @@ def distributed_eval_epoch(
     if num_batches == 0:
         raise ValueError("val_batches is empty")
 
+    spectrum_loss = total_spectrum_loss / num_batches
+    altimetry_loss = total_altimetry_loss / altimetry_count if altimetry_count else 0.0
     return {
-        "loss": total_loss / num_batches,
+        "loss": spectrum_loss + swh_weight * altimetry_loss,
+        "spectrum_loss": spectrum_loss,
+        "altimetry_loss": altimetry_loss,
+        "altimetry_count": int(altimetry_count),
         "sample_count": sample_count,
         "num_batches": num_batches,
     }
@@ -235,6 +263,7 @@ def distributed_train_model(
     eval_spec_norm: Mapping[str, Any] | None = None,
     spatial_plan: Any = None,
     device_prefetch_buffer: int = 2,
+    swh_weight: float = 0.0,
 ) -> dict[str, list[Any]]:
     """Distributed version of ``training.jax_training.train_model()``.
 
@@ -255,6 +284,12 @@ def distributed_train_model(
         "epoch_time_sec": [],
         "train_samples_per_sec": [],
         "val_samples_per_sec": [],
+        "train_spectrum_loss": [],
+        "val_spectrum_loss": [],
+        "train_altimetry_huber": [],
+        "val_altimetry_huber": [],
+        "train_altimetry_count": [],
+        "val_altimetry_count": [],
     }
     best_val_loss = float("inf")
     stale_epochs = 0
@@ -278,6 +313,7 @@ def distributed_train_model(
             spec_norm=spec_norm,
             spatial_plan=spatial_plan,
             device_prefetch_buffer=device_prefetch_buffer,
+            swh_weight=swh_weight,
         )
         train_duration = time.perf_counter() - train_start
 
@@ -293,6 +329,7 @@ def distributed_train_model(
             spec_norm=eval_spec_norm,
             spatial_plan=spatial_plan,
             device_prefetch_buffer=device_prefetch_buffer,
+            swh_weight=swh_weight,
         )
         val_duration = time.perf_counter() - val_start
 
@@ -303,6 +340,12 @@ def distributed_train_model(
 
         history["train_loss"].append(train_metrics["loss"])
         history["val_loss"].append(val_metrics["loss"])
+        history["train_spectrum_loss"].append(train_metrics["spectrum_loss"])
+        history["val_spectrum_loss"].append(val_metrics["spectrum_loss"])
+        history["train_altimetry_huber"].append(train_metrics["altimetry_loss"])
+        history["val_altimetry_huber"].append(val_metrics["altimetry_loss"])
+        history["train_altimetry_count"].append(train_metrics["altimetry_count"])
+        history["val_altimetry_count"].append(val_metrics["altimetry_count"])
         history["grad_norm"].append(train_metrics["grad_norm"])
         history["learning_rate"].append(lr)
         history["train_epoch_time_sec"].append(train_duration)
