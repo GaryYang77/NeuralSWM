@@ -17,7 +17,7 @@ from neuralwave_jax.architecture import DEFAULT_CONFIG_FILE, create_jax_model_fr
 from physics_jax.integrator import CHECKPOINT_NONE, CHECKPOINT_PER_PHASE, CHECKPOINT_PER_STEP
 from training.jax_training import (
     create_optimizer,
-    restore_checkpoint,
+    restore_model_checkpoint,
     save_checkpoint,
     set_global_seed,
     supervised_rollout_count,
@@ -361,7 +361,12 @@ def _parse_args():
     parser.add_argument("--train-split-ratio", type=float, default=0.9, help="Train/val split ratio")
     parser.add_argument("--num-workers", type=int, default=8, help="Dataloader workers")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
-    parser.add_argument("--checkpoint-dir", type=str, default=None, help="Resume from an existing JAX checkpoint directory")
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=str,
+        default=None,
+        help="Warm-start model weights from a JAX checkpoint; optimizer and LR schedule start fresh",
+    )
     parser.add_argument(
         "--checkpoint-level",
         type=str,
@@ -480,6 +485,16 @@ def _create_loaders(args):
     )
 
 
+def _restore_training_model(model, checkpoint_dir, *, mesh=None):
+    """Warm-start model weights without inheriting optimizer or LR state."""
+    if mesh is None:
+        return restore_model_checkpoint(model, checkpoint_dir)
+
+    from utils.distributed_checkpoint import restore_distributed_model_checkpoint
+
+    return restore_distributed_model_checkpoint(model, checkpoint_dir, mesh)
+
+
 def main():
     args = _parse_args()
     set_global_seed(args.seed)
@@ -535,8 +550,12 @@ def main():
 
     if args.checkpoint_dir:
         if not is_distributed:
-            restore_checkpoint(model, optimizer, args.checkpoint_dir)
-            logger.info(f"Restored checkpoint from {args.checkpoint_dir}")
+            _restore_training_model(model, args.checkpoint_dir)
+            logger.info(
+                "Restored model weights from %s; optimizer and LR schedule start fresh at %.6g",
+                args.checkpoint_dir,
+                args.learning_rate,
+            )
 
     logger.info(describe_jax_runtime(model))
 
@@ -550,7 +569,6 @@ def main():
             transform_model_spatial_metadata,
         )
         from utils.distributed_checkpoint import (
-            restore_distributed_checkpoint,
             save_distributed_checkpoint,
         )
 
@@ -580,8 +598,12 @@ def main():
             logger.info("Distributed spatial transform not required for grid=%s", (len(lon), len(lat)))
 
         if args.checkpoint_dir:
-            restore_distributed_checkpoint(model, optimizer, args.checkpoint_dir, mesh)
-            logger.info(f"Restored distributed checkpoint from {args.checkpoint_dir}")
+            _restore_training_model(model, args.checkpoint_dir, mesh=mesh)
+            logger.info(
+                "Restored distributed model weights from %s; optimizer and LR schedule start fresh at %.6g",
+                args.checkpoint_dir,
+                args.learning_rate,
+            )
             if spatial_plan is not None:
                 transform_model_spatial_metadata(model, spatial_plan)
                 replicate_model(model, mesh)

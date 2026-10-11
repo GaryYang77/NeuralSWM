@@ -75,7 +75,7 @@ print_help() {
     echo "  --num-workers N            Loader workers (default: 8)"
     echo "  --spec-norm-path PATH      Spatial per-frequency spectrum normalization NetCDF"
     echo "  --input-norm-path PATH     Parameterization input normalization JSON"
-    echo "  --checkpoint-dir PATH      Resume from existing JAX checkpoint dir"
+    echo "  --checkpoint-dir PATH      Warm-start model weights; optimizer/LR start fresh"
     echo "  --checkpoint-level LEVEL   Integrator rematerialization level (default: per_phase)"
     echo "  --cache-root PATH          Source-data cache root override"
     echo "  --no-source-cache          Disable source-data cache reuse/build"
