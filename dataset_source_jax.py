@@ -45,41 +45,45 @@ def _convert_dataset_longitude(dataset, target_is_360):
 
 
 def _validate_spatial_bounds(lon_bounds, lat_bounds):
-    if (lon_bounds is None) != (lat_bounds is None):
-        raise ValueError("--lon and --lat must be provided together")
-    if lon_bounds is None:
-        return None, None
+    lon = None
+    if lon_bounds is not None:
+        lon = tuple(float(value) for value in lon_bounds)
+        if len(lon) != 2 or not np.all(np.isfinite(lon)):
+            raise ValueError("--lon requires two finite values")
+        if lon[0] >= lon[1]:
+            raise ValueError(
+                "Longitude bounds must be a continuous increasing interval; "
+                "regions crossing the +/-180-degree seam are not supported"
+            )
+        canonical_lon = _convert_longitude_values(np.asarray(lon), target_is_360=False)
+        if canonical_lon[0] >= canonical_lon[1]:
+            raise ValueError("Longitude bounds crossing the +/-180-degree seam are not supported")
 
-    lon = tuple(float(value) for value in lon_bounds)
-    lat = tuple(float(value) for value in lat_bounds)
-    if len(lon) != 2 or len(lat) != 2 or not np.all(np.isfinite((*lon, *lat))):
-        raise ValueError("--lon and --lat each require two finite values")
-    if lon[0] >= lon[1]:
-        raise ValueError(
-            "Longitude bounds must be a continuous increasing interval; "
-            "regions crossing the +/-180-degree seam are not supported"
-        )
-    canonical_lon = _convert_longitude_values(np.asarray(lon), target_is_360=False)
-    if canonical_lon[0] >= canonical_lon[1]:
-        raise ValueError("Longitude bounds crossing the +/-180-degree seam are not supported")
-    lat = (min(lat), max(lat))
-    if lat[0] == lat[1]:
-        raise ValueError("Latitude bounds must span a non-zero interval")
+    lat = None
+    if lat_bounds is not None:
+        lat = tuple(float(value) for value in lat_bounds)
+        if len(lat) != 2 or not np.all(np.isfinite(lat)):
+            raise ValueError("--lat requires two finite values")
+        lat = (min(lat), max(lat))
+        if lat[0] == lat[1]:
+            raise ValueError("Latitude bounds must span a non-zero interval")
     return lon, lat
 
 
 def _apply_spatial_bounds(lon_min, lon_max, lat_min, lat_max, lon_bounds, lat_bounds, target_is_360):
-    if lon_bounds is None:
+    if lon_bounds is None and lat_bounds is None:
         return lon_min, lon_max, lat_min, lat_max
 
-    requested_lon = _convert_longitude_values(np.asarray(lon_bounds), target_is_360)
-    if requested_lon[0] >= requested_lon[1]:
-        raise ValueError(
-            "Requested longitude interval crosses the dataset longitude seam; "
-            "seam-crossing regions are not supported"
-        )
-    req_lon_min, req_lon_max = requested_lon
-    req_lat_min, req_lat_max = lat_bounds
+    req_lon_min, req_lon_max = lon_min, lon_max
+    if lon_bounds is not None:
+        requested_lon = _convert_longitude_values(np.asarray(lon_bounds), target_is_360)
+        if requested_lon[0] >= requested_lon[1]:
+            raise ValueError(
+                "Requested longitude interval crosses the dataset longitude seam; "
+                "seam-crossing regions are not supported"
+            )
+        req_lon_min, req_lon_max = requested_lon
+    req_lat_min, req_lat_max = lat_bounds if lat_bounds is not None else (lat_min, lat_max)
     tolerance = 1e-6
     if (
         req_lon_min < lon_min - tolerance
