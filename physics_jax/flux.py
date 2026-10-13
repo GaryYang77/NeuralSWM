@@ -79,9 +79,19 @@ def first_order_flux(
     Cg: jax.Array,
     land_mask: jax.Array,
     target_dim: int = 1,
+    mode: Optional[str] = None,
 ) -> Tuple[jax.Array, jax.Array]:
-    """First-order upwind flux, matching waden_hpc.FirstOrderFlux."""
-    mode = "circular" if target_dim in [1] else "replicate"
+    """First-order upwind flux, matching waden_hpc.FirstOrderFlux.
+
+    Parameters
+    ----------
+    mode : {"circular", "replicate"}, optional
+        Stencil padding along ``target_dim`` for spectra, velocity and mask.
+        None preserves the original axis-dependent padding defaults.
+        This selects stencil neighbors; it does not refresh ghost cells.
+    """
+    if mode is None:
+        mode = "circular" if target_dim in [1] else "replicate"
     N_im1, N_i = get_stencils(N, target_dim, pad_left=1, pad_right=0, mode=mode)
     Cg_i, Cg_ip1 = get_stencils(Cg, target_dim, pad_left=0, pad_right=1, mode=mode)
 
@@ -248,9 +258,19 @@ def quickest_flux(
     land_mask: Optional[jax.Array] = None,
     dt: float = 1.0,
     eps: float = 1e-9,
+    mode: Optional[str] = None,
 ) -> Tuple[jax.Array, jax.Array]:
-    """QUICKEST flux with the same TVD limiter logic as waden_hpc. """
-    mode = "circular" if target_dim in [1, 3] else "replicate"
+    """QUICKEST flux with the same TVD limiter logic as waden_hpc.
+
+    Parameters
+    ----------
+    mode : {"circular", "replicate"}, optional
+        Stencil padding along ``target_dim`` for spectra, velocity and mask.
+        None preserves the original axis-dependent padding defaults.
+        This selects stencil neighbors; it does not refresh ghost cells.
+    """
+    if mode is None:
+        mode = "circular" if target_dim in [1, 3] else "replicate"
 
     N_im2, N_im1, N_i, N_ip1 = get_stencils(N, target_dim, pad_left=2, pad_right=1, mode=mode)
     Cg_im1, Cg_i, Cg_ip1 = get_stencils(Cg, target_dim, pad_left=1, pad_right=1, mode=mode)
@@ -431,8 +451,12 @@ def pr1flux(
     Cg: jax.Array,
     land_mask: jax.Array,
     target_dim: int = 1,
+    mode: Optional[str] = None,
 ) -> Tuple[jax.Array, jax.Array]:
-    return first_order_flux(N=N, Cg=Cg, land_mask=land_mask, target_dim=target_dim)
+    return first_order_flux(
+        N=N, Cg=Cg, land_mask=land_mask, target_dim=target_dim,
+        **({"mode": mode} if mode is not None else {}),
+    )
 
 
 @gin.register
@@ -443,8 +467,12 @@ def qckflux(
     Dgrid: jax.Array,
     dt: float = 1.0,
     target_dim: int = 1,
+    mode: Optional[str] = None,
 ) -> Tuple[jax.Array, jax.Array]:
-    return quickest_flux(N=N, Cg=Cg, Dgrid=Dgrid, land_mask=land_mask, dt=dt, target_dim=target_dim)
+    return quickest_flux(
+        N=N, Cg=Cg, Dgrid=Dgrid, land_mask=land_mask, dt=dt, target_dim=target_dim,
+        **({"mode": mode} if mode is not None else {}),
+    )
 
 
 @gin.register

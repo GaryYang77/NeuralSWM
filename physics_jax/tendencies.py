@@ -71,6 +71,7 @@ def x_tendency(
     land_mask: Optional[jax.Array] = None,
     flux_fn: FluxFn = quickest_flux,
     eps: float = 1e-9,
+    stencil_mode: Optional[str] = None,
 ) -> jax.Array:
     """Calculate the x-direction propagation tendency."""
     coordinate_type = _coordinate_type(metadata)
@@ -96,6 +97,7 @@ def x_tendency(
         Dgrid=dxgrid,
         target_dim=1,
         dt=dt,
+        **({"mode": stencil_mode} if stencil_mode is not None else {}),
     )
     return (fln_negx - fln_posx) / _safe_divisor(dxgrid, spectra.dtype, eps)
 
@@ -108,6 +110,7 @@ def y_tendency(
     land_mask: Optional[jax.Array] = None,
     flux_fn: FluxFn = quickest_flux,
     eps: float = 1e-9,
+    stencil_mode: Optional[str] = None,
 ) -> jax.Array:
     """Calculate the y-direction propagation tendency."""
     coordinate_type = _coordinate_type(metadata)
@@ -138,6 +141,7 @@ def y_tendency(
         Dgrid=dygrid,
         target_dim=2,
         dt=dt,
+        **({"mode": stencil_mode} if stencil_mode is not None else {}),
     )
     return (fln_negy - fln_posy) / _safe_divisor(dygrid, spectra.dtype, eps)
 
