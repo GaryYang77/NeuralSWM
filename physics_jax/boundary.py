@@ -11,8 +11,45 @@ def _zeros_like_boundary(array: jax.Array) -> jax.Array:
 
 
 @gin.register
+def identity_boundary_update(array: jax.Array) -> jax.Array:
+    """Keep all cells unchanged for a grid without ghost cells (all cells are physical).
+
+    Parameters
+    ----------
+    array : jax.Array
+        Field with shape ``(B, H, W, ...)``; all H x W cells are physical.
+
+    Returns
+    -------
+    jax.Array
+        The input array, including its physical edge cells.
+
+    Notes
+    -----
+    Select periodic stencil modes separately in the spatial tendencies.
+    This callback does not disable external boundary forcing or land masking.
+    For periodic x/y transport on an all-physical-cell grid, use these Gin
+    bindings in addition to the experiment's geometry and physics settings::
+
+        JaxModelAdvance.x_tendency_fn = @physics_jax.tendencies.x_tendency
+        JaxModelAdvance.y_tendency_fn = @physics_jax.tendencies.y_tendency
+        physics_jax.tendencies.x_tendency.stencil_mode = 'circular'
+        physics_jax.tendencies.y_tendency.stencil_mode = 'circular'
+        JaxModelAdvance.boundary_update_func = @physics_jax.boundary.identity_boundary_update
+    """
+    return array
+
+
+@gin.register
 def update_period_boundary(array: jax.Array) -> jax.Array:
-    """Apply periodic boundary updates on the horizontal and vertical grid edges."""
+    """Refresh one periodic ghost layer on both spatial axes.
+
+    The first/last row and column are ghost cells; physical cells occupy
+    ``array[:, 1:-1, 1:-1, ...]``. Velocity, depth and mask fields must also
+    follow this layout with consistent ghost values. For a grid containing
+    only physical cells, use ``identity_boundary_update`` with periodic
+    flux stencils instead.
+    """
     updated = array
     updated = updated.at[:, 0:1, ...].set(updated[:, -2:-1, ...])
     updated = updated.at[:, -1:, ...].set(updated[:, 1:2, ...])
@@ -75,6 +112,7 @@ def apply_boundary_condition(
 
 __all__ = [
     "apply_boundary_condition",
+    "identity_boundary_update",
     "update_absorb_boundary",
     "update_absorb_boundary_global",
     "update_close_boundary",
