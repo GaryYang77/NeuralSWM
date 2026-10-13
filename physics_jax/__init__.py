@@ -3,6 +3,7 @@
 
 from .boundary import (
 	apply_boundary_condition,
+	identity_boundary_update,
 	update_absorb_boundary,
 	update_absorb_boundary_global,
 	update_close_boundary,
@@ -34,6 +35,7 @@ __all__ = [
 	"calculate_flux",
 	"compute_group_velocity",
 	"apply_boundary_condition",
+	"identity_boundary_update",
 	"first_order_flux",
 	"get_stencils",
 	"GSESpatialAveraging",
