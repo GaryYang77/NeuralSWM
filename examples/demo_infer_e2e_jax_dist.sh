@@ -14,12 +14,12 @@ WIND_NC="./examples/data/environ_forcings/ERA5_2022_wind_fujian_demo.nc"
 START_DATE="2022-01-02 00:00:00"
 END_DATE="2022-01-02 12:00:00"
 
-CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend_sampling.gin"
-CHECKPOINT_DIR="./examples/outputs/demo_train_jax/best_checkpoint"
+CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
+CHECKPOINT_DIR="./examples/well_trained_checkpoints/case_c9_dist_260515"
 RESULTS_DIR="./examples/outputs/demo_infer_e2e_jax_dist"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
-MESH_SHAPE="${MESH_SHAPE:-2}"
+MESH_SHAPE="${MESH_SHAPE:-1}"
 IWP_SAVE_INTERVAL=3
 SAVE_AS="npz"
 NUM_WORKERS=1
