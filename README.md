@@ -20,7 +20,7 @@ propagation coupled with a learned source-term parameterization.*
 
 ## Global simulation
 
-[![NeuralSWM global simulation compared with ERA5](assets/global_simulation_poster.webp)](assets/global_simulation_preview.mp4)
+https://github.com/user-attachments/assets/b35cdc7d-f1f7-4459-9e2f-b3bcc70724f5
 
 *Year-long global simulation in 2023: ERA5 (left) and NeuralSWM (right),
 showing significant wave height, mean wave direction and mean wave period
