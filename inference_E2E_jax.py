@@ -55,7 +55,7 @@ _nc_io_lock = NETCDF_IO_LOCK
 
 
 # ---------------------------------------------------------------------------
-#  Helpers (unchanged from Gate 5)
+#  Inference helpers
 # ---------------------------------------------------------------------------
 
 def _default_theta_deg() -> np.ndarray:

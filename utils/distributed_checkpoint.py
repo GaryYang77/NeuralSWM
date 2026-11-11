@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Gate 6 distributed checkpoint helpers for NeuralWave JAX.
+"""Distributed checkpoint helpers for NeuralSWM.
 
 Wraps the existing Orbax-based checkpoint logic from
 ``training.jax_training`` to work in a multi-device SPMD environment:
@@ -9,8 +9,6 @@ Wraps the existing Orbax-based checkpoint logic from
 * **Restore** — loads via the existing ``restore_checkpoint()`` /
   ``restore_model_checkpoint()``, then replicates parameters across the
   device mesh.
-
-This module **does not modify** ``training/jax_training.py``.
 """
 
 from __future__ import annotations

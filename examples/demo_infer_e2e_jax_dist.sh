@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gate 6 — Demo distributed E2E streaming inference.
+# Demo distributed E2E streaming inference.
 
 set -e
 

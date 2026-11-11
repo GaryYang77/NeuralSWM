@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI entrypoint for Gate 5 JAX source-data inference."""
+"""CLI entrypoint for JAX source-data inference."""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Gate 6 distributed infrastructure for NeuralWave JAX.
+"""Distributed mesh, sharding and state utilities for NeuralSWM.
 
 Provides Mesh creation, sharding specification, batch sharding, and state
 replication utilities built on JAX SPMD (``jax.sharding.Mesh`` +

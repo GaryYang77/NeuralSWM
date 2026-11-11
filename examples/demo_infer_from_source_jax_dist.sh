@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gate 6 — Demo distributed source inference.
+# Demo distributed source inference.
 
 set -e
 

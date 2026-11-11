@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Helpers for reversible odd-grid spatial padding in Gate 6."""
+"""Reversible spatial padding for odd-sized distributed grids."""
 
 from __future__ import annotations
 

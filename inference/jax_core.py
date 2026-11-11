@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Core JAX inference utilities for Gate 5."""
+"""Core JAX inference utilities for NeuralSWM."""
 
 from __future__ import annotations
 

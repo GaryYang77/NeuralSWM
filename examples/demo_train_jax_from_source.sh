@@ -23,8 +23,7 @@ CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend_sampling.gin"
 SAVE_DIR="./examples/outputs/demo_train_jax"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
-# Phase 1 default: per-phase rematerialization cuts activation memory while
-# remaining numerically identical to the non-checkpointed forward path.
+# Rematerialize integrator phases to reduce activation memory.
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 LEAD_TIME=3
 LEAD_TIME_LOSS_INTERVAL=1

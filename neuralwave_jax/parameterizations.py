@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""G2C parameterization modules for NeuralWave JAX."""
+"""Neural source-term parameterizations for NeuralSWM."""
 
 from __future__ import annotations
 

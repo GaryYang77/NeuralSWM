@@ -372,7 +372,7 @@ def _parse_args():
         type=str,
         choices=[CHECKPOINT_NONE, CHECKPOINT_PER_STEP, CHECKPOINT_PER_PHASE],
         default=CHECKPOINT_NONE,
-        help="Phase 1 rematerialization level for the physics integrator",
+        help="Gradient rematerialization level for the physics integrator",
     )
     parser.add_argument(
         "--spec-norm-path",

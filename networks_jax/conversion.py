@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PyTorch -> Flax NNX weight conversion helpers for G2A."""
+"""PyTorch-to-Flax NNX weight conversion utilities."""
 
 from __future__ import annotations
 

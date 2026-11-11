@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Pure JAX feature generators for G2B embeddings migration."""
+"""Pure JAX spectral and environmental feature generators."""
 
 from __future__ import annotations
 

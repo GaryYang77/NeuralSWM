@@ -1,5 +1,5 @@
  #!/bin/bash
-# Gate 6 — Demo distributed training from source data.
+# Demo distributed training from source data.
 
 set -e
 
@@ -24,8 +24,7 @@ CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend_sampling.gin"
 SAVE_DIR="./examples/outputs/demo_train_jax_dist"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
-# Phase 1 default: per-phase rematerialization is the recommended global
-# training setting because it materially lowers activation memory.
+# Rematerialize integrator phases to reduce activation memory.
 CHECKPOINT_LEVEL="${CHECKPOINT_LEVEL:-per_phase}"
 MESH_SHAPE="${MESH_SHAPE:-2}"
 LEAD_TIME=3

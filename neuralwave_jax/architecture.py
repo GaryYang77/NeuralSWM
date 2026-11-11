@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Gate 3 end-to-end architecture assembly for NeuralWave JAX."""
+"""End-to-end physics and neural model assembly for NeuralSWM."""
 
 from __future__ import annotations
 
