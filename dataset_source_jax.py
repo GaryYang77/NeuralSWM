@@ -1407,6 +1407,7 @@ class StepWiseDataProvider:
         wind_nc_path: str,
         rescale_forcings: bool = False,
         norm_stats_path: str | None = None,
+        spectrum_read_workers: int = 0,
     ):
         self.spectrum_root_dir = spectrum_root_dir
         self.rescale_forcings = rescale_forcings
@@ -1430,6 +1431,14 @@ class StepWiseDataProvider:
 
         # Determine ERA5 time coordinate name once
         self._time_var = 'time' if 'time' in self.ds_wave.coords else 'valid_time'
+        self._spectrum_reader = None
+        if spectrum_read_workers < 0:
+            raise ValueError("spectrum_read_workers must be nonnegative")
+        if spectrum_read_workers:
+            if self.spec_mode != 'nc':
+                raise ValueError("Chunked spectrum reading requires NetCDF spectrum files")
+            from utils.spectrum_reader import ChunkedSpectrumReader
+            self._spectrum_reader = ChunkedSpectrumReader(spectrum_read_workers)
 
     # ------------------------------------------------------------------
     # 以下私有方法直接复用 WaveInferDataset 中的同名逻辑
@@ -1611,6 +1620,28 @@ class StepWiseDataProvider:
 
         frame_val = None
         try:
+            if self._spectrum_reader is not None:
+                with NETCDF_IO_LOCK:
+                    with xr.open_dataset(path, decode_timedelta=False) as ds:
+                        dimensions = ds['d2fd'].dims
+                        shape = ds['d2fd'].shape
+                        chunks = ds['d2fd'].encoding.get('chunksizes')
+                        if 'longitude' in ds.coords:
+                            ds = ds.rename({'longitude': 'lon'})
+                        if 'latitude' in ds.coords:
+                            ds = ds.rename({'latitude': 'lat'})
+                        if len(dimensions) != 4 or ds['d2fd'].dims[-2:] != ('lat', 'lon'):
+                            raise ValueError("Chunked spectra require [direction, frequency, lat, lon] dimensions")
+                        lat_index = ds.get_index('lat').slice_indexer(
+                            self.s_lat_slice.start, self.s_lat_slice.stop
+                        )
+                        lon_index = ds.get_index('lon').slice_indexer(
+                            self.s_lon_slice.start, self.s_lon_slice.stop
+                        )
+                return self._spectrum_reader.read(
+                    path, dimensions, shape, chunks,
+                    (slice(None), slice(None), lat_index, lon_index),
+                )
             if self.spec_mode == 'grib':
                 with xr.open_dataset(path, engine='cfgrib',
                                      backend_kwargs={'filter_by_keys': {'stepType': 'instant'}}) as ds:
@@ -1801,6 +1832,8 @@ class StepWiseDataProvider:
         }
 
     def close(self) -> None:
+        if self._spectrum_reader is not None:
+            self._spectrum_reader.close()
         if getattr(self, 'ds_wave', None) is not None:
             self.ds_wave.close()
             self.ds_wave = None

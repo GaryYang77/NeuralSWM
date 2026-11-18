@@ -375,6 +375,7 @@ def _parse_args():
     parser.add_argument("--num-workers", type=int, default=4, help="Post-processing thread pool workers (0 disables async)")
     parser.add_argument("--max-outstanding", type=int, default=8, help="Max queued post-processing tasks (back-pressure, async only)")
     parser.add_argument("--prefetch-workers", type=int, default=1, help="Background data-loading workers for prefetch")
+    parser.add_argument("--spectrum-read-workers", type=int, default=0, help="Processes reading disjoint chunks within each NC spectrum (0 uses existing serial reader)")
     parser.add_argument("--prefetch-queue-size", type=int, default=2, help="Max prefetched steps buffered before inference")
     parser.add_argument("--no-prefetch", action="store_true", help="Disable data prefetch thread")
     parser.add_argument("--no-async", action="store_true", help="Disable async post-processing (serial fallback)")
@@ -464,7 +465,10 @@ def main():
             wind_nc_path=args.wind_nc,
             rescale_forcings=False,
             norm_stats_path=None,
+            spectrum_read_workers=args.spectrum_read_workers,
         )
+        if args.spectrum_read_workers:
+            logger.info("Chunked spectrum reader enabled (processes=%d)", args.spectrum_read_workers)
     prefetcher: StepDataPrefetcher | None = None
     postprocessor: AsyncPostProcessor | None = None
     pbar = None
@@ -726,16 +730,16 @@ def main():
                 if eval_monitor is not None:
                     avgs = eval_monitor.get_averages()
                     snapshot = postprocessor.get_snapshot()
-                    # postfix.update(
-                    #     pre_s=f"{avgs.get('pre', 0):.2f}",
-                    #     h2d_s=f"{avgs.get('h2d', 0):.2f}",
-                    #     model_infer_s=f"{avgs.get('model infer', 0):.2f}",
-                    #     param_compute_s=f"{avgs.get('param compute', 0):.2f}",
-                    #     d2h_s=f"{avgs.get('d2h', 0):.2f}",
-                    #     post_s=f"{avgs.get('post', 0):.2f}",
-                    #     q=f"{snapshot['outstanding']}/{snapshot['max_outstanding']}",
-                    #     run=f"{snapshot['running']}/{args.num_workers}",
-                    # )
+                    postfix.update(
+                        pre_s=f"{avgs.get('pre', 0):.2f}",
+                        h2d_s=f"{avgs.get('h2d', 0):.2f}",
+                        model_infer_s=f"{avgs.get('model infer', 0):.2f}",
+                        param_compute_s=f"{avgs.get('param compute', 0):.2f}",
+                        d2h_s=f"{avgs.get('d2h', 0):.2f}",
+                        post_s=f"{avgs.get('post', 0):.2f}",
+                        q=f"{snapshot['outstanding']}/{snapshot['max_outstanding']}",
+                        run=f"{snapshot['running']}/{args.num_workers}",
+                    )
                     if step_idx > 0 and step_idx % 500 == 0:
                         logger.info(
                             "[EVAL] step=%d/%d avg(s): pre=%.3f h2d=%.3f model infer=%.3f param compute=%.3f d2h=%.3f post=%.3f | "

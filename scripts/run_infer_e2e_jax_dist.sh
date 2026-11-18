@@ -12,15 +12,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 cd "$REPO_DIR"
 
-SPECTRUM_DIR="../WaveDataProcess/data/Global_clipped2/wave_spectrum_nc_2023"
-WAVE_NC="../WaveDataProcess/data/ERA5_2023_wave_global.nc"
-WIND_NC="../WaveDataProcess/data/ERA5_2023_wind_global.nc"
-START_DATE='2023-01-01 00:00:00'
-END_DATE='2023-01-31 23:00:00'
+SPECTRUM_DIR="./examples/data/wave_spectrum_nc_2022_demo"
+WAVE_NC="./examples/data/environ_forcings/ERA5_2022_wave_fujian_demo.nc"
+WIND_NC="./examples/data/environ_forcings/ERA5_2022_wind_fujian_demo.nc"
+START_DATE="2022-01-02 00:00:00"
+END_DATE="2022-01-02 12:00:00"
 
-CHECKPOINT_DIR="../saved_models_jax/case_c9_allRegions/best_checkpoint"
 CONFIG_FILE="./configs/model_mlpParam_c5_sdnEmb2_NNTend.gin"
-RESULTS_DIR="../infer_results_jax/model_mlpParam_c5_e2e_global_dist"
+CHECKPOINT_DIR="./examples/well_trained_checkpoints/case_c9_dist_260515"
+RESULTS_DIR="./examples/outputs/demo_infer_e2e_jax_dist"
 
 CHECKPOINT_TIME="2023-01-31 00:00:00"
 CHECKPOINT_INI_STATE=""
@@ -35,13 +35,14 @@ FORCE_REBUILD_PRE_CACHE=false
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
 # Distributed-specific defaults
-MESH_SHAPE="${MESH_SHAPE:-1,2,2}"
+MESH_SHAPE="${MESH_SHAPE:-1,1,1}"
 MESH_AXES=""
 
 # Threading pipeline
 NUM_WORKERS=4               # post-processing thread pool workers (not source-loader workers)
 MAX_OUTSTANDING=8           # max queued post-processing tasks (backpressure)
 PREFETCH_WORKERS=1          # background data-loading workers
+SPECTRUM_READ_WORKERS=0     # processes reading chunks within each NC spectrum; 0 uses serial reader
 PREFETCH_QUEUE_SIZE=2       # max prefetched steps buffered before inference
 NO_PREFETCH=false           # disable data prefetch thread
 NO_ASYNC=false              # disable async post-processing
@@ -73,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --num-workers)          NUM_WORKERS="$2"; shift 2 ;;
     --max-outstanding)      MAX_OUTSTANDING="$2"; shift 2 ;;
     --prefetch-workers)     PREFETCH_WORKERS="$2"; shift 2 ;;
+    --spectrum-read-workers) SPECTRUM_READ_WORKERS="$2"; shift 2 ;;
     --prefetch-queue-size)  PREFETCH_QUEUE_SIZE="$2"; shift 2 ;;
     --no-prefetch)          NO_PREFETCH=true; shift ;;
     --no-async)             NO_ASYNC=true; shift ;;
@@ -107,6 +109,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --num-workers N              Post-processing thread pool workers; 0 disables async (default: 4)"
       echo "  --max-outstanding N          Max queued post-processing tasks (default: 8)"
       echo "  --prefetch-workers N         Background data-loading workers (default: 1)"
+      echo "  --spectrum-read-workers N    Processes reading chunks within each NC spectrum (default: 0)"
       echo "  --prefetch-queue-size N      Max prefetched steps buffered before inference (default: 2)"
       echo "  --no-prefetch                Disable data prefetch thread"
       echo "  --no-async                   Disable async post-processing (serial fallback)"
@@ -151,6 +154,7 @@ if [[ -n "$MESH_AXES" ]]; then CMD="$CMD --mesh-axes \"$MESH_AXES\""; fi
 CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --max-outstanding $MAX_OUTSTANDING"
 CMD="$CMD --prefetch-workers $PREFETCH_WORKERS"
+CMD="$CMD --spectrum-read-workers $SPECTRUM_READ_WORKERS"
 CMD="$CMD --prefetch-queue-size $PREFETCH_QUEUE_SIZE"
 if [[ "$NO_PREFETCH" == true ]]; then CMD="$CMD --no-prefetch"; fi
 if [[ "$NO_ASYNC" == true ]]; then CMD="$CMD --no-async"; fi
@@ -174,6 +178,7 @@ echo "------------------------------------------"
 echo "Num Workers:          $NUM_WORKERS"
 echo "Max Outstanding:      $MAX_OUTSTANDING"
 echo "Prefetch Workers:     $PREFETCH_WORKERS"
+echo "Spectrum Read Workers: $SPECTRUM_READ_WORKERS"
 echo "Prefetch Queue Size:  $PREFETCH_QUEUE_SIZE"
 echo "No Prefetch:          $NO_PREFETCH"
 echo "No Async:             $NO_ASYNC"
