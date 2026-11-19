@@ -347,6 +347,7 @@ def _parse_args():
         "--era5-read-block-size", type=int, default=24,
         help="Maximum adjacent ERA5 time steps read into memory per field (1 reads one step at a time)",
     )
+    parser.add_argument("--era5-prefetch", action="store_true", help="Prepare the next ERA5 source block in a background process")
     parser.add_argument("--start-date", type=str, required=True)
     parser.add_argument("--end-date", type=str, required=True)
     parser.add_argument("--results-dir", type=str, required=True)
@@ -381,7 +382,7 @@ def _parse_args():
     parser.add_argument("--prefetch-workers", type=int, default=1, help="Background data-loading workers for prefetch")
     parser.add_argument("--spectrum-read-workers", type=int, default=0, help="Processes reading disjoint chunks within each NC spectrum (0 uses existing serial reader)")
     parser.add_argument("--prefetch-queue-size", type=int, default=2, help="Max prefetched steps buffered before inference")
-    parser.add_argument("--no-prefetch", action="store_true", help="Disable data prefetch thread")
+    parser.add_argument("--no-prefetch", action="store_true", help="Disable the hourly step prefetch thread")
     parser.add_argument("--no-async", action="store_true", help="Disable async post-processing (serial fallback)")
     parser.add_argument("--eval", dest="eval_mode", action="store_true", help="Enable runtime timing / congestion monitor")
     args = parser.parse_args()
@@ -474,7 +475,11 @@ def main():
             norm_stats_path=None,
             spectrum_read_workers=args.spectrum_read_workers,
             era5_read_block_size=args.era5_read_block_size,
+            era5_prefetch=args.era5_prefetch,
+            era5_prefetch_end=args.end_date,
         )
+        if args.era5_prefetch and args.era5_read_block_size > 1:
+            logger.info("ERA5 window prefetch enabled (block size=%d)", args.era5_read_block_size)
         if args.spectrum_read_workers:
             logger.info("Chunked spectrum reader enabled (processes=%d)", args.spectrum_read_workers)
     prefetcher: StepDataPrefetcher | None = None

@@ -39,11 +39,12 @@ MESH_SHAPE="${MESH_SHAPE:-1,1,1}"
 MESH_AXES=""
 
 # Threading pipeline
-NUM_WORKERS=4               # post-processing thread pool workers (not source-loader workers)
-MAX_OUTSTANDING=8           # max queued post-processing tasks (backpressure)
-PREFETCH_WORKERS=1          # background data-loading workers
+NUM_WORKERS=1               # post-processing thread pool workers (not source-loader workers)
+MAX_OUTSTANDING=2           # max queued post-processing tasks (backpressure)
+PREFETCH_WORKERS=2          # background data-loading workers
 ERA5_READ_BLOCK_SIZE=24     # adjacent source time steps per ERA5 field read
-SPECTRUM_READ_WORKERS=0     # processes reading chunks within each NC spectrum; 0 uses serial reader
+ERA5_PREFETCH=false         # prepare the next ERA5 window in a background process
+SPECTRUM_READ_WORKERS=12     # processes reading chunks within each NC spectrum; 0 uses serial reader
 PREFETCH_QUEUE_SIZE=2       # max prefetched steps buffered before inference
 NO_PREFETCH=false           # disable data prefetch thread
 NO_ASYNC=false              # disable async post-processing
@@ -76,6 +77,7 @@ while [[ $# -gt 0 ]]; do
     --max-outstanding)      MAX_OUTSTANDING="$2"; shift 2 ;;
     --prefetch-workers)     PREFETCH_WORKERS="$2"; shift 2 ;;
     --era5-read-block-size) ERA5_READ_BLOCK_SIZE="$2"; shift 2 ;;
+    --era5-prefetch)         ERA5_PREFETCH=true; shift ;;
     --spectrum-read-workers) SPECTRUM_READ_WORKERS="$2"; shift 2 ;;
     --prefetch-queue-size)  PREFETCH_QUEUE_SIZE="$2"; shift 2 ;;
     --no-prefetch)          NO_PREFETCH=true; shift ;;
@@ -112,9 +114,10 @@ while [[ $# -gt 0 ]]; do
       echo "  --max-outstanding N          Max queued post-processing tasks (default: 8)"
       echo "  --prefetch-workers N         Background data-loading workers (default: 1)"
       echo "  --era5-read-block-size N    Adjacent ERA5 steps per field read (default: 24, 1 for single-step reads)"
+      echo "  --era5-prefetch              Prepare the next ERA5 window in a background process"
       echo "  --spectrum-read-workers N    Processes reading chunks within each NC spectrum (default: 0)"
       echo "  --prefetch-queue-size N      Max prefetched steps buffered before inference (default: 2)"
-      echo "  --no-prefetch                Disable data prefetch thread"
+      echo "  --no-prefetch                Disable the hourly step prefetch thread"
       echo "  --no-async                   Disable async post-processing (serial fallback)"
       echo "  --eval                       Enable runtime timing/congestion monitor"
       exit 0
@@ -158,6 +161,7 @@ CMD="$CMD --num-workers $NUM_WORKERS"
 CMD="$CMD --max-outstanding $MAX_OUTSTANDING"
 CMD="$CMD --prefetch-workers $PREFETCH_WORKERS"
 CMD="$CMD --era5-read-block-size $ERA5_READ_BLOCK_SIZE"
+if [[ "$ERA5_PREFETCH" == true ]]; then CMD="$CMD --era5-prefetch"; fi
 CMD="$CMD --spectrum-read-workers $SPECTRUM_READ_WORKERS"
 CMD="$CMD --prefetch-queue-size $PREFETCH_QUEUE_SIZE"
 if [[ "$NO_PREFETCH" == true ]]; then CMD="$CMD --no-prefetch"; fi
@@ -183,6 +187,7 @@ echo "Num Workers:          $NUM_WORKERS"
 echo "Max Outstanding:      $MAX_OUTSTANDING"
 echo "Prefetch Workers:     $PREFETCH_WORKERS"
 echo "ERA5 Read Block Size: $ERA5_READ_BLOCK_SIZE"
+echo "ERA5 Window Prefetch: $ERA5_PREFETCH"
 echo "Spectrum Read Workers: $SPECTRUM_READ_WORKERS"
 echo "Prefetch Queue Size:  $PREFETCH_QUEUE_SIZE"
 echo "No Prefetch:          $NO_PREFETCH"
