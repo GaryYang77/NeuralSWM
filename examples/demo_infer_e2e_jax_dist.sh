@@ -22,15 +22,14 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 MESH_SHAPE="${MESH_SHAPE:-1}"
 IWP_SAVE_INTERVAL=3
 SAVE_AS="npz"
-NUM_WORKERS=1
-PREFETCH_WORKERS=1
-PREFETCH_QUEUE_SIZE=2
-NO_PREFETCH=false
-NO_ASYNC=false
+PRE_WORKERS=1
+PRE_QUEUE_SIZE=2
+POST_WORKERS=1
 USE_PRE_CACHE=true
 PRE_CACHE_PATH=""
 BUILD_PRE_CACHE=false
 FORCE_REBUILD_PRE_CACHE=false
+debug_args=()
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -38,16 +37,15 @@ while [[ $# -gt 0 ]]; do
     --results-dir) RESULTS_DIR="$2"; shift 2 ;;
     --start-date) START_DATE="$2"; shift 2 ;;
     --end-date) END_DATE="$2"; shift 2 ;;
+    --pre-workers) PRE_WORKERS="$2"; shift 2 ;;
+    --pre-queue-size) PRE_QUEUE_SIZE="$2"; shift 2 ;;
     --mesh-shape) MESH_SHAPE="$2"; shift 2 ;;
-    --num-workers) NUM_WORKERS="$2"; shift 2 ;;
-    --prefetch-workers) PREFETCH_WORKERS="$2"; shift 2 ;;
-    --prefetch-queue-size) PREFETCH_QUEUE_SIZE="$2"; shift 2 ;;
+    --post-workers) POST_WORKERS="$2"; shift 2 ;;
     --pre-cache-path|--pre-cache) PRE_CACHE_PATH="$2"; shift 2 ;;
     --no-pre-cache) USE_PRE_CACHE=false; shift ;;
     --build-pre-cache) BUILD_PRE_CACHE=true; shift ;;
     --force-rebuild-pre-cache) FORCE_REBUILD_PRE_CACHE=true; shift ;;
-    --no-prefetch) NO_PREFETCH=true; shift ;;
-    --no-async) NO_ASYNC=true; shift ;;
+    --no-prefetch|--no-async) debug_args+=("$1"); shift ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -72,10 +70,6 @@ if [[ "$USE_PRE_CACHE" == true ]]; then
   fi
 fi
 
-PIPELINE_ARGS=()
-if [[ "$NO_PREFETCH" == true ]]; then PIPELINE_ARGS+=(--no-prefetch); fi
-if [[ "$NO_ASYNC" == true ]]; then PIPELINE_ARGS+=(--no-async); fi
-
 echo "Running distributed E2E inference (mesh=$MESH_SHAPE)..."
 if [[ "$USE_PRE_CACHE" == true ]]; then
   echo "E2E pre-cache: $PRE_CACHE_PATH"
@@ -92,11 +86,11 @@ fi
   --iwp-save-interval "$IWP_SAVE_INTERVAL" \
   --save-as "$SAVE_AS" \
   --output-params "swh,mwd,mwp" \
+  --pre-workers "$PRE_WORKERS" \
+  --pre-queue-size "$PRE_QUEUE_SIZE" \
   --mesh-shape "$MESH_SHAPE" \
-  --num-workers "$NUM_WORKERS" \
-  --prefetch-workers "$PREFETCH_WORKERS" \
-  --prefetch-queue-size "$PREFETCH_QUEUE_SIZE" \
+  --post-workers "$POST_WORKERS" \
   "${CACHE_ARGS[@]}" \
-  "${PIPELINE_ARGS[@]}"
+  "${debug_args[@]}"
 
 echo "Done. Results at: $RESULTS_DIR"

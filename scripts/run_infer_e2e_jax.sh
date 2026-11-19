@@ -28,16 +28,20 @@ SAVE_AS="npy"
 INPUT_NORM_PATH=""
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
-# Threading pipeline
-NUM_WORKERS=4               # post-processing thread pool workers
-MAX_OUTSTANDING=8           # max queued post-processing tasks (backpressure)
-PREFETCH_WORKERS=1          # background data-loading workers
-ERA5_READ_BLOCK_SIZE=24     # adjacent source time steps per ERA5 field read
-ERA5_PREFETCH=false         # prepare the next ERA5 window in a background process
-PREFETCH_QUEUE_SIZE=2       # max prefetched steps buffered before inference
-NO_PREFETCH=false           # disable data prefetch thread
-NO_ASYNC=false              # disable async post-processing
-EVAL=false                  # enable runtime timing/congestion monitor
+# Pre · Input loading
+PRE_WORKERS=1              # workers preparing complete hourly inputs
+PRE_QUEUE_SIZE=2           # ready hourly inputs waiting for inference
+ERA5_READ_BLOCK_SIZE=24     # adjacent time steps per ERA5 field read
+ERA5_PREFETCH=false        # prepare the next ERA5 window in a background process
+
+# Post · Post-processing
+POST_WORKERS=4             # post-processing threads (0 runs on the main thread)
+POST_QUEUE_SIZE=8          # unfinished post-processing tasks, including running tasks
+
+# Monitor
+EVAL=false                 # show runtime timing and post-processing queue usage
+
+debug_args=()
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -57,15 +61,14 @@ while [[ $# -gt 0 ]]; do
     --save-as) SAVE_AS="$2"; shift 2 ;;
     --input-norm-path) INPUT_NORM_PATH="$2"; shift 2 ;;
     --python-bin) PYTHON_BIN="$2"; shift 2 ;;
-    --num-workers) NUM_WORKERS="$2"; shift 2 ;;
-    --max-outstanding) MAX_OUTSTANDING="$2"; shift 2 ;;
-    --prefetch-workers) PREFETCH_WORKERS="$2"; shift 2 ;;
+    --pre-workers)          PRE_WORKERS="$2"; shift 2 ;;
+    --pre-queue-size)       PRE_QUEUE_SIZE="$2"; shift 2 ;;
     --era5-read-block-size) ERA5_READ_BLOCK_SIZE="$2"; shift 2 ;;
-    --era5-prefetch)         ERA5_PREFETCH=true; shift ;;
-    --prefetch-queue-size) PREFETCH_QUEUE_SIZE="$2"; shift 2 ;;
-    --no-prefetch) NO_PREFETCH=true; shift ;;
-    --no-async) NO_ASYNC=true; shift ;;
-    --eval) EVAL=true; shift ;;
+    --era5-prefetch)        ERA5_PREFETCH=true; shift ;;
+    --post-workers)         POST_WORKERS="$2"; shift 2 ;;
+    --post-queue-size)      POST_QUEUE_SIZE="$2"; shift 2 ;;
+    --eval)                 EVAL=true; shift ;;
+    --no-prefetch|--no-async) debug_args+=("$1"); shift ;;
     -h|--help)
       echo "NeuralWave JAX E2E Streaming Inference"
       echo "Usage: $0 [options]"
@@ -89,16 +92,22 @@ while [[ $# -gt 0 ]]; do
       echo "  --save-as FORMAT             'nc' or 'npz'"
       echo "  --input-norm-path PATH       Input normalization stats JSON"
       echo ""
-      echo "Threading pipeline options:"
-      echo "  --num-workers N              Post-processing thread pool workers; 0 disables async (default: 4)"
-      echo "  --max-outstanding N          Max queued post-processing tasks (default: 8)"
-      echo "  --prefetch-workers N         Background data-loading workers (default: 1)"
-      echo "  --era5-read-block-size N    Adjacent ERA5 steps per field read (default: 24, 1 for single-step reads)"
+      echo "[Pre] Input loading"
+      echo "  --pre-workers N              Workers preparing hourly inputs (default: $PRE_WORKERS)"
+      echo "  --pre-queue-size N           Ready inputs waiting for inference (default: $PRE_QUEUE_SIZE)"
+      echo "  --era5-read-block-size N     Adjacent time steps per ERA5 field read (default: $ERA5_READ_BLOCK_SIZE)"
       echo "  --era5-prefetch              Prepare the next ERA5 window in a background process"
-      echo "  --prefetch-queue-size N      Max prefetched steps buffered before inference (default: 2)"
-      echo "  --no-prefetch                Disable the hourly step prefetch thread"
-      echo "  --no-async                   Disable async post-processing (serial fallback)"
-      echo "  --eval                       Enable runtime timing/congestion monitor"
+      echo ""
+      echo "[Post] Post-processing"
+      echo "  --post-workers N             Post-processing threads (default: $POST_WORKERS, 0 for synchronous)"
+      echo "  --post-queue-size N          Unfinished tasks, including running tasks (default: $POST_QUEUE_SIZE)"
+      echo ""
+      echo "[Monitor]"
+      echo "  --eval                      Show runtime timings and post-processing queue usage"
+      echo ""
+      echo "Debug"
+      echo "  --no-prefetch               Disable hourly input prefetching"
+      echo "  --no-async                  Run post-processing on the main thread"
       exit 0
       ;;
     *) echo "Unknown option: $1"; exit 1 ;;
@@ -131,16 +140,19 @@ if [[ "$SAVE_IWP_LABEL" == true ]]; then CMD="$CMD --save-iwp-label"; fi
 if [[ -n "$OUTPUT_PARAMS" ]]; then CMD="$CMD --output-params \"$OUTPUT_PARAMS\""; fi
 if [[ -n "$INPUT_NORM_PATH" ]]; then CMD="$CMD --input-norm-path \"$INPUT_NORM_PATH\""; fi
 
-# Threading pipeline
-CMD="$CMD --num-workers $NUM_WORKERS"
-CMD="$CMD --max-outstanding $MAX_OUTSTANDING"
-CMD="$CMD --prefetch-workers $PREFETCH_WORKERS"
+# Pre
+CMD="$CMD --pre-workers $PRE_WORKERS"
+CMD="$CMD --pre-queue-size $PRE_QUEUE_SIZE"
 CMD="$CMD --era5-read-block-size $ERA5_READ_BLOCK_SIZE"
 if [[ "$ERA5_PREFETCH" == true ]]; then CMD="$CMD --era5-prefetch"; fi
-CMD="$CMD --prefetch-queue-size $PREFETCH_QUEUE_SIZE"
-if [[ "$NO_PREFETCH" == true ]]; then CMD="$CMD --no-prefetch"; fi
-if [[ "$NO_ASYNC" == true ]]; then CMD="$CMD --no-async"; fi
+
+# Post
+CMD="$CMD --post-workers $POST_WORKERS"
+CMD="$CMD --post-queue-size $POST_QUEUE_SIZE"
+
+# Monitor and debug
 if [[ "$EVAL" == true ]]; then CMD="$CMD --eval"; fi
+for flag in "${debug_args[@]}"; do CMD="$CMD $flag"; done
 
 echo "=========================================="
 echo "JAX E2E Streaming Inference Configuration"
@@ -162,15 +174,16 @@ echo "Input Norm Path:      ${INPUT_NORM_PATH:-<none>}"
 echo "Save As:              $SAVE_AS"
 echo "Python Bin:           $PYTHON_BIN"
 echo "------------------------------------------"
-echo "Num Workers:          $NUM_WORKERS"
-echo "Max Outstanding:      $MAX_OUTSTANDING"
-echo "Prefetch Workers:     $PREFETCH_WORKERS"
-echo "ERA5 Read Block Size: $ERA5_READ_BLOCK_SIZE"
-echo "ERA5 Window Prefetch: $ERA5_PREFETCH"
-echo "Prefetch Queue Size:  $PREFETCH_QUEUE_SIZE"
-echo "No Prefetch:          $NO_PREFETCH"
-echo "No Async:             $NO_ASYNC"
-echo "Eval Monitor:         $EVAL"
+echo "[Pre] Input loading"
+echo "  Workers:             $PRE_WORKERS"
+echo "  Queue Size:          $PRE_QUEUE_SIZE"
+echo "  ERA5 Read Block Size: $ERA5_READ_BLOCK_SIZE"
+echo "  ERA5 Window Prefetch: $ERA5_PREFETCH"
+echo "[Post] Post-processing"
+echo "  Workers:             $POST_WORKERS"
+echo "  Queue Size:          $POST_QUEUE_SIZE"
+echo "[Monitor]"
+echo "  Eval:                $EVAL"
 echo "=========================================="
 echo "Command: $CMD"
 echo "=========================================="

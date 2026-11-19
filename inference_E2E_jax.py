@@ -7,8 +7,8 @@ Supports a three-layer concurrent pipeline (mirrors the Torch implementation):
     Main Thread (XLA):       [Infer_0][D2H]    [Infer_1][D2H]
     PostProc Pool    :                     [RMSE+IWP+Save_0]
 
-Controlled via ``--num-workers``, ``--max-outstanding``, ``--no-prefetch``,
-``--no-async``, and ``--eval`` CLI flags.
+Controlled via ``--pre-workers``, ``--pre-queue-size``, ``--post-workers``,
+``--post-queue-size``, and ``--eval`` CLI flags.
 """
 
 from __future__ import annotations
@@ -343,11 +343,6 @@ def _parse_args():
     parser.add_argument("--spectrum-dir", type=str, required=True)
     parser.add_argument("--wave-nc", type=str, required=True)
     parser.add_argument("--wind-nc", type=str, required=True)
-    parser.add_argument(
-        "--era5-read-block-size", type=int, default=24,
-        help="Maximum adjacent ERA5 time steps read into memory per field (1 reads one step at a time)",
-    )
-    parser.add_argument("--era5-prefetch", action="store_true", help="Prepare the next ERA5 source block in a background process")
     parser.add_argument("--start-date", type=str, required=True)
     parser.add_argument("--end-date", type=str, required=True)
     parser.add_argument("--results-dir", type=str, required=True)
@@ -372,19 +367,32 @@ def _parse_args():
     )
     parser.add_argument("--build-pre-cache", action="store_true", help="Build the requested E2E pre-cache before inference")
     parser.add_argument("--force-rebuild-pre-cache", action="store_true", help="Overwrite an existing E2E pre-cache when building")
-    # ---- distributed ----
-    parser.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed E2E inference (e.g. '4' or '2,2')")
-    parser.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
-    parser.add_argument("--odd-grid-strategy", type=str, choices=["crop", "pad", "none"], default="crop", help="How distributed odd grids should be handled when the mesh requires divisible spatial sizes")
-    # ---- threading pipeline ----
-    parser.add_argument("--num-workers", type=int, default=4, help="Post-processing thread pool workers (0 disables async)")
-    parser.add_argument("--max-outstanding", type=int, default=8, help="Max queued post-processing tasks (back-pressure, async only)")
-    parser.add_argument("--prefetch-workers", type=int, default=1, help="Background data-loading workers for prefetch")
-    parser.add_argument("--spectrum-read-workers", type=int, default=0, help="Processes reading disjoint chunks within each NC spectrum (0 uses existing serial reader)")
-    parser.add_argument("--prefetch-queue-size", type=int, default=2, help="Max prefetched steps buffered before inference")
-    parser.add_argument("--no-prefetch", action="store_true", help="Disable the hourly step prefetch thread")
-    parser.add_argument("--no-async", action="store_true", help="Disable async post-processing (serial fallback)")
-    parser.add_argument("--eval", dest="eval_mode", action="store_true", help="Enable runtime timing / congestion monitor")
+
+    pre = parser.add_argument_group("Pre · Input loading")
+    pre.add_argument("--pre-workers", type=int, default=1, help="Workers preparing complete hourly inputs")
+    pre.add_argument("--pre-queue-size", type=int, default=2, help="Maximum ready hourly inputs waiting for inference")
+    pre.add_argument("--spectrum-read-workers", type=int, default=0, help="Processes reading disjoint chunks within each NC spectrum (0 uses the serial reader)")
+    pre.add_argument(
+        "--era5-read-block-size", type=int, default=24,
+        help="Maximum adjacent ERA5 time steps read into memory per field (1 reads one step at a time)",
+    )
+    pre.add_argument("--era5-prefetch", action="store_true", help="Prepare the next ERA5 source block in a background process")
+
+    infer = parser.add_argument_group("Infer · Device settings")
+    infer.add_argument("--mesh-shape", type=str, default="1", help="Device mesh shape for distributed E2E inference (e.g. '4' or '2,2')")
+    infer.add_argument("--mesh-axes", type=str, default=None, help="Comma-separated mesh axis names (auto-derived if omitted)")
+    infer.add_argument("--odd-grid-strategy", type=str, choices=["crop", "pad", "none"], default="crop", help="How distributed odd grids should be handled when the mesh requires divisible spatial sizes")
+
+    post = parser.add_argument_group("Post · Post-processing")
+    post.add_argument("--post-workers", type=int, default=4, help="Post-processing thread pool workers (0 disables async)")
+    post.add_argument("--post-queue-size", type=int, default=8, help="Maximum unfinished post-processing tasks, including running tasks")
+
+    monitor = parser.add_argument_group("Monitor")
+    monitor.add_argument("--eval", dest="eval_mode", action="store_true", help="Enable runtime timing and congestion monitor")
+
+    debug = parser.add_argument_group("Debug")
+    debug.add_argument("--no-prefetch", action="store_true", help="Disable the hourly step prefetch thread")
+    debug.add_argument("--no-async", action="store_true", help="Run post-processing on the main thread")
     args = parser.parse_args()
     if args.era5_read_block_size < 1:
         parser.error("--era5-read-block-size must be positive")
@@ -601,33 +609,33 @@ def main():
 
         # ---- Instantiate threading pipeline components ----
         enable_prefetch = not args.no_prefetch
-        enable_async = not args.no_async and args.num_workers > 0
+        enable_async = not args.no_async and args.post_workers > 0
 
         if enable_prefetch:
             prefetcher = StepDataPrefetcher(
                 provider, target_times,
                 spatial_transform_fn=spatial_transform_fn,
-                maxsize=max(1, args.prefetch_queue_size),
-                max_workers=max(1, args.prefetch_workers),
+                maxsize=max(1, args.pre_queue_size),
+                max_workers=max(1, args.pre_workers),
             )
             prefetcher.start()
             logger.info(
-                "Prefetch thread started (workers=%d, queue maxsize=%d)",
-                max(1, args.prefetch_workers),
-                max(1, args.prefetch_queue_size),
+                "Input prefetch started (workers=%d, queue size=%d)",
+                max(1, args.pre_workers),
+                max(1, args.pre_queue_size),
             )
 
         if enable_async:
             postprocessor = AsyncPostProcessor(
-                max_workers=args.num_workers,
-                max_outstanding=args.max_outstanding,
+                max_workers=args.post_workers,
+                max_outstanding=args.post_queue_size,
             )
             logger.info(
-                "Async post-processor started (workers=%d, max_outstanding=%d)",
-                args.num_workers, args.max_outstanding,
+                "Async post-processing started (workers=%d, queue size=%d)",
+                args.post_workers, args.post_queue_size,
             )
-        elif not args.no_async and args.num_workers <= 0:
-            logger.info("Async post-processing disabled because num_workers=%d", args.num_workers)
+        elif not args.no_async and args.post_workers <= 0:
+            logger.info("Async post-processing disabled because post_workers=%d", args.post_workers)
 
         eval_monitor: EvalMonitor | None = None
         if args.eval_mode:
@@ -637,6 +645,7 @@ def main():
         # ---- Main inference loop ----
         total_steps = len(target_times)
         metrics_history: list[dict] = []
+        latest_metrics = None
         transfer_stats = {"host_transfer_count": 0, "host_transfer_bytes": 0}
         pbar = tqdm(target_times, desc="JAX E2E Inference", unit="step")
 
@@ -736,42 +745,41 @@ def main():
                 completed = postprocessor.try_collect()
                 if completed:
                     metrics_history.extend(completed)
-                postfix = {}
-                if completed:
-                    last = completed[-1]
-                    postfix.update(swh=f"{last['swh_rmse_m']:.3f}m", mwd=f"{last['mwd_rmse_deg']:.2f}°", mwp=f"{last['mwp_rmse_s']:.3f}s")
-                if eval_monitor is not None:
-                    avgs = eval_monitor.get_averages()
-                    snapshot = postprocessor.get_snapshot()
-                    postfix.update(
-                        pre_s=f"{avgs.get('pre', 0):.2f}",
-                        h2d_s=f"{avgs.get('h2d', 0):.2f}",
-                        model_infer_s=f"{avgs.get('model infer', 0):.2f}",
-                        param_compute_s=f"{avgs.get('param compute', 0):.2f}",
-                        d2h_s=f"{avgs.get('d2h', 0):.2f}",
-                        post_s=f"{avgs.get('post', 0):.2f}",
-                        q=f"{snapshot['outstanding']}/{snapshot['max_outstanding']}",
-                        run=f"{snapshot['running']}/{args.num_workers}",
-                    )
-                    if step_idx > 0 and step_idx % 500 == 0:
-                        logger.info(
-                            "[EVAL] step=%d/%d avg(s): pre=%.3f h2d=%.3f model infer=%.3f param compute=%.3f d2h=%.3f post=%.3f | "
-                            "postproc outstanding=%d/%d running=%d/%d",
-                            step_idx, total_steps,
-                            avgs.get("pre", 0), avgs.get("h2d", 0), avgs.get("model infer", 0), avgs.get("param compute", 0), avgs.get("d2h", 0), avgs.get("post", 0),
-                            snapshot["outstanding"], snapshot["max_outstanding"],
-                            snapshot["running"], args.num_workers,
-                        )
-                if postfix:
-                    pbar.set_postfix(**postfix)
+                    latest_metrics = completed[-1]
             else:
                 result = _postprocess_one_step(**postproc_kwargs)
                 metrics_history.append(result)
-                pbar.set_postfix(
-                    swh=f"{result['swh_rmse_m']:.3f}m",
-                    mwd=f"{result['mwd_rmse_deg']:.2f}°",
-                    mwp=f"{result['mwp_rmse_s']:.3f}s",
+                latest_metrics = result
+
+            postfix = []
+            if latest_metrics is not None:
+                postfix.append(
+                    f"RMSE: SWH {latest_metrics['swh_rmse_m']:.3f}m · "
+                    f"MWD {latest_metrics['mwd_rmse_deg']:.2f}° · MWP {latest_metrics['mwp_rmse_s']:.3f}s"
                 )
+            if eval_monitor is not None:
+                avgs = eval_monitor.get_averages()
+                snapshot = postprocessor.get_snapshot() if postprocessor is not None else None
+                if avgs:
+                    post_time = f"{avgs['post']:.3f}s" if "post" in avgs else "—"
+                    postfix.append(
+                        f"Pre {avgs['pre']:.3f}s · "
+                        f"H2D {avgs['h2d']:.3f}s · Model {avgs['model infer']:.3f}s · "
+                        f"Param {avgs['param compute']:.3f}s · D2H {avgs['d2h']:.3f}s · Post {post_time}"
+                    )
+                    if snapshot is not None:
+                        postfix.append(f"q {snapshot['outstanding']}/{snapshot['max_outstanding']}")
+                if snapshot is not None and step_idx > 0 and step_idx % 500 == 0:
+                    logger.info(
+                        "[EVAL] step=%d/%d avg(s): pre=%.3f h2d=%.3f model infer=%.3f param compute=%.3f d2h=%.3f post=%.3f | "
+                        "post queue=%d/%d running=%d/%d",
+                        step_idx, total_steps,
+                        avgs.get("pre", 0), avgs.get("h2d", 0), avgs.get("model infer", 0), avgs.get("param compute", 0), avgs.get("d2h", 0), avgs.get("post", 0),
+                        snapshot["outstanding"], snapshot["max_outstanding"],
+                        snapshot["running"], args.post_workers,
+                    )
+            if postfix:
+                pbar.set_postfix_str(" | ".join(postfix))
 
             if do_time:
                 eval_monitor.end_stage("post")
