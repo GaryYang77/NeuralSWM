@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -20,6 +21,7 @@ warnings.filterwarnings("ignore")
 # netCDF4/HDF5 access is process-global and can fail under concurrent reads/writes
 # across threads, even when files differ. Serialize runtime NC I/O in streaming paths.
 NETCDF_IO_LOCK = threading.RLock()
+logger = logging.getLogger(__name__)
 
 
 def _to_float32_array(value):
@@ -1408,10 +1410,14 @@ class StepWiseDataProvider:
         rescale_forcings: bool = False,
         norm_stats_path: str | None = None,
         spectrum_read_workers: int = 0,
+        era5_read_block_size: int = 1,
     ):
+        if era5_read_block_size < 1:
+            raise ValueError("era5_read_block_size must be positive")
         self.spectrum_root_dir = spectrum_root_dir
         self.rescale_forcings = rescale_forcings
-        self._era5_lock = threading.Lock()
+        self._era5_read_block_size = era5_read_block_size
+        self._era5_blocks: dict[str, tuple[int, np.ndarray]] = {}
 
         # Lazy-open ERA5 sources
         self.ds_wave = xr.open_dataset(wave_nc_path)
@@ -1682,6 +1688,44 @@ class StepWiseDataProvider:
     # 读取单步强迫场 + mask
     # ------------------------------------------------------------------
 
+    def _read_era5_field(self, field, timestamp, lon_slice, lat_slice, stride=1):
+        """Read one field under NETCDF_IO_LOCK, retaining one time block per variable."""
+        spatial = {"longitude": lon_slice, "latitude": lat_slice}
+        step = {self._time_var: timestamp, **spatial}
+        chunks = field.encoding.get("chunksizes")
+        time_chunk = chunks[field.get_axis_num(self._time_var)] if chunks else 1
+        block_size = min(self._era5_read_block_size, time_chunk)
+        if block_size == 1:
+            return field.sel(step).values[::stride, ::stride]
+
+        position = field.get_index(self._time_var).get_loc(timestamp)
+        if not isinstance(position, (int, np.integer)):
+            return field.sel(step).values[::stride, ::stride]
+
+        cached = self._era5_blocks.get(field.name)
+        if cached is not None:
+            start, values = cached
+            if start <= position < start + len(values):
+                return values[position - start]
+
+        # Keep reads within one physical time chunk so each spatial chunk is
+        # decompressed once per window. Retain only the model's spatial sampling.
+        chunk_start = position // time_chunk * time_chunk
+        start = chunk_start + (position - chunk_start) // block_size * block_size
+        stop = min(start + block_size, chunk_start + time_chunk)
+        window = field.isel({self._time_var: slice(start, stop)}).sel(spatial)
+        try:
+            values = window.transpose(self._time_var, ...).values[:, ::stride, ::stride]
+        except RuntimeError as exc:
+            if "NetCDF: HDF error" not in str(exc):
+                raise
+            logger.warning("ERA5 block read failed for %s at %s, retrying a single time step: %s", field.name, timestamp, exc)
+            return field.sel(step).values[::stride, ::stride]
+        if stride > 1:
+            values = values.copy()
+        self._era5_blocks[field.name] = (start, values)
+        return values[position - start]
+
     def _read_single_step_forcings(self, timestamp):
         """读取单个时间步的 ERA5 强迫场（bathymetry + wind），返回字典。
 
@@ -1695,33 +1739,11 @@ class StepWiseDataProvider:
         ts = pd.Timestamp(timestamp)
 
         with NETCDF_IO_LOCK:
-            with self._era5_lock:
-                # Guard persistent xarray / netCDF handles against cross-thread .sel().
-                wave_subset = self.ds_wave['wmb'].sel(
-                    **{self._time_var: ts},
-                    longitude=self.w_lon_slice,
-                    latitude=self.w_lat_slice,
-                    # method='nearest',
-                )
-                bathy_raw = wave_subset.values  # [Lat, Lon]
+            bathy_raw = self._read_era5_field(self.ds_wave['wmb'], ts, self.w_lon_slice, self.w_lat_slice)
+            # Downsample wind 0.25→0.5 deg.
+            u_down = self._read_era5_field(self.ds_wind['u10'], ts, self.u_lon_slice, self.u_lat_slice, stride=2)
+            v_down = self._read_era5_field(self.ds_wind['v10'], ts, self.u_lon_slice, self.u_lat_slice, stride=2)
 
-                # Wind (0.25 deg)
-                u_raw = self.ds_wind['u10'].sel(
-                    **{self._time_var: ts},
-                    longitude=self.u_lon_slice,
-                    latitude=self.u_lat_slice,
-                    # method='nearest',
-                ).values  # [Lat, Lon]
-                v_raw = self.ds_wind['v10'].sel(
-                    **{self._time_var: ts},
-                    longitude=self.u_lon_slice,
-                    latitude=self.u_lat_slice,
-                    # method='nearest',
-                ).values
-
-        # Downsample wind 0.25→0.5 deg
-        u_down = u_raw[::2, ::2]
-        v_down = v_raw[::2, ::2]
         lat_dim, lon_dim = bathy_raw.shape
         u_down = u_down[:lat_dim, :lon_dim]
         v_down = v_down[:lat_dim, :lon_dim]
@@ -1834,12 +1856,14 @@ class StepWiseDataProvider:
     def close(self) -> None:
         if self._spectrum_reader is not None:
             self._spectrum_reader.close()
-        if getattr(self, 'ds_wave', None) is not None:
-            self.ds_wave.close()
-            self.ds_wave = None
-        if getattr(self, 'ds_wind', None) is not None:
-            self.ds_wind.close()
-            self.ds_wind = None
+        with NETCDF_IO_LOCK:
+            self._era5_blocks.clear()
+            if self.ds_wave is not None:
+                self.ds_wave.close()
+                self.ds_wave = None
+            if self.ds_wind is not None:
+                self.ds_wind.close()
+                self.ds_wind = None
 
 
 class CachedStepWiseDataProvider:

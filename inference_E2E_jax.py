@@ -343,6 +343,10 @@ def _parse_args():
     parser.add_argument("--spectrum-dir", type=str, required=True)
     parser.add_argument("--wave-nc", type=str, required=True)
     parser.add_argument("--wind-nc", type=str, required=True)
+    parser.add_argument(
+        "--era5-read-block-size", type=int, default=24,
+        help="Maximum adjacent ERA5 time steps read into memory per field (1 reads one step at a time)",
+    )
     parser.add_argument("--start-date", type=str, required=True)
     parser.add_argument("--end-date", type=str, required=True)
     parser.add_argument("--results-dir", type=str, required=True)
@@ -380,7 +384,10 @@ def _parse_args():
     parser.add_argument("--no-prefetch", action="store_true", help="Disable data prefetch thread")
     parser.add_argument("--no-async", action="store_true", help="Disable async post-processing (serial fallback)")
     parser.add_argument("--eval", dest="eval_mode", action="store_true", help="Enable runtime timing / congestion monitor")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.era5_read_block_size < 1:
+        parser.error("--era5-read-block-size must be positive")
+    return args
 
 
 def _resolve_requested_pre_cache_dir(args) -> str | None:
@@ -466,6 +473,7 @@ def main():
             rescale_forcings=False,
             norm_stats_path=None,
             spectrum_read_workers=args.spectrum_read_workers,
+            era5_read_block_size=args.era5_read_block_size,
         )
         if args.spectrum_read_workers:
             logger.info("Chunked spectrum reader enabled (processes=%d)", args.spectrum_read_workers)
