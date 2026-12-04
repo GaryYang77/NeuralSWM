@@ -3,7 +3,7 @@
 **NeuralSWM** is a hybrid physics-AI framework for ocean wave modeling, implemented in [JAX](https://github.com/google/jax). It combines data-driven neural parameterizations with a differentiable surface wave dynamics solver, enabling end-to-end training and inference on spectral wave models.
 
 NeuralSWM builds on the framework introduced in
-[Yang et al. (2026)](https://doi.org/PAPER_DOI), with further JAX-based
+[Yang et al. (2026)](https://www.science.org/doi/full/10.1126/sciadv.aei3813), with further JAX-based
 computational improvements and support for year-long global simulations.
 The original PyTorch implementation and paper checkpoints are available
 [here](https://github.com/GaryYang77/Physics-embedded-Neural-Spectral-Wave-Model).
